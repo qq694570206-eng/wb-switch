@@ -64,6 +64,13 @@ export interface RoutesFile {
   scheduling?: 'priority' | 'round-robin';
   /** v2 全链时间预算（ms）；缺省 60000 */
   budgetMs?: number;
+  /**
+   * v3 顺序调度参数（可选）：
+   *   groupSize       连续异常多少次记 1 组（默认 10）
+   *   groupThreshold  异常组达到多少组进入冷却（默认 5）
+   *   cooldownMs      冷却时长 ms（默认 2.5 小时）
+   */
+  scheduler?: { groupSize?: number; groupThreshold?: number; cooldownMs?: number };
   routes: RouteEntry[];
 }
 
@@ -111,7 +118,12 @@ export function readRoutes(root: string): RoutesFile {
     entries.push({ alias, kind, backends: backends.filter(b => b && typeof b === 'object') as RouteBackend[] });
     seen.add(alias);
   }
-  return { port, retry, scheduling, budgetMs, routes: entries };
+  // v3 调度参数（原样透传；校验交给 SequenceScheduler 归一化）
+  const scheduler =
+    raw.scheduler && typeof raw.scheduler === 'object' && !Array.isArray(raw.scheduler)
+      ? (raw.scheduler as RoutesFile['scheduler'])
+      : undefined;
+  return { port, retry, scheduling, budgetMs, scheduler, routes: entries };
 }
 
 /**

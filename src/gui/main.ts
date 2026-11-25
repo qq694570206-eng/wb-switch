@@ -621,7 +621,9 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId('com.wbswitch.app');
-    const cliPath = installCliFromBundle(path.join(app.getAppPath(), 'cli', 'wb-switch'));
+    // 传 app 根目录（打包后是 app.asar），由 installCliFromBundle 自己去里面找 cli/wb-switch，
+    // 避免这里硬拼一层目录、拼错就静默失败
+    const cliPath = installCliFromBundle(app.getAppPath());
     if (cliPath) console.log(`[wb-switch] 命令行工具已就绪：${cliPath}`);
     buildMenu();
     registerIpc();

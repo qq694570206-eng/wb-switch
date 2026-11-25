@@ -59,13 +59,47 @@ export function writeMcpLauncher(dir: string): string | null {
 }
 
 /** 把内置 CLI 单文件装进 PATH 目录（幂等），返回安装路径 */
+/**
+ * 定位打包内置的 CLI 文件。
+ *
+ * 兼容三种传参：直接给 cli 文件、给 app 根目录（app.asar 或 Contents）、给 app.asar 根目录。
+ * 注意：在 Electron 里 app.asar 表现为目录，在普通 node 里它只是一个文件，
+ * 所以这里必须排除 .asar 本身，否则会把整个包当成 CLI 复制出去。
+ */
+export function resolveBundle(bundlePath: string): string | null {
+  const candidates = [
+    bundlePath,
+    path.join(bundlePath, 'build', 'app', 'cli', 'wb-switch'),
+    path.join(bundlePath, 'cli', 'wb-switch'),
+    path.join(bundlePath, 'app.asar', 'build', 'app', 'cli', 'wb-switch'),
+    path.join(bundlePath, 'Contents', 'Resources', 'app.asar', 'build', 'app', 'cli', 'wb-switch'),
+  ];
+  for (const c of candidates) {
+    if (c.endsWith('.asar')) continue;
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {
+      /* 下一个候选 */
+    }
+  }
+  return null;
+}
+
+/**
+ * 把内置 CLI 单文件装进 PATH 目录（幂等），返回安装路径。
+ *
+ * 打包后 app.getAppPath() = .../app.asar，主进程在 app.asar/build/app/main.cjs，
+ * 内置 CLI 是 app.asar/build/app/cli/wb-switch —— 不能直接拿 'cli/wb-switch' 拼，
+ * 之前就是这样拼错、existsSync 恒为 false 而静默跳过，导致 PATH 里的 wb-switch 永远是旧版本。
+ */
 export function installCliFromBundle(bundlePath: string): string | null {
   try {
-    if (!fs.existsSync(bundlePath)) return null;
+    const bundle = resolveBundle(bundlePath);
+    if (!bundle) return null;
     const dir = resolveInstallDir();
     if (!dir) return null;
     const dest = path.join(dir, 'wb-switch');
-    const content = fs.readFileSync(bundlePath);
+    const content = fs.readFileSync(bundle);
     let same = false;
     try {
       same = fs.readFileSync(dest).equals(content);

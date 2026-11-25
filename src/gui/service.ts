@@ -71,6 +71,11 @@ import { useCombo, undoAppend } from '../appender.js';
 import { addRoute, readRoutes, removeRoute, validateAlias, type RouteBackend } from '../gateway/routes.js';
 import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gateway/daemon.js';
 
+// 启动即恢复上次选中的目标工具：GUI 进程没有命令行参数可带，
+// 不在这里同步一次的话，持久化在 current-target.json 里的 Codex 会被
+// 模块默认值（workbuddy）盖掉，界面与写入落点全部回到 WorkBuddy。
+setActiveTarget(readCurrentTarget(wbSwitchHome()));
+
 /** 供 UI 展示的模型条目（含脱敏信息与主机名） */
 export interface ModelView {
   id: string;

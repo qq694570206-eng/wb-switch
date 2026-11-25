@@ -125,6 +125,23 @@ key = "keep-me"
   check('读回只有当前一个模型', readBack?.length, 1);
   check('读回模型 id', readBack?.[0]?.id, 'ds-main-deepseek-v4-pro');
 
+  // 模型目录（桌面端选择器读 model_catalog_json）
+  const catPath = path.join(codexHome, 'wb-switch-model-catalog.json');
+  ok('生成模型目录文件', fs.existsSync(catPath));
+  check('config 指向 wb-switch 目录', T.readTopLevel(after).model_catalog_json, catPath);
+  const cat = JSON.parse(fs.readFileSync(catPath, 'utf8'));
+  check('目录列出全部模型', cat.models.map((m) => m.slug), ['ds-main-deepseek-v4-pro', 'fast-deepseek-v4.1-flash']);
+  ok('目录条目 visibility=list', cat.models.every((m) => m.visibility === 'list'));
+  ok('目录条目有 reasoning 档位', (cat.models[0].supported_reasoning_levels ?? []).length > 0);
+
+  // 重复模型不能进目录（选择器会出现同名两项）
+  codex.writeModels([
+    { id: 'dup-model', name: 'a' },
+    { id: 'dup-model', name: 'b' },
+  ]);
+  const cat2 = JSON.parse(fs.readFileSync(catPath, 'utf8'));
+  check('目录去重', cat2.models.map((m) => m.slug), ['dup-model']);
+
   // ───────────── 3. WorkBuddy 适配器 ─────────────
 
   const wbRoot = path.join(TMP, 'workbuddy');

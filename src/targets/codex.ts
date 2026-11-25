@@ -92,6 +92,7 @@ export class CodexTarget implements TargetAdapter {
    *  - 每个模型都生成 profile 文件，便于 `codex --profile <alias>` 切换
    */
   writeModels(models: ModelEntry[], _options: { merge?: boolean } = {}): ApplyResult {
+    models = dedupeModels(models);
     if (!models.length) throw new Error('没有可写入的模型。');
     const file = this.configPath();
     const notes: string[] = [];
@@ -111,6 +112,12 @@ export class CodexTarget implements TargetAdapter {
     const primary = models[0]!;
     text = setTopLevel(text, 'model', primary.id);
     text = setTopLevel(text, 'model_provider', CODEX_PROVIDER_ID);
+
+    // 2.5) 模型目录：Codex 桌面端的模型选择器读的是 model_catalog_json，
+    //      不维护这份文件就只会显示别的工具（如 cc-switch）留下的旧列表
+    const catalog = this.writeCatalog(models);
+    text = setTopLevel(text, 'model_catalog_json', catalog);
+    notes.push(`模型目录 ${models.length} 个`);
 
     writeFileAtomicSafe(file, text);
     notes.push(`默认模型 ${primary.id}`);
@@ -139,6 +146,23 @@ export class CodexTarget implements TargetAdapter {
     }
 
     return { file, modelCount: models.length, notes };
+  }
+
+  /** Codex 桌面端模型选择器读取的模型目录文件 */
+  catalogPath(): string {
+    return path.join(this.home(), 'wb-switch-model-catalog.json');
+  }
+
+  /**
+   * 写模型目录。
+   * Codex 桌面端的「选择模型」弹窗只认 model_catalog_json 里的条目，
+   * 因此把当前源的全部模型都翻译进去，避免出现「列表还是旧的那几个 / 重复项」。
+   */
+  private writeCatalog(models: ModelEntry[]): string {
+    const file = this.catalogPath();
+    const body = { models: models.map((m) => buildCatalogEntry(m)) };
+    writeFileAtomicSafe(file, `${JSON.stringify(body, null, 2)}\n`);
+    return file;
   }
 
   describe(): TargetInfo {
@@ -176,4 +200,72 @@ function extractProviderValue(text: string, providerId: string, key: string): st
 /** Codex profile 文件名安全化（不能带路径分隔符） */
 function safeProfileName(id: string): string {
   return id.replace(/[/\\:*?"<>|]/g, '_').replace(/\s+/g, '-');
+}
+
+/** 按模型 id 去重（同名只保留第一个），避免选择器里出现重复项 */
+function dedupeModels(models: ModelEntry[]): ModelEntry[] {
+  const seen = new Set<string>();
+  const out: ModelEntry[] = [];
+  for (const m of models) {
+    const id = String(m?.id ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ ...m, id });
+  }
+  return out;
+}
+
+/**
+ * 把 wb-switch 的模型条目翻译成 Codex 模型目录条目。
+ * 字段对齐 Codex 桌面端自带的 catalog 结构，缺字段用它给的默认值兜底。
+ */
+function buildCatalogEntry(m: ModelEntry): Record<string, unknown> {
+  const slug = String(m.id);
+  const ctx =
+    typeof m.maxInputTokens === 'number' && m.maxInputTokens > 0 ? m.maxInputTokens : 128000;
+  const supportsReasoning = m.supportsReasoning !== false;
+  const rawEfforts = Array.isArray(m.reasoning?.supportedEfforts)
+    ? m.reasoning!.supportedEfforts!.map(String)
+    : [];
+  const efforts = rawEfforts.length ? rawEfforts : ['low', 'medium', 'high'];
+  const levels = supportsReasoning
+    ? [
+        { description: 'Disable Thinking', effort: 'none' },
+        ...efforts.map((e) => ({ description: `${e} reasoning`, effort: e })),
+      ]
+    : [{ description: 'Disable Thinking', effort: 'none' }];
+
+  return {
+    additional_speed_tiers: [],
+    availability_nux: null,
+    base_instructions:
+      "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
+    context_window: ctx,
+    default_reasoning_level: supportsReasoning
+      ? efforts.includes('high')
+        ? 'high'
+        : efforts[efforts.length - 1]!
+      : 'none',
+    default_reasoning_summary: 'none',
+    description: m.name || slug,
+    display_name: m.name || slug,
+    effective_context_window_percent: 95,
+    experimental_supported_tools: [],
+    input_modalities: m.supportsImages === false ? ['text'] : ['text', 'image'],
+    max_context_window: ctx,
+    priority: 1000,
+    service_tiers: [],
+    shell_type: 'shell_command',
+    slug,
+    support_verbosity: false,
+    supported_in_api: true,
+    supported_reasoning_levels: levels,
+    supports_image_detail_original: false,
+    supports_parallel_tool_calls: m.supportsToolCall !== false,
+    supports_reasoning_summaries: supportsReasoning,
+    supports_search_tool: false,
+    truncation_policy: { limit: 10000, mode: 'bytes' },
+    upgrade: null,
+    visibility: 'list',
+  };
 }

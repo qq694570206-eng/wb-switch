@@ -22,6 +22,7 @@ import { readRoutes, resolveBackends, deriveImagesUrl, type RouteEntry, type Res
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
+import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
 
 export interface GatewayOptions {
   root: string;
@@ -39,7 +40,7 @@ interface LogLine {
   ms: number;
   bytes: number;
   attempt?: number;
-  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final';
+  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown';
   failed?: string;
 }
 
@@ -86,6 +87,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
     const cfgRef = { cfg: resolveRuntimeConfig(bootRoutes) };
     const health = new BackendHealthTable(DEFAULT_HEALTH_CONFIG);
+    const seq = new SequenceScheduler(seqConfigFromRoutes(bootRoutes));
     const rrCursors = new Map<string, number>();
 
     let lastGoodRoutes: RouteEntry[] = bootRoutes.routes;
@@ -98,6 +100,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         lastGoodRoutes = file.routes;
         lastGoodRaw = { ...file };
         cfgRef.cfg = resolveRuntimeConfig(file); // budget/scheduling 同步热加载
+        seq.updateConfig(seqConfigFromRoutes(file, seq.getConfig())); // v3 调度参数热加载
         return { routeMap: map, cfg: cfgRef.cfg };
       } catch {
         const map = new Map<string, RouteEntry>();
@@ -156,6 +159,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           scheduling: cfg.scheduling,
           budgetMs: cfg.budgetMs,
           backends: health.snapshot(),
+          // v3 顺序调度状态：各模型连续异常 / 组数 / 冷却剩余
+          sequence: { config: seq.getConfig(), backends: seq.snapshot() },
         }));
         return;
       }
@@ -265,6 +270,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       // ── 调度排序 ──
       const ordered = scheduleBackends(route, usable, cfg.scheduling, rrCursors, health);
 
+      // v3：组内全部模型都在冷却期 → 快速失败，不再逐个打已知不可用的源
+      if (ordered.length === 0) {
+        const cooling = usable.map(b => `${b.profile}/${b.model}:${seq.cooldownRemainMs(`${b.profile}/${b.model}`)}ms`).join(', ');
+        writeFinalFailure(res, rid, route.alias, ['all-cooling'], '组内全部模型均在冷却期（限流保护）');
+        writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: `all cooling (${cooling})` });
+        return;
+      }
+
       // ── 主循环 ──
       // 图片生成是长任务（U1.5 实测 ~100s）：image 路由预算放宽到 IMAGES_TIMEOUT + 余量，
       // 普通请求维持 budgetMs 不变
@@ -318,6 +331,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             }, responsesCtx);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
+              seq.recordOk(bKey); // v3：成功清连续异常（组记录保留）
               attemptsLog.push(`${bKey}:ok`);
               health.releaseProbeSlot(bKey);
               return;
@@ -331,6 +345,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             const fc = result.failure!;
             attemptFailure = `${fc.kind}:${fc.detail}`;
             recordFailureToHealth(health, bKey, fc);
+            // v3：非客户端错误（429/限流/5xx/超时等真实异常）才计连续异常；
+            // 400/404 多半是模型名错配，重试没意义，但也不该烧掉组额度
+            if (fc.kind !== 'client') {
+              const seqr = seq.recordFail(bKey);
+              if (seqr.enteredCooldown) {
+                attemptsLog.push(`${bKey}:cooldown-${seq.getConfig().cooldownMs}ms`);
+                writeLog({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `连续异常达 ${seq.getConfig().groupThreshold} 组，冷却 ${Math.round(seq.getConfig().cooldownMs / 60000)} 分钟` });
+              }
+            }
 
             // 非瞬时类：不重试本后端，立即切换
             if (fc.kind !== 'transient') {
@@ -695,22 +718,24 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       cursors: Map<string, number>,
       ht: BackendHealthTable,
     ): ResolvedBackend[] {
+      // v3 顺序调度：严格按组内配置顺序；冷却中/限流的模型剔除，避免反复打不可用源
+      const seqOrdered = seq.order(usable, b => `${b.profile}/${b.model}`);
+      if (seqOrdered.length === 0) return []; // 全部冷却：调用方快速失败
       if (scheduling === 'round-robin') {
         const cur = cursors.get(route.alias) ?? 0;
         cursors.set(route.alias, cur + 1);
-        const start = cur % usable.length;
-        return [...usable.slice(start), ...usable.slice(0, start)];
+        const start = cur % seqOrdered.length;
+        return [...seqOrdered.slice(start), ...seqOrdered.slice(0, start)];
       }
-      // priority：健康优先；冷却/熔断中的后端仅在「无健康后端可用」时兜底
+      // priority：健康优先；熔断中的后端仅在「无健康后端可用」时兜底
       const healthy: ResolvedBackend[] = [];
       const cooling: ResolvedBackend[] = [];
-      for (const b of usable) {
+      for (const b of seqOrdered) {
         const key = `${b.profile}/${b.model}`;
         ht.tryEnterHalfOpen(key);
         if (ht.isAvailable(key)) healthy.push(b);
         else cooling.push(b);
       }
-      // 有健康后端就不碰冷却后端——避免明知限流还去打（需求：避免重复请求/超限）
       return healthy.length > 0 ? healthy : cooling;
     }
 
@@ -957,6 +982,7 @@ function readBody(req: http.IncomingMessage): Promise<Buffer> {
   });
 }
 
-export function gatewayLogDir(root: string): string {
-  return path.join(root, 'wb-switch', 'logs');
+/** 网关日志目录（统一在 ~/.wb-switch/gateway/logs，与 pid/路由同处） */
+export function gatewayLogDir(_root?: string): string {
+  return path.join(gatewayDataDir(), 'logs');
 }

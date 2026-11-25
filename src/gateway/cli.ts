@@ -104,7 +104,8 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
   if (status.port) alive = await pingGateway(status.port);
 
   // 运行时健康面板（网关在跑才有）
-  interface StatsView { scheduling?: string; budgetMs?: number; backends?: unknown[] }
+  interface SeqView { config?: { groupSize: number; groupThreshold: number; cooldownMs: number }; backends?: Array<{ key: string; consecutive: number; groups: number; cooling: boolean; cooldownRemainMs: number; skipped: boolean }> }
+  interface StatsView { scheduling?: string; budgetMs?: number; backends?: unknown[]; sequence?: SeqView }
   let stats: StatsView | null = null;
   if (alive && status.port) {
     try {
@@ -138,6 +139,28 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
     }
   }
   process.stdout.write(`  路由表   ${routesFile(root)}\n`);
+
+  // v3 顺序调度：异常分组与长冷却
+  if (stats?.sequence) {
+    const cfg = stats.sequence.config;
+    if (cfg) {
+      const hours = (cfg.cooldownMs / 3_600_000).toFixed(1).replace(/\.0$/, '');
+      process.stdout.write(`  调度策略 严格顺序 · ${cfg.groupSize} 次连续异常=1 组 · ${cfg.groupThreshold} 组冷却 · 冷却 ${hours}h\n`);
+    }
+    const items = stats.sequence.backends ?? [];
+    const cooling = items.filter(b => b.cooling);
+    if (items.length > 0) {
+      process.stdout.write(`  异常计数\n`);
+      for (const b of items) {
+        const state = b.cooling ? c.yellow(`冷却剩 ${Math.ceil(b.cooldownRemainMs / 60000)}min`) : c.gray('正常');
+        const flag = b.skipped ? c.red('跳过') : c.green('可用');
+        process.stdout.write(`    ${flag} ${b.key} — 连续=${b.consecutive} 组=${b.groups} · ${state}\n`);
+      }
+    }
+    if (cooling.length > 0) {
+      process.stdout.write(`  ${c.yellow(`注意：${cooling.length} 个模型在冷却期，调度将跳过`)}\n`);
+    }
+  }
   process.stdout.write(`  日志     ${path.join(gatewayLogDir(root), 'gateway.log')}\n`);
   process.stdout.write(`  launchd  ${status.launchd ? c.green(`已安装 (${status.plistPath})`) : c.gray('未安装（可选开机自启：gateway install）')}\n`);
   return 0;
