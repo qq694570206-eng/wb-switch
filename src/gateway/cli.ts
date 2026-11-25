@@ -104,7 +104,7 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
   if (status.port) alive = await pingGateway(status.port);
 
   // 运行时健康面板（网关在跑才有）
-  interface SeqView { config?: { groupSize: number; groupThreshold: number; cooldownMs: number }; backends?: Array<{ key: string; consecutive: number; groups: number; cooling: boolean; cooldownRemainMs: number; skipped: boolean }> }
+  interface SeqView { config?: { groupSize: number; groupThreshold: number; cooldownMs: number; cooldownJitter?: number }; backends?: Array<{ key: string; consecutive: number; groups: number; cooling: boolean; cooldownRemainMs: number; skipped: boolean; enterCount?: number; lastCooldownAt?: string; lastFailAt?: string }> }
   interface StatsView { scheduling?: string; budgetMs?: number; backends?: unknown[]; sequence?: SeqView }
   let stats: StatsView | null = null;
   if (alive && status.port) {
@@ -145,7 +145,8 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
     const cfg = stats.sequence.config;
     if (cfg) {
       const hours = (cfg.cooldownMs / 3_600_000).toFixed(1).replace(/\.0$/, '');
-      process.stdout.write(`  调度策略 严格顺序 · ${cfg.groupSize} 次连续异常=1 组 · ${cfg.groupThreshold} 组冷却 · 冷却 ${hours}h\n`);
+      const jitter = cfg.cooldownJitter ? ` ±${Math.round(cfg.cooldownJitter * 100)}%` : '';
+      process.stdout.write(`  调度策略 严格顺序 · ${cfg.groupSize} 次连续异常=1 组 · ${cfg.groupThreshold} 组冷却 · 冷却 ${hours}h${jitter}\n`);
     }
     const items = stats.sequence.backends ?? [];
     const cooling = items.filter(b => b.cooling);
@@ -154,7 +155,8 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
       for (const b of items) {
         const state = b.cooling ? c.yellow(`冷却剩 ${Math.ceil(b.cooldownRemainMs / 60000)}min`) : c.gray('正常');
         const flag = b.skipped ? c.red('跳过') : c.green('可用');
-        process.stdout.write(`    ${flag} ${b.key} — 连续=${b.consecutive} 组=${b.groups} · ${state}\n`);
+        const entered = b.enterCount ? c.gray(` · 累计冷却 ${b.enterCount} 次`) : '';
+        process.stdout.write(`    ${flag} ${b.key} — 连续=${b.consecutive} 组=${b.groups} · ${state}${entered}\n`);
       }
     }
     if (cooling.length > 0) {

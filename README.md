@@ -332,13 +332,14 @@ wb-switch health check [源名|组合名]            # 手动复测并刷新 hea
 ```json
 // routes.json 可选配置（全部有默认值，旧 retry=N 仍兼容）
 {
-  "retry": 3,                      // 每后端瞬时类重试次数
-  "scheduling": "priority",        // priority（健康优先按序）| round-robin（轮转分摊）
+  "retry": 3,                      // 每后端瞬时类重试次数（对单后端/末位后端同样生效）
+  "scheduling": "priority",        // priority（严格按序，默认）| round-robin（轮转分摊）
   "budgetMs": 60000,               // 全链时间预算
   "scheduler": {                   // v3 顺序调度（异常分组 + 长冷却）
-    "groupSize": 10,               // 连续异常多少次记 1 组
+    "groupSize": 10,               // 连续异常多少次记 1 组（按「请求」计，重试不重复计）
     "groupThreshold": 5,           // 异常组达到多少组进入冷却
-    "cooldownMs": 9000000          // 冷却时长（默认 2.5 小时 = 9000000ms）
+    "cooldownMs": 9000000,         // 冷却基准时长（默认 2.5 小时 = 9000000ms）
+    "cooldownJitter": 0.1          // 冷却抖动比例（默认 0.1 → 2.25–2.75h，0 = 关闭）
   }
 }
 ```
@@ -349,19 +350,24 @@ wb-switch health check [源名|组合名]            # 手动复测并刷新 hea
 
 | 概念 | 语义 |
 | --- | --- |
-| 连续异常 | 每次失败（429 / 限流 / 5xx / 超时）`+1`；**成功清零** |
+| 连续异常 | 每个**失败请求** `+1`（429 / 限流 / 5xx / 超时）；**成功清零** |
 | 异常组 | 连续异常累计满 `groupSize`（默认 10）→ 记 1 组，连续计数归零 |
 | 冷却 | 异常组达到 `groupThreshold`（默认 5）→ 该模型暂停 `cooldownMs`（默认 2.5 小时），期间调度跳过 |
 | 恢复 | 冷却到期自动重置「连续异常 + 异常组」并重新纳入，按原顺序参与调度 |
 
-- **成功不清组记录**：只清连续异常，已累计的组数保留（避免偶发成功洗白长期不稳定）
+- **成功不清组记录、也不解冷却**：只清连续异常；冷却必须走完时长（并发窗口里的个别成功不能洗白 5 组证据）
 - **冷却不续期**：冷却期内即使再失败也不延长，固定时长到期即恢复
-- **组内全部冷却**：直接返回结构化 5xx（`all-cooling`），不再逐个打一遍
+- **按请求计数**：同一请求的多轮重试（`retry`）只记 1 次，避免阈值被放大 `retry+1` 倍
+- **单后端 / 末位后端同样受保护**：它们失败时错误直接透传客户端，但**照样记账**（早期版本漏在这里，导致 65% 的单后端路由从不冷却）
+- **组内全部冷却**：`503` + `Retry-After`（最短剩余秒），不再逐个打一遍
 - **不计入的场景**：400/404（模型名错配）与客户端主动取消不计异常，避免烧掉组额度
 - 与既有熔断器**并存**：熔断管秒级/分钟级瞬时抖动，本机制管小时级「这个源今天废了」
+- **状态跨重启保留**：落盘在 `~/.wb-switch/gateway/seq-state.json`（原子写），装新版/切源重启不会丢冷却
 
 配置全部可通过 `routes.json` 的 `scheduler` 段覆盖，热加载即时生效（改完不用重启网关）。
-状态查看：`GET /wb-gateway/stats` 的 `sequence` 字段（各模型 `consecutive` / `groups` / `cooling` / `cooldownRemainMs`）。
+`round-robin` 会轮转起始位置，与「严格按序」语义互斥——需要严格顺序时保持 `priority`。
+状态查看：`wb-switch gateway status`，或 `GET /wb-gateway/stats` 的 `sequence` 字段
+（`consecutive` / `groups` / `cooling` / `cooldownRemainMs` / `enterCount` / `lastCooldownAt`）。
 
 ## 组合（v1.9）：多源模型聚合 + 追加模式
 

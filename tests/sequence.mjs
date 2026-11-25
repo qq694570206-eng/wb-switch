@@ -3,6 +3,9 @@
  * run: node tests/sequence.mjs
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   SequenceScheduler,
   DEFAULT_SEQ_CONFIG,
@@ -44,10 +47,19 @@ ok('配置归一化：合法自定义生效', () => {
 ok('routes.json 读 scheduler 段（含缺省回退）', () => {
   assert.deepEqual(
     seqConfigFromRoutes({ scheduler: { groupSize: 7, groupThreshold: 4, cooldownMs: 7200000 } }),
-    { groupSize: 7, groupThreshold: 4, cooldownMs: 7200000 },
+    { groupSize: 7, groupThreshold: 4, cooldownMs: 7200000, cooldownJitter: 0.1 },
   );
   assert.deepEqual(seqConfigFromRoutes({}), { ...DEFAULT_SEQ_CONFIG });
   assert.deepEqual(seqConfigFromRoutes({ scheduler: 'bad' }), { ...DEFAULT_SEQ_CONFIG });
+});
+
+ok('部分字段配置：未写的沿用当前值，不回退内置默认', () => {
+  const cur = { groupSize: 3, groupThreshold: 2, cooldownMs: 120000, cooldownJitter: 0 };
+  const c = seqConfigFromRoutes({ scheduler: { groupSize: 7 } }, cur);
+  assert.equal(c.groupSize, 7);
+  assert.equal(c.groupThreshold, 2, '未写的 groupThreshold 保持当前值');
+  assert.equal(c.cooldownMs, 120000, '未写的 cooldownMs 保持当前值');
+  assert.equal(c.cooldownJitter, 0, '未写的 cooldownJitter 保持当前值');
 });
 
 // ── 2. 顺序调度与跳过 ───────────────────────────────────────
@@ -101,9 +113,22 @@ ok('49 次失败 = 4 组（未冷却），50 次成第 5 组进冷却', () => {
   assert.equal(s.snapshot()[0].groups, 4);
   assert.equal(s.isSkipped('a/1'), false);
   const r = s.recordFail('a/1'); // 第 50 次
-  assert.equal(r.groups, 0, '进冷却时组数清零');
+  assert.equal(r.groups, 5, '进冷却时组数保留（作为「因达阈值而冷却」的证据）');
   assert.equal(r.enteredCooldown, true);
   assert.equal(s.isSkipped('a/1'), true);
+});
+
+ok('同一请求的多轮重试只计一次（rid 去重）', () => {
+  const s = new SequenceScheduler({ groupSize: 2, groupThreshold: 5, cooldownMs: 3600_000 });
+  // 一次请求内部重试 4 轮 → 只应计 1 次
+  for (let i = 0; i < 4; i++) {
+    const r = s.recordFail('a/1', 'rid-1');
+    assert.equal(r.counted, i === 0, `第 ${i + 1} 次上报 counted`);
+  }
+  assert.equal(s.snapshot()[0].consecutive, 1, '一个请求只记 1 次异常');
+  // 换一个请求 → 正常计数
+  assert.equal(s.recordFail('a/1', 'rid-2').counted, true);
+  assert.equal(s.snapshot()[0].groups, 1, '2 个请求 → 1 组');
 });
 
 ok('成功清连续异常，但组记录保留', () => {
@@ -173,13 +198,15 @@ ok('解禁后再次达到阈值 → 再次冷却（循环可用）', () => {
   assert.equal(s.isSkipped('a/1'), true, '再次冷却');
 });
 
-ok('成功解禁冷却中的模型（源恢复即用）', () => {
+ok('冷却期内成功不解禁（需求：冷却期内持续跳过）', () => {
   const s = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 3600_000 });
   s.recordFail('a/1');
   assert.equal(s.isSkipped('a/1'), true);
-  s.recordOk('a/1'); // 冷却中被（并发窗口）打到且成功
-  assert.equal(s.isSkipped('a/1'), false);
-  assert.equal(s.snapshot()[0].groups, 0, '组记录也清零（完全恢复）');
+  s.recordOk('a/1'); // 并发窗口里漏出去的请求成功了
+  assert.equal(s.isSkipped('a/1'), true, '单个成功不能撤销刚判定的冷却');
+  assert.equal(s.snapshot()[0].consecutive, 0, '连续异常仍被清零');
+  const r = s.recordFail('a/1'); // 冷却中再失败
+  assert.equal(r.counted, false, '冷却中失败不计数、不续期');
 });
 
 // ── 5. 热更新 / 快照 / reset ───────────────────────────────
@@ -214,7 +241,45 @@ ok('快照字段完整', () => {
   assert.equal(snap[0].cooling, true);
   assert.equal(snap[0].skipped, true);
   assert.ok(snap[0].cooldownRemainMs > 0);
-  assert.ok(snap[0].cooldownRemainMs <= 3600_000);
+  assert.ok(snap[0].cooldownRemainMs <= 3600_000 * 1.1, '冷却含 ±10% 抖动');
+  assert.equal(snap[0].enterCount, 1);
+  assert.ok(snap[0].lastCooldownAt.length > 0);
+  assert.ok(snap[0].lastFailAt.length > 0);
+});
+
+ok('冷却抖动在 ±10% 区间内', () => {
+  for (let i = 0; i < 20; i++) {
+    const s = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 100_000 });
+    s.recordFail('a/1');
+    const remain = s.cooldownRemainMs('a/1');
+    assert.ok(remain > 90_000 && remain <= 110_000, `实际 ${remain}`);
+  }
+});
+
+// ── 6. 持久化（跨网关重启保留冷却）────────────────────────
+ok('状态落盘 → 新实例能读回冷却，且不读回过期冷却', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seq-state-'));
+  const file = path.join(dir, 'seq-state.json');
+  try {
+    const a = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 3_600_000, statePath: file });
+    a.recordFail('x/1', 'rid-a');
+    a.flush();
+    const b = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 3_600_000, statePath: file });
+    assert.equal(b.isSkipped('x/1'), true, '重启后仍在冷却');
+    assert.equal(b.snapshot()[0].enterCount, 1, '历史证据保留');
+
+    // 把冷却改成已过期再落盘 → 新实例应丢弃该条
+    const c = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 1000, statePath: file });
+    c.recordFail('y/1');
+    c.flush();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw.states['y/1'].cooldownUntil = Date.now() - 1000;
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const d = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 1000, statePath: file });
+    assert.equal(d.isSkipped('y/1'), false, '过期冷却不被恢复');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ── 6. 不同模型独立计数 ───────────────────────────────────

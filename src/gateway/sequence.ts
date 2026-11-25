@@ -11,25 +11,39 @@
  *        │           │ 每 10 次（groupSize，可配）→ groups++
  *        │           │ groups ≥ 5（groupThreshold，可配）→ 进入冷却（cooldownMs，可配，默认 2.5h）
  *        │           ▼
- *        │        冷却中（isSkipped = true，调度必须跳过）
+ *        │        冷却中（isSkipped = true，调度必须跳过；期间成功也不解禁）
  *        │           │ 到期 → 全部重置（consecutive=0, groups=0）→ 重新纳入
  *        ▼
  *      成功 → consecutive=0（groups 保留）
  *
  * 设计取舍：
- *   - 内存态、按请求惰性检查（无定时器线程），进程重启清零——本地网关可接受
- *   - 冷却结束不自动「探测」，直接按原顺序归位：因为组内本来就有多个模型互相兜底，
+ *   - 冷却到期按请求惰性检查（无定时器线程）；状态落盘后可跨重启保留
+ *   - 冷却结束不自动「探测」，直接按原顺序归位：组内本来就有多个模型互相兜底，
  *     探测语义与 BackendHealthTable 重复；这里管的是「别反复打已知限流的源」
+ *   - 冷却时长按 cooldownJitter 抖动，避免同批后端在同一秒集体解禁造成脉冲
+ *   - **同一请求的多轮重试只计一次**（reqKey 去重）：否则 retry=N 会让「10 次异常」
+ *     实际变成「10/(N+1) 个请求」，阈值语义被放大
  */
+
+import fs from 'node:fs';
+import path from 'node:path';
 
 /** 单个模型的调度状态 */
 interface SeqState {
   /** 连续异常次数（成功清零） */
   consecutive: number;
-  /** 已累计的异常组数（成功不清零，冷却结束清零） */
+  /** 已累计的异常组数（成功不清零；冷却结束清零） */
   groups: number;
   /** 冷却截止时间戳（0 = 未在冷却） */
   cooldownUntil: number;
+  /** 累计进入冷却次数（仅观测，不参与判定） */
+  enterCount: number;
+  /** 最近一次进入冷却的时间戳（0 = 从未） */
+  lastCooldownAt: number;
+  /** 最近一次计数的请求 id（同请求多轮重试去重） */
+  lastReq: string;
+  /** 最近一次失败时间戳（0 = 从未） */
+  lastFailAt: number;
 }
 
 /** 调度配置（全部可配，routes.json 顶层 scheduler 字段） */
@@ -38,14 +52,17 @@ export interface SeqConfig {
   groupSize: number;
   /** 异常组达到多少组进入冷却（默认 5） */
   groupThreshold: number;
-  /** 冷却时长 ms（默认 2.5 小时 = 9000000，需求给 2–3 小时区间） */
+  /** 冷却基准时长 ms（默认 2.5 小时 = 9000000，需求给 2–3 小时区间） */
   cooldownMs: number;
+  /** 冷却抖动比例（0–0.5，默认 0.1 → 2.25–2.75h），0 = 不抖动 */
+  cooldownJitter: number;
 }
 
 export const DEFAULT_SEQ_CONFIG: SeqConfig = {
   groupSize: 10,
   groupThreshold: 5,
   cooldownMs: 2.5 * 60 * 60 * 1000,
+  cooldownJitter: 0.1,
 };
 
 export interface SeqSnapshot {
@@ -56,22 +73,52 @@ export interface SeqSnapshot {
   cooldownRemainMs: number;
   /** 本模型是否应被调度跳过 */
   skipped: boolean;
+  /** 累计进入冷却次数 */
+  enterCount: number;
+  /** 最近一次进入冷却的时间（ISO，空串 = 从未） */
+  lastCooldownAt: string;
+  /** 最近一次失败时间（ISO，空串 = 从未） */
+  lastFailAt: string;
+}
+
+/** 构造函数参数：调度配置 + 可选的状态落盘路径 */
+export type SequenceSchedulerOptions = Partial<SeqConfig> & { statePath?: string };
+
+/** 落盘结构（version 用于未来迁移） */
+interface PersistedState {
+  version: 1;
+  savedAt: string;
+  states: Record<string, Omit<SeqState, 'lastReq'>>;
+}
+
+/** 一次失败上报后的状态迁移描述 */
+export interface SeqTransition {
+  consecutive: number;
+  groups: number;
+  enteredCooldown: boolean;
+  /** 本次是否真的计入了计数（冷却中 / 同请求重复上报 → false） */
+  counted: boolean;
 }
 
 /**
  * 顺序调度器。
  *
  * 用法（调用方 = 网关请求主循环）：
- *   const ordered = seq.pick(usable, key => ...);   // 或直接 order(usable)
- *   ...请求失败 → seq.recordFail(key)
+ *   const ordered = seq.order(usable, b => `${b.profile}/${b.model}`);
+ *   ...请求失败 → seq.recordFail(key, rid)   // rid 用于「同请求只计一次」
  *   ...请求成功 → seq.recordOk(key)
  */
 export class SequenceScheduler {
   private states = new Map<string, SeqState>();
   private cfg: SeqConfig;
+  private statePath?: string;
+  private saveTimer: NodeJS.Timeout | null = null;
 
-  constructor(cfg: Partial<SeqConfig> = {}) {
+  constructor(opts: SequenceSchedulerOptions = {}) {
+    const { statePath, ...cfg } = opts;
     this.cfg = normalizeSeqConfig(cfg);
+    this.statePath = statePath;
+    this.load();
   }
 
   /** 热更新配置（routes.json scheduler 段变更时调用；只影响后续判定，不动已有状态） */
@@ -88,7 +135,8 @@ export class SequenceScheduler {
     const s = this.states.get(key);
     if (!s || s.cooldownUntil === 0) return false;
     if (Date.now() >= s.cooldownUntil) {
-      this.reclaimOne(key, s); // 到期：重置并重新纳入（惰性回收，无定时器）
+      this.reclaimOne(s); // 到期：重置并重新纳入（惰性回收，无定时器）
+      this.scheduleSave();
       return false;
     }
     return true;
@@ -112,61 +160,83 @@ export class SequenceScheduler {
     const out: T[] = [];
     for (const b of backends) {
       if (!this.isSkipped(keyOf(b))) out.push(b);
-      else if (!out.length) {
-        // 首个模型冷却中也继续看后面的（严格顺序：第 1 个被剔除不代表后面全剔），
-        // 但要求「一旦有可用就不再掺冷却中的」——由下方全体剔除的兜底保证
-      }
     }
     return out;
   }
 
   /**
    * 记一次失败：consecutive++；每 groupSize 次成组；组数达阈值进入冷却。
-   * 返回值描述状态迁移，供调用方写日志 / 响应头。
+   *
+   * @param reqKey 请求 id（rid）。同一后端在同一请求的多轮重试里只计一次，
+   *               避免 retry=N 把「10 次异常」放大成「10/(N+1) 个请求」。
    */
-  recordFail(key: string): { consecutive: number; groups: number; enteredCooldown: boolean } {
+  recordFail(key: string, reqKey = ''): SeqTransition {
     const s = this.ensure(key);
-    // 冷却中再失败：不动组计数（冷却期本来就该跳过，打到说明并发窗口），只顺延冷却？
-    // 不顺延——避免「冷却被无限续期」；冷却语义是固定时长。
-    if (s.cooldownUntil > Date.now()) {
-      return { consecutive: s.consecutive, groups: s.groups, enteredCooldown: false };
+    const t = Date.now();
+
+    // 冷却已到期但尚未被 order()/isSkipped() 回收：先按到期重置，再正常计数
+    if (s.cooldownUntil > 0 && t >= s.cooldownUntil) this.reclaimOne(s);
+
+    // 冷却中再失败：不计、不续期（冷却语义是固定时长，避免被无限延长）
+    if (s.cooldownUntil > t) {
+      return { consecutive: s.consecutive, groups: s.groups, enteredCooldown: false, counted: false };
     }
+
+    // 同一请求的多轮重试：只计第一次
+    if (reqKey && s.lastReq === reqKey) {
+      return { consecutive: s.consecutive, groups: s.groups, enteredCooldown: false, counted: false };
+    }
+    s.lastReq = reqKey;
+    s.lastFailAt = t;
+
     s.consecutive++;
     let enteredCooldown = false;
     if (s.consecutive >= this.cfg.groupSize) {
       s.consecutive = 0;
       s.groups++;
       if (s.groups >= this.cfg.groupThreshold) {
-        s.cooldownUntil = Date.now() + this.cfg.cooldownMs;
-        s.groups = 0; // 冷却后重置：异常次数与异常记录都清零（需求原文）
+        s.cooldownUntil = t + this.cooldownSpan();
+        s.enterCount++;
+        s.lastCooldownAt = t;
+        // groups 刻意不清零：留作「因达阈值而冷却」的证据，到期时由 reclaimOne 统一重置
         enteredCooldown = true;
       }
     }
-    return { consecutive: s.consecutive, groups: s.groups, enteredCooldown };
+    this.scheduleSave();
+    return { consecutive: s.consecutive, groups: s.groups, enteredCooldown, counted: true };
   }
 
-  /** 记一次成功：清连续异常，保留组记录（需求原文：成功清 consecutive，不清 groups） */
+  /**
+   * 记一次成功：清连续异常，保留组记录（需求原文）。
+   * **不解冷却**——需求要求「冷却期内持续跳过」；并发窗口里漏出去的成功请求
+   * 不能把刚判定的问题源立刻放回来（否则 5 组证据白攒）。
+   */
   recordOk(key: string): void {
     const s = this.states.get(key);
-    if (!s) return;
+    if (!s || s.consecutive === 0) return; // 无变化，省一次落盘
     s.consecutive = 0;
-    // 成功同样结束冷却（万一冷却中被打且成功了，说明源恢复了）
-    if (s.cooldownUntil > Date.now()) s.cooldownUntil = 0;
+    this.scheduleSave();
   }
 
   /** 冷却到期的惰性回收：重置状态并重新纳入调度 */
   private reclaim(): void {
     const now = Date.now();
-    for (const [k, s] of this.states) {
-      if (s.cooldownUntil > 0 && now >= s.cooldownUntil) this.reclaimOne(k, s);
+    let changed = false;
+    for (const s of this.states.values()) {
+      if (s.cooldownUntil > 0 && now >= s.cooldownUntil) {
+        this.reclaimOne(s);
+        changed = true;
+      }
     }
+    if (changed) this.scheduleSave();
   }
 
   /** 重置单个到期状态（需求原文：冷却结束后重置异常次数与异常记录并重新纳入） */
-  private reclaimOne(_key: string, s: SeqState): void {
+  private reclaimOne(s: SeqState): void {
     s.cooldownUntil = 0;
     s.consecutive = 0;
     s.groups = 0;
+    // enterCount / lastCooldownAt / lastFailAt 保留：它们是历史证据，不参与判定
   }
 
   /** 全部模型当前是否都不可用（调度层快速失败用） */
@@ -186,23 +256,119 @@ export class SequenceScheduler {
         cooling: s.cooldownUntil > Date.now(),
         cooldownRemainMs: this.cooldownRemainMs(key),
         skipped: this.isSkipped(key),
+        enterCount: s.enterCount,
+        lastCooldownAt: s.lastCooldownAt ? new Date(s.lastCooldownAt).toISOString() : '',
+        lastFailAt: s.lastFailAt ? new Date(s.lastFailAt).toISOString() : '',
       });
     }
     return out.sort((a, b) => a.key.localeCompare(b.key));
   }
 
-  /** 清空状态（测试用） */
+  /** 清空状态（测试 / 手动解禁用） */
   reset(): void {
     this.states.clear();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.flush();
   }
 
   private ensure(key: string): SeqState {
     let s = this.states.get(key);
     if (!s) {
-      s = { consecutive: 0, groups: 0, cooldownUntil: 0 };
+      s = {
+        consecutive: 0,
+        groups: 0,
+        cooldownUntil: 0,
+        enterCount: 0,
+        lastCooldownAt: 0,
+        lastReq: '',
+        lastFailAt: 0,
+      };
       this.states.set(key, s);
     }
     return s;
+  }
+
+  /** 实际冷却时长：基准 ×(1±jitter)，避免同批后端同时解禁造成脉冲 */
+  private cooldownSpan(): number {
+    const j = this.cfg.cooldownJitter;
+    if (!j) return this.cfg.cooldownMs;
+    const factor = 1 + (Math.random() * 2 - 1) * j;
+    return Math.max(1000, Math.round(this.cfg.cooldownMs * factor));
+  }
+
+  // ── 持久化 ────────────────────────────────────────────────
+  // 冷却动辄 2.5 小时，而网关会因装新版 / 切源 / gateway restart 频繁重启；
+  // 纯内存会让冷却永远活不过一次重启，所以状态落盘（原子写 + 去抖）。
+
+  private scheduleSave(): void {
+    if (!this.statePath || this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.flush();
+    }, 200);
+    this.saveTimer.unref?.();
+  }
+
+  /** 立即落盘（进程退出 / 测试断言用） */
+  flush(): void {
+    if (!this.statePath) return;
+    try {
+      const states: Record<string, Omit<SeqState, 'lastReq'>> = {};
+      for (const [k, s] of this.states) {
+        const { lastReq: _drop, ...rest } = s;
+        states[k] = rest;
+      }
+      const payload: PersistedState = {
+        version: 1,
+        savedAt: new Date().toISOString(),
+        states,
+      };
+      fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
+      const tmp = `${this.statePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload));
+      fs.renameSync(tmp, this.statePath);
+    } catch {
+      /* 落盘失败不影响调度（内存态仍然正确） */
+    }
+  }
+
+  private load(): void {
+    if (!this.statePath) return;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.statePath, 'utf8');
+    } catch {
+      return; // 首次运行
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      if (parsed.version !== 1 || !parsed.states) return;
+      const now = Date.now();
+      const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? Math.max(0, x) : 0);
+      for (const [key, v] of Object.entries(parsed.states)) {
+        if (!v || typeof v !== 'object') continue;
+        const st: SeqState = {
+          consecutive: num(v.consecutive),
+          groups: num(v.groups),
+          cooldownUntil: num(v.cooldownUntil),
+          enterCount: num(v.enterCount),
+          lastCooldownAt: num(v.lastCooldownAt),
+          lastReq: '',
+          lastFailAt: num(v.lastFailAt),
+        };
+        // 冷却已过期：等同于到期重置，直接丢弃
+        if (st.cooldownUntil > 0 && now >= st.cooldownUntil) continue;
+        // 陈旧的非冷却计数（> 24h 没失败）也丢弃，避免重启后带着远古计数
+        if (st.cooldownUntil === 0 && st.lastFailAt > 0 && now - st.lastFailAt > 24 * 3600_000) continue;
+        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0) continue;
+        this.states.set(key, st);
+      }
+    } catch {
+      /* 损坏的状态文件当空处理，不影响启动 */
+    }
   }
 }
 
@@ -218,24 +384,37 @@ export function normalizeSeqConfig(p: Partial<SeqConfig>): SeqConfig {
       typeof p.cooldownMs === 'number' && Number.isFinite(p.cooldownMs) && p.cooldownMs >= 1000
         ? Math.floor(p.cooldownMs)
         : DEFAULT_SEQ_CONFIG.cooldownMs,
+    cooldownJitter:
+      typeof p.cooldownJitter === 'number' && Number.isFinite(p.cooldownJitter) && p.cooldownJitter >= 0
+        ? Math.min(p.cooldownJitter, 0.5)
+        : DEFAULT_SEQ_CONFIG.cooldownJitter,
   };
 }
 
 /**
- * 从 routes.json 顶层读 scheduler 段（可选；不存在用默认）。
+ * 从 routes.json 顶层读 scheduler 段（可选）。
  * routes.json 里形如：
  *   { "port": 7533, ..., "scheduler": { "groupSize": 10, "groupThreshold": 5, "cooldownMs": 9000000 } }
+ *
+ * `defaults` 传当前生效配置：文件里**只写了部分字段**时，未写的沿用当前值，
+ * 而不是回退内置默认（否则热加载会把用户调过的参数悄悄打回 10/5/2.5h）。
  */
 export function seqConfigFromRoutes(
   file: object,
   defaults: Partial<SeqConfig> = {},
 ): SeqConfig {
+  const base = normalizeSeqConfig(defaults);
   const raw = (file as { scheduler?: unknown }).scheduler;
-  if (!raw || typeof raw !== 'object') return normalizeSeqConfig(defaults);
+  if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Record<string, unknown>;
+  const pick = (k: keyof SeqConfig): number => {
+    const v = obj[k];
+    return typeof v === 'number' && Number.isFinite(v) ? v : base[k];
+  };
   return normalizeSeqConfig({
-    groupSize: obj.groupSize as unknown,
-    groupThreshold: obj.groupThreshold as unknown,
-    cooldownMs: obj.cooldownMs as unknown,
-  } as Partial<SeqConfig>);
+    groupSize: pick('groupSize'),
+    groupThreshold: pick('groupThreshold'),
+    cooldownMs: pick('cooldownMs'),
+    cooldownJitter: pick('cooldownJitter'),
+  });
 }

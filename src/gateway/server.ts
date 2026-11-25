@@ -87,7 +87,11 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
     const cfgRef = { cfg: resolveRuntimeConfig(bootRoutes) };
     const health = new BackendHealthTable(DEFAULT_HEALTH_CONFIG);
-    const seq = new SequenceScheduler(seqConfigFromRoutes(bootRoutes));
+    // 状态落盘：冷却动辄 2.5h，而网关会因装新版/切源/restart 重启，纯内存等于冷却作废
+    const seq = new SequenceScheduler({
+      ...seqConfigFromRoutes(bootRoutes),
+      statePath: path.join(gatewayDataDir(), 'seq-state.json'),
+    });
     const rrCursors = new Map<string, number>();
 
     let lastGoodRoutes: RouteEntry[] = bootRoutes.routes;
@@ -272,8 +276,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
       // v3：组内全部模型都在冷却期 → 快速失败，不再逐个打已知不可用的源
       if (ordered.length === 0) {
-        const cooling = usable.map(b => `${b.profile}/${b.model}:${seq.cooldownRemainMs(`${b.profile}/${b.model}`)}ms`).join(', ');
-        writeFinalFailure(res, rid, route.alias, ['all-cooling'], '组内全部模型均在冷却期（限流保护）');
+        const remains = usable.map(b => seq.cooldownRemainMs(`${b.profile}/${b.model}`));
+        const cooling = usable.map((b, i) => `${b.profile}/${b.model}:${remains[i]}ms`).join(', ');
+        const minRemain = Math.max(1000, Math.min(...remains));
+        // 503 + Retry-After：让客户端知道「等多久再来」，而不是盲目重试把冷却又撑爆
+        writeFinalFailure(res, rid, route.alias, ['all-cooling'], '组内全部模型均在冷却期（限流保护）', {
+          status: 503,
+          retryAfterMs: minRemain,
+        });
         writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: `all cooling (${cooling})` });
         return;
       }
@@ -328,7 +338,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, responsesCtx);
+            }, responsesCtx, maxAttempts);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey); // v3：成功清连续异常（组记录保留）
@@ -336,23 +346,28 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               health.releaseProbeSlot(bKey);
               return;
             }
-            if (result.outcome === 'final') {
-              attemptsLog.push(`${bKey}:${result.detail ?? 'final'}`);
-              health.releaseProbeSlot(bKey);
-              return; // 最终失败已回复客户端
-            }
-
+            // ── 失败记账（必须早于 final 返回）──
+            // final 分支是「最后一个后端失败，错误已透传给客户端」，它同样是一次真实失败；
+            // 早期实现把它 return 在记账之前，导致单后端路由（占多数）与每个路由的末位后端
+            // 永远不会累计异常、永远不会冷却——保护形同虚设。
             const fc = result.failure!;
             attemptFailure = `${fc.kind}:${fc.detail}`;
             recordFailureToHealth(health, bKey, fc);
             // v3：非客户端错误（429/限流/5xx/超时等真实异常）才计连续异常；
-            // 400/404 多半是模型名错配，重试没意义，但也不该烧掉组额度
+            // 400/404 多半是模型名错配，重试没意义，但也不该烧掉组额度。
+            // rid 去重：同一请求的多轮重试只计一次，避免 retry=N 把阈值放大 N 倍。
             if (fc.kind !== 'client') {
-              const seqr = seq.recordFail(bKey);
+              const seqr = seq.recordFail(bKey, rid);
               if (seqr.enteredCooldown) {
                 attemptsLog.push(`${bKey}:cooldown-${seq.getConfig().cooldownMs}ms`);
                 writeLog({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `连续异常达 ${seq.getConfig().groupThreshold} 组，冷却 ${Math.round(seq.getConfig().cooldownMs / 60000)} 分钟` });
               }
+            }
+
+            if (result.outcome === 'final') {
+              attemptsLog.push(`${bKey}:${result.detail ?? 'final'}`);
+              health.releaseProbeSlot(bKey);
+              return; // 最终失败已回复客户端
             }
 
             // 非瞬时类：不重试本后端，立即切换
@@ -419,6 +434,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       writeLog: (l: LogLine) => void,
       imagesCtx?: ImagesContext,
       responsesCtx?: { model: string; stream: boolean } | null,
+      maxAttempts = 1,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -478,7 +494,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 const errBody = Buffer.concat(chunks).toString('utf8');
                 const fc = classifyFailure(status, errBody, retryAfter);
 
-                if (fc && !isLast) {
+                // 本后端是否还有重试价值：
+                //   - 非最后后端：直接把失败交给主循环去切下一个（原有行为）
+                //   - 最后/唯一后端：只有「瞬时类 + 仍有重试次数」才原地重试。
+                //     早期实现是 `!isLast` 才 retry，导致最后一个后端一次都不重试，
+                //     retry 配置对单后端路由（占多数）完全无效——瞬时抖动本来能救回来。
+                const canRetryHere = !!fc && (!isLast || (fc.kind === 'transient' && attempt < maxAttempts));
+                if (fc && canRetryHere) {
                   writeLog({
                     ts: now(), rid, alias, backend: backendLabel, status,
                     ms: Date.now() - started, bytes: 0, attempt,
@@ -757,6 +779,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       alias: string,
       attempts: string[],
       reason: string,
+      opts: { status?: number; retryAfterMs?: number } = {},
     ): void {
       if (res.headersSent) {
         try { res.end(); } catch { /* ignore */ }
@@ -764,7 +787,11 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       }
       try {
         res.setHeader('x-wb-gateway', `rid=${rid},attempts=${attempts.map(a => a.replace(/,/g, ';')).join('|')}`);
-        res.writeHead(502, { 'Content-Type': 'application/json' });
+        const headers: Record<string, string | number> = { 'Content-Type': 'application/json' };
+        if (opts.retryAfterMs && opts.retryAfterMs > 0) {
+          headers['Retry-After'] = Math.ceil(opts.retryAfterMs / 1000);
+        }
+        res.writeHead(opts.status ?? 502, headers);
         res.end(JSON.stringify({
           error: {
             message: `wb-gateway: 全部后端失败（${reason}）`,
