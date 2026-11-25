@@ -156,16 +156,23 @@ export function writeRoutes(root: string, file: RoutesFile): void {
 }
 
 /**
- * 把组合（combo）成员合入路由表：组合每个成员 alias 一条路由，
- * sources 即按序 fallback 链（与手写 routes.json 完全同构）。
- * 已存在的同名 alias 覆盖（组合是最新意图）。
+ * 把组合（combo）合入路由表：**组合整体是一条路由**。
+ *   - alias = 组合名（WorkBuddy 里组合就是这一个模型名）
+ *   - backends = 全体成员的 sources 按成员顺序扁平化
+ *     （成员 1 的整条备用链 → 成员 2 的整条备用链 → …）
+ * 已存在的同名 alias 覆盖（组合是最新意图）；
+ * 旧版「按成员 alias 各建一条路由」的遗留路由一并清理。
  */
 export function mergeComboIntoRoutes(root: string, comboPath: import('../types.js').Profile): RoutesFile {
   const file = readRoutes(root);
   const members = comboPath.combo ?? [];
-  for (const m of members) {
-    file.routes = file.routes.filter(r => r.alias !== m.alias);
-    file.routes.push({ alias: m.alias, backends: m.sources.map(s => ({ profile: s.profile, model: s.model })) });
+  const legacy = new Set(members.map(m => m.alias));
+  file.routes = file.routes.filter(r => !legacy.has(r.alias) && r.alias !== comboPath.name);
+  const backends = members.flatMap(m =>
+    (m.sources ?? []).map(s => ({ profile: s.profile, model: s.model })),
+  );
+  if (backends.length > 0) {
+    file.routes.push({ alias: comboPath.name, backends });
   }
   file.routes.sort((a, b) => a.alias.localeCompare(b.alias, 'zh-CN'));
   writeRoutes(root, file);

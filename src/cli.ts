@@ -82,6 +82,7 @@ import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
 import { probeProvider, probeModel, updateHealth, readHealth, type ProbeResult } from './gateway/probe.js';
+import { mergeComboIntoRoutes } from './gateway/routes.js';
 import {
   c,
   confirm,
@@ -734,6 +735,11 @@ function cmdUse(a: Args, nameArg?: string): number {
       process.stdout.write(`  模型数    ${profile.models.length}\n`);
       return ExitCode.OK;
     }
+    // 组合：切换时同步把组合级路由合入共享路由表（alias=组合名），
+    // 否则目标工具指向组合，网关却不认识 → 404
+    if (profile.type === 'combo' && Array.isArray(profile.combo)) {
+      mergeComboIntoRoutes(r, profile);
+    }
     const res = target.writeModels(profile.models);
     setActive(r, profile.name, readState(r).lastBackup ?? null);
     const vendor = profile.models[0]?.vendor || 'Custom';
@@ -749,7 +755,8 @@ function cmdUse(a: Args, nameArg?: string): number {
   }
 
   // 组合分流：组合的「选中」是追加模式——不覆盖当前已选源，
-  // 组合条目按序追加到 models.json 尾部（普通源逻辑保持整体替换不变）
+  // 组合作为一个独立模型（id=组合名，指向网关）追加到 models.json 尾部
+  // （普通源逻辑保持整体替换不变）
   try {
     const profile = loadProfile(r, name);
     if (profile.type === 'combo') {
@@ -830,7 +837,7 @@ function cmdUse(a: Args, nameArg?: string): number {
   return ExitCode.OK;
 }
 
-/** use <组合名>：追加模式（不覆盖当前源，组合条目按序追加到尾部） */
+/** use <组合名>：追加模式（不覆盖当前源，组合=一个独立模型追加到尾部） */
 function cmdUseCombo(a: Args, name: string, root: string): number {
   const policyRaw = (() => {
     const v = a.flags.get('on-conflict') ?? a.flags.get('conflict');
@@ -856,7 +863,7 @@ function cmdUseCombo(a: Args, name: string, root: string): number {
     return ExitCode.OK;
   }
 
-  const bits = [`${result.added.length} 个成员已追加`];
+  const bits = [`${result.added.length} 个组合模型已追加`];
   if (result.skipped.length) bits.push(`${result.skipped.length} 个跳过`);
   if (result.renamed.length) bits.push(`${result.renamed.length} 个改名`);
   ok(`组合「${c.bold(c.cyan(result.name))}」已按追加模式选中（${bits.join(' · ')}）。`);
@@ -866,7 +873,7 @@ function cmdUseCombo(a: Args, name: string, root: string): number {
   }
   process.stdout.write(`  ${c.gray('追加顺序')} ${result.appended.join(c.gray(' → '))}\n`);
   process.stdout.write(
-    `\n${c.yellow('提示')} 组合成员经本地网关转发（fallback 链重试 10 次后切下一个源）；确保网关在运行：wb-switch gateway start\n`,
+    `\n${c.yellow('提示')} 组合模型经本地网关按成员顺序调度（失败自动切下一个后端）；确保网关在运行：wb-switch gateway start\n`,
   );
   return ExitCode.OK;
 }

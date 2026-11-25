@@ -85,9 +85,17 @@ export function responsesToChat(body: Record<string, unknown>): {
   if (body.stream === true) payload.stream = true;
 
   // 4) 推理强度
+  // Codex 可能发 "none"（用户在模型目录里选了 Disable Thinking），
+  // 但 chat 上游（如商汤）只认 low/medium/high，"none" 直接透传会 400：
+  //   field ReasoningEffort invalid, should be one of: low, high, max
+  // 处理：无效值整段丢弃 —— 上游缺省会用自家的默认强度，比硬翻译成 low 更保守。
   const reasoning = body.reasoning as { effort?: unknown } | undefined;
   if (reasoning && typeof reasoning.effort === 'string') {
-    payload.reasoning_effort = reasoning.effort;
+    const effort = reasoning.effort.trim();
+    if (/^(low|medium|high|max|minimal)$/i.test(effort)) {
+      payload.reasoning_effort = effort.toLowerCase() === 'minimal' ? 'low' : effort;
+    }
+    // "none" / 其它：不传，让上游走默认
   }
 
   // 5) 工具：responses 是扁平 function，chat 要包一层 function

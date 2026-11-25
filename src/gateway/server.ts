@@ -169,6 +169,16 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         return;
       }
 
+      // 手动解禁：清空顺序调度的异常计数与冷却（页面上「全部恢复」按钮用）
+      if (req.method === 'POST' && url === '/wb-gateway/sequence/reset') {
+        const before = seq.snapshot().length;
+        seq.reset();
+        req.resume(); // 排空 body，避免 keep-alive 连接上残留字节影响下一个请求
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, cleared: before, ts: now() }));
+        return;
+      }
+
       if (req.method === 'GET' && (url === '/v1/models' || url === '/v1/models/')) {
         const models = [...routeMap.keys()].sort().map(id => ({ id, object: 'model', owned_by: 'wb-gateway' }));
         res.writeHead(200, { 'Content-Type': 'application/json' });

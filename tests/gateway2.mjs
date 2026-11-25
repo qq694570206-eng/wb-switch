@@ -158,8 +158,8 @@ const routes = JSON.parse(fs.readFileSync(routesFile, 'utf8'));
 routes.retry = 3; // 显式 3 次重试（与默认一致，明确化）
 fs.writeFileSync(routesFile, JSON.stringify(routes));
 
-// ── 启动网关 ──
-const gwPort = 17535;
+// ── 启动网关（端口与 gateway.mjs 的 17535 错开：SIGTERM 后端口释放有延迟，撞上会打到上一个测试的网关） ──
+const gwPort = 17536;
 const { spawn } = await import('node:child_process');
 const gw = spawn('node', [CLI, 'gateway', 'run', '--port', String(gwPort)], {
   env: { ...process.env, WB_CONFIG_DIR: ROOT, WB_SWITCH_HOME: ROOT },

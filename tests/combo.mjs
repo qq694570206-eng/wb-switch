@@ -119,9 +119,12 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
   check('成员别名不要求同名', comboFile.combo.some(m => m.alias === 'glm-any') && comboFile.combo.some(m => m.alias === 'beta-x'));
   check('成员 fallback 链 3 源', comboFile.combo[0].sources.length === 3);
 
-  // 组合成员应已合入 routes.json
+  // 组合整体应已合入 routes.json（alias=组合名，backends=成员链扁平化）
   const routes = JSON.parse(fs.readFileSync(gatewayPath('routes.json'), 'utf8'));
-  check('组合成员合入路由表', routes.routes.some(r => r.alias === 'glm-any' && r.backends.length === 3));
+  const comboRoute = routes.routes.find(r => r.alias === 'mycombo');
+  check('组合级路由已生成（alias=组合名）', Boolean(comboRoute));
+  check('组合路由 backends = 成员链扁平化（3+1）', comboRoute?.backends?.length === 4);
+  check('旧版成员 alias 路由不存在', !routes.routes.some(r => r.alias === 'glm-any' || r.alias === 'beta-x'));
 }
 
 // ── 2. 重名校验 ──
@@ -151,18 +154,20 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
   run(['combo', 'remove', 'prefixed']);
 }
 
-// ── 3. use <组合> = 追加模式 ──
+// ── 3. use <组合> = 追加模式（组合整体 = 一个独立模型） ──
 {
   const out = run(['use', 'mycombo']);
   check('use 组合走追加模式', out.includes('追加模式'));
   const models = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
   check('原 srcA 条目保留（alpha 还在）', models.some(m => m.id === 'alpha'));
   check('原 srcA 条目保留（glm-5.3 还在）', models.some(m => m.id === 'glm-5.3'));
-  check('组合成员按序追加（glm-any 在尾部）', models.some(m => m.id === 'glm-any') && models.some(m => m.id === 'beta-x'));
+  check('组合只追加一个条目（id=组合名）', models.filter(m => m.id === 'mycombo').length === 1);
+  check('组内模型不逐个进入 WorkBuddy', !models.some(m => m.id === 'glm-any') && !models.some(m => m.id === 'beta-x'));
+  const comboEntry = models.find(m => m.id === 'mycombo');
   const idxAlpha = models.findIndex(m => m.id === 'alpha');
-  const idxGlmAny = models.findIndex(m => m.id === 'glm-any');
-  check('追加在尾部（不覆盖）', idxGlmAny > idxAlpha);
-  check('组合条目指向网关', models.find(m => m.id === 'glm-any')?.url?.includes('127.0.0.1:7533'));
+  const idxCombo = models.findIndex(m => m.id === 'mycombo');
+  check('追加在尾部（不覆盖）', idxCombo > idxAlpha);
+  check('组合条目指向网关且 vendor=wb-combo', comboEntry?.url?.includes('127.0.0.1:7533') && comboEntry?.vendor === 'wb-combo');
 
   const state = JSON.parse(fs.readFileSync(dataPath('state.json'), 'utf8'));
   check('state.active 保持 srcA', state.active === 'srcA');
@@ -176,22 +181,37 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
   process.env.WB_SWITCH_HOME = ROOT;
   const { undoAppend } = await import(path.resolve('dist/appender.js'));
   const before = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
-  check('撤回前 glm-any 存在', before.some(m => m.id === 'glm-any'));
+  check('撤回前组合条目存在', before.some(m => m.id === 'mycombo'));
   const r = undoAppend('mycombo', { configDir: ROOT });
-  check('撤回返回移除的条目', Array.isArray(r.removed) && r.removed.includes('glm-any'), JSON.stringify(r));
+  check('撤回返回移除的条目', Array.isArray(r.removed) && r.removed.includes('mycombo'), JSON.stringify(r));
   const after = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
-  check('撤回后组合成员已移除', !after.some(m => m.id === 'glm-any'));
+  check('撤回后组合条目已移除', !after.some(m => m.id === 'mycombo'));
   check('撤回不影响原有源条目（alpha 还在）', after.some(m => m.id === 'alpha'));
   const st = JSON.parse(fs.readFileSync(dataPath('state.json'), 'utf8'));
   check('撤回后 appended 不再含 mycombo', !(st.appended ?? []).includes('mycombo'));
   const routes = JSON.parse(fs.readFileSync(gatewayPath('routes.json'), 'utf8'));
-  check('撤回后网关路由里组合 alias 已清理', !routes.routes.some(x => x.alias === 'glm-any'));
+  check('撤回后网关路由里组合 alias 已清理', !routes.routes.some(x => x.alias === 'mycombo'));
   // 撤回未追加过的名字要报错，不静默成功
   let threw = false;
   try { undoAppend('mycombo', { configDir: ROOT }); } catch { threw = true; }
   check('重复撤回会报错（幂等保护）', threw);
-  // 恢复现场供后续用例使用
+}
+
+// ── 3c. 旧版展开条目的迁移：遗留 wb-combo 条目在重新追加时被清除 ──
+{
+  // 模拟旧版行为：成员 alias 逐个写入 models.json（vendor=wb-combo，指向网关）
+  const models = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
+  models.push(
+    { ...entry('glm-any', 17533, 'wb-gateway'), vendor: 'wb-combo' },
+    { ...entry('beta-x', 17533, 'wb-gateway'), vendor: 'wb-combo' },
+  );
+  fs.writeFileSync(path.join(ROOT, 'models.json'), JSON.stringify(models));
+
   run(['use', 'mycombo']);
+  const after = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
+  check('旧版成员条目已被清除（迁移）', !after.some(m => m.id === 'glm-any' || m.id === 'beta-x'));
+  check('迁移后只剩组合单条目', after.filter(m => m.vendor === 'wb-combo').length === 1 && after.some(m => m.id === 'mycombo'));
+  check('普通条目不受迁移影响（alpha 还在）', after.some(m => m.id === 'alpha'));
 }
 
 // ── 4. 后续 append 普通源同样追加 ──
@@ -220,7 +240,7 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
 // ── 6. 网关 fallback：重试 N 次后切下一个源 ──
 {
   // 组合成员 glm-any 的链：srcA(A)→srcB(B)→srcDead(dead)
-  // srcA / srcB 都活着，第一个成功即可
+  // srcA / srcB 都活着，第一个成功即可（组合路由 alias = 组合名）
   const gwPort = 17534;
   const { spawn } = await import('node:child_process');
   const gw = spawn('node', [CLI, 'gateway', 'run', '--port', String(gwPort)], {
@@ -235,17 +255,17 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
   const r = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'glm-any', messages: [] }),
+    body: JSON.stringify({ model: 'mycombo', messages: [] }),
   });
   const body = await r.json();
-  check('组合成员经网关转发（首后端命中）', r.status === 200 && body.upstream === 'A');
+  check('组合模型经网关转发（首后端命中）', r.status === 200 && body.upstream === 'A');
 
-  // retry 验证：把路由改成 dead → B（retry=1 时 2 次尝试后转移）
+  // retry 验证：把组合路由改成 dead → B（retry=1 时 2 次尝试后转移）
   const routes = JSON.parse(fs.readFileSync(gatewayPath('routes.json'), 'utf8'));
   routes.retry = 1; // 小化重试次数以便快速验证
-  routes.routes = routes.routes.filter(r => r.alias !== 'glm-any');
+  routes.routes = routes.routes.filter(r => r.alias !== 'mycombo');
   routes.routes.push({
-    alias: 'glm-any',
+    alias: 'mycombo',
     backends: [
       { profile: 'srcDead', model: 'glm-5.3' },
       { profile: 'srcB', model: 'glm-5.3' },
@@ -258,7 +278,7 @@ run(['add', 'srcDead', '--from', path.join(ROOT, 'models-d.json')]);
   const r2 = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'glm-any', messages: [] }),
+    body: JSON.stringify({ model: 'mycombo', messages: [] }),
   });
   const body2 = await r2.json();
   const elapsed = Date.now() - t0;

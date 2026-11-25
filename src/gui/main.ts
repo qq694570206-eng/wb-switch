@@ -61,6 +61,7 @@ import {
 } from './service.js';
 import { detectAbilitiesBatch } from './abilities.js';
 import {
+  addComboBackend,
   addComboMemberGui,
   addImageRoute,
   applyCombo,
@@ -69,15 +70,22 @@ import {
   editImage,
   generateImage,
   getImageOverview,
+  getSequencePanel,
   listCombos,
   markImageModel,
+  moveComboBackend,
+  removeComboBackend,
   removeComboMemberGui,
   removeImageRoute,
+  resetSequenceState,
   restartGateway,
+  saveSequenceConfig,
   startGateway,
   updateComboGui,
   undoAppendGui,
+  type ComboSourceView,
 } from './service.js';
+import type { SeqConfig } from '../gateway/sequence.js';
 import type { VendorTemplate } from './templates.js';
 import { listProfileNames } from '../profiles.js';
 import { readState } from '../state.js';
@@ -574,6 +582,23 @@ function registerIpc(): void {
     (_e, name: string, members: ComboMemberInput[]) => handle(() => updateComboGui(name, members)),
   );
   ipcMain.handle('wb:comboUndo', (_e, name: string) => handle(() => undoAppendGui(name)));
+  // 成员备用链（一个模型名 → 多个后端，按顺序 fallback）
+  ipcMain.handle('wb:comboBackendAdd', (_e, comboName: string, alias: string, source: ComboSourceView) =>
+    handle(() => addComboBackend(comboName, alias, source)),
+  );
+  ipcMain.handle('wb:comboBackendRemove', (_e, comboName: string, alias: string, index: number) =>
+    handle(() => removeComboBackend(comboName, alias, index)),
+  );
+  ipcMain.handle('wb:comboBackendMove', (_e, comboName: string, alias: string, from: number, to: number) =>
+    handle(() => moveComboBackend(comboName, alias, from, to)),
+  );
+
+  // ── 顺序调度（模型组页的「调度策略」面板） ──
+  ipcMain.handle('wb:seqPanel', () => handleAsync(() => getSequencePanel()));
+  ipcMain.handle('wb:seqSave', (_e, patch: unknown) =>
+    handle(() => saveSequenceConfig((patch ?? {}) as Partial<SeqConfig>)),
+  );
+  ipcMain.handle('wb:seqReset', () => handleAsync(() => resetSequenceState()));
 
   // ── 图片模型 ──
   ipcMain.handle('wb:imageOverview', () => handleAsync(() => getImageOverview()));

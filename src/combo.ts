@@ -15,7 +15,7 @@
 import { ConfigError, ProfileError, UsageError } from './errors.js';
 import type { ComboMember, ModelEntry, Profile } from './types.js';
 import { loadProfile, listProfileNames, profileExists, saveProfile, validateProfileName } from './profiles.js';
-import { modelsEqual } from './config.js';
+import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes } from './gateway/routes.js';
 
 /** 组合内别名的合法性（与网关 alias 规则一致） */
 export function validateComboAlias(alias: string): string {
@@ -52,7 +52,7 @@ export function createCombo(
     description: description ?? `组合（${validated.length} 个成员）`,
     type: 'combo',
     origin: { type: 'manual', createdAt: new Date().toISOString() },
-    models: buildComboModels(validated),
+    models: buildComboModels(root, norm, validated),
     combo: validated,
   };
   saveProfile(root, profile);
@@ -101,19 +101,33 @@ export function assertMembersResolvable(root: string, members: ComboMember[]): v
   }
 }
 
-/** 聚合生成组合的 models 条目（成员变更后刷新缓存用） */
-export function buildComboModels(members: ComboMember[]): ModelEntry[] {
-  return members.map(m => ({
-    id: m.alias,
-    name: m.alias,
-    vendor: 'wb-combo',
-    url: '', // 组合条目不能直接用：需要网关（gateway）实际转发
-    apiKey: 'wb-combo',
-    supportsToolCall: true,
-    supportsImages: false,
-    supportsReasoning: false,
-    useCustomProtocol: false,
-  }));
+/**
+ * 聚合生成组合的 models 条目（成员变更后刷新缓存用）。
+ *
+ * v2.4.3 起：组合整体 = 一个独立模型（id 即组合名），指向本地网关，
+ * 由网关按成员链做顺序调度；组内模型不再逐个进入 WorkBuddy。
+ */
+export function buildComboModels(root: string, name: string, members: ComboMember[]): ModelEntry[] {
+  if (members.length === 0) return [];
+  let port = DEFAULT_GATEWAY_PORT;
+  try {
+    port = readRoutes(root).port;
+  } catch {
+    /* 路由表读不到就用默认端口 */
+  }
+  return [
+    {
+      id: name,
+      name,
+      vendor: 'wb-combo',
+      url: `http://127.0.0.1:${port}/v1/chat/completions`,
+      apiKey: 'wb-gateway',
+      supportsToolCall: true,
+      supportsImages: false,
+      supportsReasoning: false,
+      useCustomProtocol: false,
+    },
+  ];
 }
 
 /** 读取组合；非组合报错 */
@@ -178,8 +192,9 @@ export function addComboMember(root: string, comboName: string, member: ComboMem
   }
 
   combo.combo = members;
-  combo.models = buildComboModels(members);
+  combo.models = buildComboModels(root, combo.name, members);
   saveProfile(root, combo);
+  mergeComboIntoRoutes(root, combo);
   return combo;
 }
 
@@ -191,8 +206,9 @@ export function removeComboMember(root: string, comboName: string, alias: string
     throw new ProfileError(`组合「${combo.name}」里没有成员 ${alias}。`);
   }
   combo.combo = members;
-  combo.models = buildComboModels(members);
+  combo.models = buildComboModels(root, combo.name, members);
   saveProfile(root, combo);
+  mergeComboIntoRoutes(root, combo);
   return combo;
 }
 
@@ -236,9 +252,11 @@ export function lintCombo(root: string, comboName: string): { alias: string; pro
   return problems;
 }
 
-/** 组合是否已与当前 models.json 一致（用于「是否需要重新追加」判断） */
+/** 组合是否已与当前 models.json 一致：组合条目（id=组合名，指向网关）存在即一致。
+ * 旧版按成员展开写入的条目不算同步（需要重新「追加到当前」迁移成单模型）。 */
 export function comboInSync(root: string, combo: Profile, current: ModelEntry[]): boolean {
-  return modelsEqual(combo.models, current) || combo.models.every(m => current.some(c => c.id === m.id));
+  void root;
+  return current.some(c => c.id === combo.name && c.vendor === 'wb-combo');
 }
 
 /** 替换组合成员（整体修改）：校验 + 重建 models + 落盘 */
@@ -250,9 +268,10 @@ export function replaceComboMembers(root: string, comboName: string, members: Co
   const validated = validateMembers(root, members);
   assertMembersResolvable(root, validated);
   combo.combo = validated;
-  combo.models = buildComboModels(validated);
+  combo.models = buildComboModels(root, combo.name, validated);
   combo.description = `组合（${validated.length} 个成员）`;
   saveProfile(root, combo);
+  mergeComboIntoRoutes(root, combo); // 组合级路由同步刷新（成员变了链就变）
   return combo;
 }
 

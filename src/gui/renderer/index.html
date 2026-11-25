@@ -213,13 +213,15 @@
           <header class="page-head">
             <div>
               <h1>模型组（组合）</h1>
-              <p class="page-sub">把多个源的模型聚合成一个「独立源」；点「追加到当前」不覆盖现有模型，直接并进 WorkBuddy</p>
+              <p class="page-sub">每个组合是一个独立模型（名字=组合名，指向本地网关）：组内成员按顺序调度，成员模型本身不进 WorkBuddy</p>
             </div>
             <div class="detail-actions">
               <button class="btn btn-quiet" id="btnComboRefresh">刷新</button>
               <button class="btn btn-primary" id="btnComboNew">新建组合</button>
             </div>
           </header>
+          <div id="seqPanel"></div>
+          <div class="section-head"><h2>组合列表</h2></div>
           <div id="comboList" class="stack"></div>
         </section>
 

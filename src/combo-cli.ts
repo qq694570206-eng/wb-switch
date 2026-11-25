@@ -227,8 +227,7 @@ function cmdRmMember(args: Args, root: string): number {
   }
   try {
     const combo = removeComboMember(root, comboName, alias);
-    removeAliasesFromRoutes(root, [alias]);
-    ok(`已从组合 ${combo.name} 移除成员 ${alias}（剩 ${combo.combo?.length ?? 0} 个）。`);
+    ok(`已从组合 ${combo.name} 移除成员 ${alias}（剩 ${combo.combo?.length ?? 0} 个，组合路由已同步）。`);
     return 0;
   } catch (err) {
     fail((err as Error).message);
@@ -341,8 +340,8 @@ function cmdRemove(args: Args, root: string): number {
   }
   try {
     const combo = loadCombo(root, name);
-    // 同步清理路由表里的组合成员 alias
-    removeAliasesFromRoutes(root, combo.combo.map(m => m.alias));
+    // 同步清理路由表：组合级路由（alias=组合名）+ 旧版成员 alias 路由
+    removeAliasesFromRoutes(root, [combo.name, ...combo.combo.map(m => m.alias)]);
     const kept = deleteProfile(root, combo.name, has(args, 'purge'));
     ok(`已删除组合 ${combo.name}${kept ? c.gray(`（副本：${path.basename(kept)}` + '）') : ''}。`);
     return 0;

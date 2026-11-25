@@ -71,6 +71,16 @@ const api = {
   comboApply: (name: string) => ipcRenderer.invoke('wb:comboApply', name),
   comboUpdate: (name: string, members: unknown) => ipcRenderer.invoke('wb:comboUpdate', name, members),
   comboUndo: (name: string) => ipcRenderer.invoke('wb:comboUndo', name),
+  comboBackendAdd: (comboName: string, alias: string, source: unknown) =>
+    ipcRenderer.invoke('wb:comboBackendAdd', comboName, alias, source),
+  comboBackendRemove: (comboName: string, alias: string, index: number) =>
+    ipcRenderer.invoke('wb:comboBackendRemove', comboName, alias, index),
+  comboBackendMove: (comboName: string, alias: string, from: number, to: number) =>
+    ipcRenderer.invoke('wb:comboBackendMove', comboName, alias, from, to),
+  // 顺序调度（模型组页的调度策略面板）
+  seqPanel: () => ipcRenderer.invoke('wb:seqPanel'),
+  seqSave: (patch: unknown) => ipcRenderer.invoke('wb:seqSave', patch),
+  seqReset: () => ipcRenderer.invoke('wb:seqReset'),
   // 图片模型
   imageOverview: () => ipcRenderer.invoke('wb:imageOverview'),
   imageMark: (profile: string, model: string, on: boolean) =>

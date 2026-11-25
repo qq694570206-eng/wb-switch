@@ -22,6 +22,9 @@ import { loadModels, saveModels } from './config.js';
 import { loadProfile } from './profiles.js';
 import { appendToState, readState, removeFromAppended } from './state.js';
 import { mergeComboIntoRoutes, readRoutes, removeAliasesFromRoutes } from './gateway/routes.js';
+import { createTargets, readCurrentTarget } from './targets/index.js';
+import { wbSwitchHome } from './paths.js';
+import type { TargetAdapter } from './targets/types.js';
 
 export type ConflictPolicy = 'error' | 'skip' | 'suffix';
 
@@ -48,28 +51,35 @@ export interface AppendResult {
   appended: string[];
 }
 
-/** 组合条目的真实可用形态：指向本地网关（走 fallback 链） */
-function comboEntry(alias: string): ModelEntry {
-  return {
-    id: alias,
-    name: alias,
-    vendor: 'wb-combo',
-    url: 'http://127.0.0.1:7533/v1/chat/completions',
-    apiKey: 'wb-gateway',
-    supportsToolCall: true,
-    supportsImages: false,
-    supportsReasoning: false,
-    useCustomProtocol: false,
-  };
-}
-
 function gatewayPort(root: string): number {
   return readRoutes(root).port;
 }
 
 /**
- * 选中组合：把组合成员按序追加到 models.json 尾部。
- * 不覆盖、不删除任何现有条目；组合成员同时合入网关路由表。
+ * 当前生效的目标适配器。
+ *
+ * 关键背景：wb-switch 是「通用模型切换工具」，WorkBuddy 与 Codex 各是一个 target，
+ * 每个目标有自己的源库（~/.wb-switch/targets/<id>/profiles）。追加/撤回必须写进
+ * **当前选中的目标** 的配置——否则在 Codex 目标下点「追加到当前」会把组合写进
+ * WorkBuddy 的 models.json（这正是曾出现过的串写 bug）。
+ */
+export function activeTargetAdapter(root: string): TargetAdapter {
+  const id = readCurrentTarget(wbSwitchHome());
+  const found = createTargets({ workbuddyRoot: root }).find(t => t.id === id);
+  return found ?? createTargets({ workbuddyRoot: root })[0]!;
+}
+
+/** 目标是否为 WorkBuddy（models.json 数组，支持逐条追加/移除） */
+export function isWorkBuddyTarget(target: TargetAdapter): boolean {
+  return target.id === 'workbuddy';
+}
+
+/**
+ * 选中组合：把组合作为**一个独立模型**追加到 models.json 尾部。
+ *   - 追加条目：id = 组合名，指向本地网关（网关按成员链做顺序调度）
+ *   - 组内模型不逐个进入 WorkBuddy；成员链合入路由表（alias = 组合名）
+ *   - 旧版按成员 alias 展开写入的 wb-combo 条目视为本组合遗留，一并清除（迁移）
+ * 不覆盖、不删除任何其他现有条目。
  */
 export function useCombo(name: string, options: AppendOptions = {}): AppendResult {
   const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
@@ -84,17 +94,71 @@ export function useCombo(name: string, options: AppendOptions = {}): AppendResul
   }
 
   const port = gatewayPort(root);
-  const target = modelsFile(root);
-  const current = exists(target) ? loadModels(target) : [];
+  const targetTool = activeTargetAdapter(root);
+  const isWb = isWorkBuddyTarget(targetTool);
 
-  // 组合成员的 models.json 条目统一指向网关（alias 即模型名）
-  const wanted: ModelEntry[] = profile.combo.map(m => ({ ...comboEntry(m.alias), url: `http://127.0.0.1:${port}/v1/chat/completions` }));
+  // 组合唯一条目：指向网关
+  const wanted: ModelEntry = {
+    id: profile.name,
+    name: profile.name,
+    vendor: 'wb-combo',
+    url: `http://127.0.0.1:${port}/v1/chat/completions`,
+    apiKey: 'wb-gateway',
+    supportsToolCall: true,
+    supportsImages: false,
+    supportsReasoning: false,
+    useCustomProtocol: false,
+  };
 
-  const { merged, added, skipped, renamed } = mergeEntries(current, wanted, options.onConflict ?? 'error');
+  let added: ModelEntry[] = [];
+  let skipped: ModelEntry[] = [];
+  let renamed: { from: string; to: string }[] = [];
+  let total: number;
 
-  saveModels(target, merged);
+  if (isWb) {
+    const target = modelsFile(root);
+    const current = exists(target) ? loadModels(target) : [];
 
-  // 组合成员合入路由表（网关侧 fallback 链）
+    // 本组合「拥有」的 id：组合名 + 成员 alias（含冲突改名后缀），用于清除旧版展开条目
+    const memberAliases = new Set(profile.combo.map(m => m.alias));
+    const ownedByThis = (id: string): boolean => {
+      if (id === profile.name || memberAliases.has(id)) return true;
+      for (const base of [profile.name, ...memberAliases]) {
+        if (id.startsWith(`${base}-`) && /^-\d+$/.test(id.slice(base.length))) return true;
+      }
+      return false;
+    };
+
+    // 迁移：旧版把成员逐个写成 wb-combo 条目；现在组合是单模型，遗留条目清掉
+    const purgedLegacy = current.filter(m => m.vendor === 'wb-combo' && ownedByThis(m.id));
+    const kept = current.filter(m => !(m.vendor === 'wb-combo' && ownedByThis(m.id)));
+
+    const mergedResult = mergeEntries(kept, [wanted], options.onConflict ?? 'error');
+    added = mergedResult.added;
+    skipped = [...mergedResult.skipped, ...purgedLegacy];
+    renamed = mergedResult.renamed;
+
+    saveModels(target, mergedResult.merged);
+    total = mergedResult.merged.length;
+  } else {
+    // 非 WorkBuddy 目标（如 Codex）：按该目标自己的格式写入（merge 模式保留已有条目）。
+    // Codex 的语义是「顶层 model = 当前选中」，追加组合 = 把组合设为当前选中模型
+    //（readModels 只还原当前那一个，所以清单由 [组合] + 历史条目组成，以组合为首选）。
+    const existing = (() => {
+      try { return targetTool.readModels() ?? []; } catch { return []; }
+    })();
+    const already = existing.some(m => m.id === wanted.id);
+    if (already) {
+      skipped = [wanted];
+      // 已存在也把「选中」切到组合上（追加 = 生效）
+      total = targetTool.writeModels([wanted, ...existing.filter(m => m.id !== wanted.id)]).modelCount;
+    } else {
+      added = [wanted];
+      total = targetTool.writeModels([wanted, ...existing]).modelCount;
+    }
+  }
+
+  // 成员链合入路由表（alias = 组合名；旧版成员 alias 路由一并清理）
   if (options.syncRoutes !== false) {
     mergeComboIntoRoutes(root, profile);
   }
@@ -107,7 +171,7 @@ export function useCombo(name: string, options: AppendOptions = {}): AppendResul
     added,
     skipped,
     renamed,
-    total: merged.length,
+    total,
     appended: state.appended ?? [profile.name],
   };
 }
@@ -124,6 +188,27 @@ export function appendProfile(name: string, options: AppendOptions = {}): Append
   if (profile.type === 'combo') {
     // 组合走 useCombo（条目需指向网关）
     return useCombo(profile.name, options);
+  }
+
+  const targetTool = activeTargetAdapter(root);
+  if (!isWorkBuddyTarget(targetTool)) {
+    // 非 WorkBuddy 目标（如 Codex）：普通源的追加 = 该目标当前清单 + 源模型 merge 写入
+    const existing = (() => {
+      try { return targetTool.readModels() ?? []; } catch { return []; }
+    })();
+    const existingIds = new Set(existing.map(m => m.id));
+    const addedModels = profile.models.filter(m => !existingIds.has(m.id));
+    const skippedModels = profile.models.filter(m => existingIds.has(m.id));
+    const res = targetTool.writeModels([...existing, ...addedModels]);
+    const state = appendToState(root, profile.name);
+    return {
+      name: profile.name,
+      added: addedModels,
+      skipped: skippedModels,
+      renamed: [],
+      total: res.modelCount,
+      appended: state.appended ?? [profile.name],
+    };
   }
 
   const target = modelsFile(root);
@@ -238,13 +323,13 @@ export function undoAppend(name: string, options: AppendOptions = {}): UndoAppen
     );
   }
 
-  const target = modelsFile(root);
-  const current = exists(target) ? loadModels(target) : [];
+  const targetTool = activeTargetAdapter(root);
+  const isWb = isWorkBuddyTarget(targetTool);
 
-  // 该组合/源负责的模型 id：组合=成员 alias；普通源=其全部模型 id
+  // 该组合/源负责的模型 id：组合=组合名 + 成员 alias（兼容旧版展开条目）；普通源=其全部模型 id
   const owned = new Set<string>(
     profile.type === 'combo' && Array.isArray(profile.combo)
-      ? profile.combo.map(m => m.alias)
+      ? [profile.name, ...profile.combo.map(m => m.alias)]
       : profile.models.map(m => m.id),
   );
 
@@ -257,15 +342,40 @@ export function undoAppend(name: string, options: AppendOptions = {}): UndoAppen
     return false;
   };
 
-  const kept = current.filter(m => !isOwned(m.id));
-  const removed = current.filter(m => isOwned(m.id)).map(m => m.id);
-  saveModels(target, kept);
+  let removed: string[] = [];
+  let total: number;
 
-  // 同步清理网关路由里的组合 alias（只清组合成员，普通源不占独立 alias）
+  if (isWb) {
+    const target = modelsFile(root);
+    const current = exists(target) ? loadModels(target) : [];
+    const kept = current.filter(m => !isOwned(m.id));
+    removed = current.filter(m => isOwned(m.id)).map(m => m.id);
+    saveModels(target, kept);
+    total = kept.length;
+  } else {
+    // 非 WorkBuddy 目标：撤回 = 从当前清单里剔除该组合/源的条目。
+    // Codex 的 readModels 只还原「当前选中的那一个」：
+    //   - 选中正是它 → removed 记下，写回剩余条目（若无剩余则保留原配置仅除名）
+    //   - 选中的是别的 → 无条目可删，仅从追加记录除名
+    const existing = (() => {
+      try { return targetTool.readModels() ?? []; } catch { return []; }
+    })();
+    const kept = existing.filter(m => !isOwned(m.id));
+    removed = existing.filter(m => isOwned(m.id)).map(m => m.id);
+    if (kept.length > 0) {
+      total = targetTool.writeModels(kept).modelCount;
+    } else {
+      // 选中项被撤回且无剩余：写不进空清单，保留原配置，仅从追加记录除名
+      //（用户可在界面重新选择其它源/组合）
+      total = 0;
+    }
+  }
+
+  // 同步清理网关路由：组合级路由（alias=组合名）+ 旧版成员 alias 路由
   if (profile.type === 'combo' && Array.isArray(profile.combo) && options.syncRoutes !== false) {
-    removeAliasesFromRoutes(root, profile.combo.map(m => m.alias));
+    removeAliasesFromRoutes(root, [profile.name, ...profile.combo.map(m => m.alias)]);
   }
 
   removeFromAppended(root, name);
-  return { name: profile.name, removed, total: kept.length };
+  return { name: profile.name, removed, total };
 }

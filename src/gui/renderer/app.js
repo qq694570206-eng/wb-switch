@@ -590,6 +590,10 @@
     const anySyncProfile = o.profiles.find((p) => p.inSync);
     // 文案跟着目标工具走：WorkBuddy 说 models.json，Codex 说 config.toml
     const cfgName = o.target?.id === 'workbuddy' ? 'models.json' : (o.target?.name || '配置');
+    // Codex 只记录「当前选中的那一个模型」，磁盘模型数没有全量意义
+    const diskCountText = o.target?.id === 'workbuddy'
+      ? `当前磁盘 ${o.currentModels.length} 个模型`
+      : `当前选中「${(o.currentModels?.[0]?.id) || '—'}」`;
 
     if (o.currentError) {
       tone = 'err';
@@ -602,7 +606,9 @@
     } else if (activeName && activeProfile) {
       tone = 'ok';
       title = `已生效：「${activeName}」`;
-      desc = `写入 ${o.currentModels.length} 个模型 · 与源库内容一致`;
+      desc = o.target?.id === 'workbuddy'
+        ? `写入 ${o.currentModels.length} 个模型 · 与源库内容一致`
+        : `当前选中「${(o.currentModels?.[0]?.id) || '—'}」 · 属于「${activeName}」的模型清单`;
     } else if (activeName && anySyncProfile && anySyncProfile.name !== activeName) {
       tone = 'warn';
       title = `内容与源「${anySyncProfile.name}」一致，但指针记录的是「${activeName}」`;
@@ -610,15 +616,15 @@
     } else if (activeName) {
       tone = 'warn';
       title = `「${activeName}」生效后，${cfgName} 又被改过`;
-      desc = `当前磁盘 ${o.currentModels.length} 个模型，与源库内容不一致；重新切换可恢复`;
+      desc = `${diskCountText}，与源库内容不一致；重新切换可恢复`;
     } else if (anySyncProfile) {
       tone = 'warn';
       title = `内容与源「${anySyncProfile.name}」一致，但不是通过本工具切换的`;
-      desc = `当前磁盘 ${o.currentModels.length} 个模型 · 在源列表选中它可查看详情`;
+      desc = `${diskCountText} · 在源列表选中它可查看详情`;
     } else {
       tone = 'warn';
       title = '未匹配任何源';
-      desc = `当前磁盘 ${o.currentModels.length} 个模型，不是源库中任何一份快照；可点「保存当前配置」把它存为源`;
+      desc = `${diskCountText}，不是源库中任何一份快照；可点「保存当前配置」把它存为源`;
     }
 
     const toneText = { ok: '生效中', warn: '待确认', err: '异常' };
@@ -799,9 +805,11 @@
 
     // 模型数量过多提醒：不硬拦，但要让人知道会写入多少
     if (target.modelCount > 50) {
+      const toolName = (state.overview?.target?.name) || 'WorkBuddy';
+      const dest = toolName === 'Codex' ? 'config.toml' : 'models.json';
       const go = await confirmDialog({
         title: `这个源有 ${target.modelCount} 个模型`,
-        message: `切换会把 ${target.modelCount} 个模型全部写入 models.json，WorkBuddy 的模型列表会被这份清单整体替换。`,
+        message: `切换会把 ${target.modelCount} 个模型全部写入 ${dest}，${toolName} 的模型列表会被这份清单整体替换。`,
         hint: '如果只是想要少数几个模型，可以先在「编辑」里删掉不需要的，再切换。',
         confirmLabel: '仍然切换',
       });
@@ -818,10 +826,15 @@
         if (r.identical) {
           toast('info', `「${name}」已同步`, '内容一致，无需重启');
         } else {
+          // 按当前目标工具措辞：WorkBuddy 重启生效；Codex 下次会话生效
+          const toolName = (state.overview?.target?.name) || 'WorkBuddy';
+          const rebootHint = toolName === 'Codex'
+            ? `需重启 Codex 或新开会话才能生效`
+            : `需重启 WorkBuddy 或新开对话才能生效`;
           toast(
             'ok',
             `已切换到「${name}」`,
-            `写入 ${r.modelCount} 个模型${r.backup ? ` · 已备份原配置` : ''} · 需重启 WorkBuddy 或新开对话才能生效`,
+            `写入 ${r.modelCount} 个模型${r.backup ? ` · 已备份原配置` : ''} · ${rebootHint}`,
           );
         }
         // 刷新托盘菜单（当前源变了）
@@ -2820,6 +2833,180 @@
 
   let comboCache = [];
 
+  // ───────────────────────── 调度策略（顺序调度） ─────────────────────────
+
+  let seqCache = null;
+  let seqShowAll = false;
+
+  /** 毫秒 → 「2 小时 13 分」 */
+  function durText(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '0 分';
+    const totalMin = Math.ceil(ms / 60_000);
+    if (totalMin < 60) return `${totalMin} 分`;
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  }
+
+  async function loadSeqPanel() {
+    const wrap = $('#seqPanel');
+    try {
+      seqCache = await call(api.seqPanel());
+      renderSeqPanel();
+    } catch (err) {
+      if (wrap)
+        wrap.innerHTML =
+          '<div class="row-card"><div class="rc-main"><div class="rc-title">调度状态读取失败</div>' +
+          `<div class="rc-sub">${esc(err?.message || String(err))}</div></div></div>`;
+    }
+  }
+
+  function renderSeqPanel() {
+    const wrap = $('#seqPanel');
+    if (!wrap || !seqCache) return;
+    const d = seqCache;
+    const cfg = d.config;
+    const cooldownMin = Math.max(1, Math.round(cfg.cooldownMs / 60_000));
+    const jitterPct = Math.round(cfg.cooldownJitter * 100);
+    const srcText =
+      d.source === 'gateway'
+        ? `状态来自网关实时内存 · 127.0.0.1:${d.port}`
+        : d.source === 'file'
+          ? `网关未运行 · 显示上次落盘状态（${fmtTime(d.stateSavedAt)}）`
+          : '网关未运行 · 还没有任何异常记录';
+
+    const all = d.backends || [];
+    const hot = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0 || v.enterCount > 0);
+    const attention = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0).length;
+    const rows = seqShowAll ? all : hot;
+
+    const tableRows = rows.length
+      ? rows
+          .map((v) => {
+            const stateBadge = v.skipped
+              ? `<span class="pill err">跳过 · 剩 ${durText(v.cooldownRemainMs)}</span>`
+              : v.consecutive > 0
+                ? '<span class="pill warn">异常计数中</span>'
+                : v.inRoutes
+                  ? '<span class="pill ok">正常</span>'
+                  : '<span class="pill">路由已删</span>';
+            const aliasText = v.aliases.length
+              ? esc(v.aliases.slice(0, 2).join('、')) + (v.aliases.length > 2 ? ` 等 ${v.aliases.length} 个` : '')
+              : '—';
+            return `<tr>
+              <td class="mono"><span class="dim">${esc(v.profile)}/</span>${esc(v.model)}</td>
+              <td class="dim seq-alias" title="${esc((v.aliases || []).join('\n'))}">${aliasText}</td>
+              <td class="num">${v.consecutive} <span class="dim">/ ${cfg.groupSize}</span></td>
+              <td class="num">${v.groups} <span class="dim">/ ${cfg.groupThreshold}</span></td>
+              <td>${stateBadge}</td>
+              <td class="num">${v.enterCount || 0}</td>
+              <td class="dim">${v.lastFailAt ? fmtTime(v.lastFailAt) : '—'}</td>
+            </tr>`;
+          })
+          .join('')
+      : '<tr><td colspan="7" class="dim seq-empty">还没有异常记录 —— 全部后端都在正常顺序调度</td></tr>';
+
+    wrap.innerHTML = `
+      <div class="row-card seq-card">
+        <div class="rc-main">
+          <div class="rc-title">调度策略 <span class="pill">${d.routeCount} 条路由 · ${d.backendCount} 个后端</span></div>
+          <div class="rc-sub">
+            组内严格按配置顺序请求：顺序就是每个成员的备用链（卡片上用「＋备用」加后端、↑ 调优先），改完点「追加到当前」写进路由表。
+            失败先累计「连续异常」，满 <b>${cfg.groupSize}</b> 次记 1 组；组数到 <b>${cfg.groupThreshold}</b> 就停用该后端，冷却结束后自动归位。
+            成功调用会清零连续异常，但不清已攒的组。
+          </div>
+          <div class="seq-form">
+            <label class="seq-field">连续异常
+              <span class="seq-input"><input class="input input-sm" id="seqGroupSize" type="number" min="1" max="999" value="${cfg.groupSize}"><em>次 = 1 组</em></span>
+            </label>
+            <label class="seq-field">异常组阈值
+              <span class="seq-input"><input class="input input-sm" id="seqGroupThreshold" type="number" min="1" max="99" value="${cfg.groupThreshold}"><em>组后停用</em></span>
+            </label>
+            <label class="seq-field">停用时长
+              <span class="seq-input"><input class="input input-sm" id="seqCooldownMin" type="number" min="1" max="1440" value="${cooldownMin}"><em>分钟</em></span>
+            </label>
+            <label class="seq-field">冷却抖动
+              <span class="seq-input"><input class="input input-sm" id="seqJitterPct" type="number" min="0" max="50" step="1" value="${jitterPct}"><em>%</em></span>
+            </label>
+            <div class="seq-btns">
+              <button class="btn btn-primary btn-sm" id="seqSave">保存</button>
+              <button class="btn btn-quiet btn-sm" id="seqDefaults">填入默认</button>
+              <button class="btn btn-danger-quiet btn-sm" id="seqReset">全部恢复</button>
+            </div>
+          </div>
+          <div class="seq-meta dim">${esc(srcText)}${d.configured ? '' : ' · 当前是默认值（还没保存过）'}</div>
+        </div>
+      </div>
+
+      <div class="row-card seq-card">
+        <div class="rc-main">
+          <div class="rc-title">模型状态 <span class="pill ${attention ? 'warn' : ''}">${attention ? `${attention} 个需关注` : '全部正常'}</span></div>
+          <div class="rc-sub">只列有异常或冷却记录的模型，「显示全部」可看完整后端清单</div>
+          <div class="seq-table-wrap">
+            <table class="seq-table">
+              <thead><tr>
+                <th>模型（源/模型）</th><th>被哪些路由用</th>
+                <th class="num">连续异常</th><th class="num">异常组</th>
+                <th>状态</th><th class="num">累计停用</th><th>最近失败</th>
+              </tr></thead>
+              <tbody>${tableRows}</tbody>
+            </table>
+          </div>
+          <label class="seq-all"><input type="checkbox" id="seqShowAllChk" ${seqShowAll ? 'checked' : ''}> 显示全部 ${d.backendCount} 个后端</label>
+        </div>
+      </div>`;
+
+    const readNum = (sel, dflt, min, max) => {
+      const n = Math.round(Number($(sel)?.value));
+      if (!Number.isFinite(n)) return dflt;
+      return Math.min(max, Math.max(min, n));
+    };
+
+    $('#seqSave').onclick = () =>
+      void guarded(async () => {
+        const patch = {
+          groupSize: readNum('#seqGroupSize', cfg.groupSize, 1, 999),
+          groupThreshold: readNum('#seqGroupThreshold', cfg.groupThreshold, 1, 99),
+          cooldownMs: readNum('#seqCooldownMin', cooldownMin, 1, 1440) * 60_000,
+          cooldownJitter: readNum('#seqJitterPct', jitterPct, 0, 50) / 100,
+        };
+        const r = await call(api.seqSave(patch));
+        toast(
+          'ok',
+          '调度策略已保存',
+          r.changed.length ? `改动 ${r.changed.length} 项 · 下一个请求即生效，不用重启网关` : '参数没有变化',
+        );
+        await loadSeqPanel();
+      });
+
+    $('#seqDefaults').onclick = () => {
+      const dflt = d.defaults;
+      $('#seqGroupSize').value = dflt.groupSize;
+      $('#seqGroupThreshold').value = dflt.groupThreshold;
+      $('#seqCooldownMin').value = Math.round(dflt.cooldownMs / 60_000);
+      $('#seqJitterPct').value = Math.round(dflt.cooldownJitter * 100);
+      toast('ok', '已填入默认值', '点「保存」才会写进路由表');
+    };
+
+    $('#seqReset').onclick = () =>
+      void guarded(async () => {
+        if (
+          !window.confirm(
+            '把全部模型的异常计数和冷却状态清零？\n冷却中的模型会立刻回到调度顺序（上游若仍限流，会重新累计）。',
+          )
+        )
+          return;
+        const r = await call(api.seqReset());
+        toast('ok', '已全部恢复', r.message);
+        await loadSeqPanel();
+      });
+
+    $('#seqShowAllChk').onchange = (e) => {
+      seqShowAll = e.target.checked;
+      renderSeqPanel();
+    };
+  }
+
   async function loadCombos() {
     try {
       comboCache = await call(api.comboList());
@@ -2827,6 +3014,7 @@
     } catch (err) {
       reportError(err);
     }
+    void loadSeqPanel();
   }
 
   function renderCombos() {
@@ -2851,11 +3039,24 @@
             const aliasHtml = isPrefixed
               ? `<span class="mono combo-alias"><span class="combo-alias-prefix">${esc(prefix)}</span>${esc(m.alias.slice(prefix.length))}</span>`
               : `<span class="mono">${esc(m.alias)}</span>`;
+            const srcs = m.sources || [];
+            // 后端链按顺序展示：第 1 个是主用，后面的逐个兜底（就是顺序调度的顺序）
+            const hops = srcs
+              .map((s, si) => {
+                const multi = srcs.length > 1;
+                const tools = multi
+                  ? `<button class="chain-btn chain-up" data-idx="${si}" title="上移（更优先）"${si === 0 ? ' disabled' : ''}>↑</button>` +
+                    `<button class="chain-btn chain-rm" data-idx="${si}" title="移除该后端">✕</button>`
+                  : '';
+                return `<span class="chain-hop${si === 0 ? ' is-primary' : ''}">${si > 0 ? '<span class="chain-arrow">→</span>' : ''}<span class="chain-name" title="${esc(s.profile)}/${esc(s.model)}">${esc(s.profile)}/${esc(s.model)}</span>${tools}</span>`;
+              })
+              .join('');
             return `
         <div class="combo-member" data-alias="${esc(m.alias)}">
           <span class="combo-idx">${i + 1}</span>
           ${aliasHtml}
-          <span class="dim">← ${esc((m.sources || []).map((s) => `${s.profile}/${s.model}`).join(' → '))}</span>
+          <span class="combo-chain">${hops}</span>
+          <button class="btn btn-quiet btn-xs combo-add-backend" title="给这个模型加一个备用源（排在链尾，前面的都失败才用它）">＋备用</button>
           <button class="icon-btn combo-del-member" title="移除成员">✕</button>
         </div>`;
           })
@@ -2865,7 +3066,7 @@
       <div class="row-card combo-card" data-name="${esc(c.name)}">
         <div class="rc-main">
           <div class="rc-title">${esc(c.name)} ${lintHtml}${appended ? '<span class="pill">已追加</span>' : ''}</div>
-          <div class="rc-sub">${esc(c.description || '')} · ${c.members.length} 个成员 · 聚合 ${c.modelCount} 个模型</div>
+          <div class="rc-sub">${esc(c.description || '')} · ${c.members.length} 个成员 · 在 WorkBuddy 里是 1 个模型「${esc(c.name)}」</div>
           <div class="combo-members">${members}</div>
         </div>
         <div class="combo-actions">
@@ -2884,7 +3085,7 @@
       card.querySelector('.combo-apply').onclick = () =>
         void guarded(async () => {
           const r = await call(api.comboApply(name));
-          toast('ok', `已追加「${r.name}」`, `新增 ${r.added} · 跳过 ${r.skipped} · 当前共 ${r.total} 个模型`);
+          toast('ok', `已追加组合模型「${r.name}」`, `WorkBuddy 新增 1 个模型 · 当前共 ${r.total} 个条目`);
           await reload();
           await loadCombos();
         });
@@ -2930,6 +3131,86 @@
           await loadCombos();
         });
     });
+
+    // 备用链操作：＋备用 / ↑ 上移 / ✕ 移除后端
+    wrap.querySelectorAll('.combo-add-backend').forEach((btn) => {
+      btn.onclick = () => {
+        const member = btn.closest('.combo-member');
+        openComboBackendModal(btn.closest('.combo-card').dataset.name, member.dataset.alias);
+      };
+    });
+    wrap.querySelectorAll('.chain-up').forEach((btn) => {
+      btn.onclick = () =>
+        void guarded(async () => {
+          const member = btn.closest('.combo-member');
+          const idx = Number(btn.dataset.idx);
+          await call(api.comboBackendMove(member.closest('.combo-card').dataset.name, member.dataset.alias, idx, idx - 1));
+          await loadCombos();
+        });
+    });
+    wrap.querySelectorAll('.chain-rm').forEach((btn) => {
+      btn.onclick = () =>
+        void guarded(async () => {
+          const member = btn.closest('.combo-member');
+          const name = member.closest('.combo-card').dataset.name;
+          const idx = Number(btn.dataset.idx);
+          if (!window.confirm(`从「${member.dataset.alias}」的备用链里移除这个后端？`)) return;
+          await call(api.comboBackendRemove(name, member.dataset.alias, idx));
+          toast('ok', '后端已移除');
+          await loadCombos();
+        });
+    });
+  }
+
+  /** 给某个成员追加备用后端（弹窗选源 + 选模型） */
+  function openComboBackendModal(comboName, alias) {
+    const combo = (comboCache || []).find((c) => c.name === comboName);
+    const member = (combo?.members || []).find((m) => m.alias === alias);
+    const used = (member?.sources || []).map((s) => `${s.profile}/${s.model}`);
+    const profileNames = (state.overview?.profiles || []).map((p) => p.name).filter((n) => n !== comboName);
+    if (!profileNames.length) {
+      toast('err', '没有可用的源', '先建一个普通源，再给它配备用模型');
+      return;
+    }
+    const body = `
+      <div class="form-col">
+        <div class="rc-sub">给「<span class="mono">${esc(alias)}</span>」加一个备用后端。<b>顺序即调度顺序</b>：先试主用，失败按链上顺序往后切；新加的排在链尾。
+        ${used.length ? `<br>现有链：<span class="mono">${esc(used.join(' → '))}</span>` : ''}</div>
+        ${memberRowHtml(profileNames, 0)}
+      </div>`;
+    openModal({
+      title: '追加备用后端',
+      body,
+      wide: true,
+      footer: [
+        { label: '取消', className: 'btn btn-quiet', onClick: closeModal },
+        {
+          label: '追加',
+          className: 'btn btn-primary',
+          onClick: () =>
+            void guarded(async () => {
+              const rows = collectMemberRows($('#modalBody'));
+              if (!rows.length) {
+                toast('err', '源和模型都要选');
+                return;
+              }
+              const r = rows[0];
+              await call(api.comboBackendAdd(comboName, alias, { profile: r.profile, model: r.model }));
+              toast('ok', '备用后端已追加', `${r.profile}/${r.model} · 现有 ${used.length + 1} 个后端`);
+              closeModal();
+              await loadCombos();
+            }),
+        },
+      ],
+    });
+    const row = $('#modalBody').querySelector('.member-row');
+    // 追加备用后端不需要填别名：锁定成当前成员名并隐藏输入框（collectMemberRows 仍能读回）
+    row.classList.add('no-alias');
+    const aliasEl = row.querySelector('.mr-alias');
+    aliasEl.value = alias;
+    aliasEl.dataset.touched = '1';
+    aliasEl.style.display = 'none';
+    wireMemberRow(row, null, comboName);
   }
 
   /** 成员行：别名 + 源下拉 + 模型下拉（模型随源联动） */
@@ -2946,7 +3227,8 @@
   }
 
   /**
-   * 组合成员别名 = 组合名-模型名（防与普通源里的同名模型混淆）。
+   * 成员别名（组合名-模型名）：仅用于组合内部标识与网关状态展示，
+   * 不会进入 WorkBuddy 模型列表（WorkBuddy 里组合只有一个模型，名字=组合名）。
    * 别名输入框为空且未被手改过时，选完模型自动带前缀填好；用户手改则以手改为准。
    */
   function autoAliasForModel(row, prefix, model) {
@@ -2996,7 +3278,16 @@
       const alias = row.querySelector('.mr-alias').value.trim();
       const profile = row.querySelector('.mr-profile').value;
       const model = row.querySelector('.mr-model').value;
-      if (alias && profile && model) out.push({ alias, profile, model });
+      if (!alias || !profile || !model) continue;
+      // 行上另挂着「后续后端」：这一行只编辑主用，其余后端原样带回，避免保存时把多后端链压扁
+      let rest = [];
+      try {
+        const parsed = JSON.parse(row.dataset.rest || '[]');
+        if (Array.isArray(parsed)) rest = parsed;
+      } catch {
+        rest = [];
+      }
+      out.push({ alias, profile, model, sources: [{ profile, model }, ...rest] });
     }
     return out;
   }
@@ -3009,9 +3300,9 @@
     }
     const body = `
       <div class="form-col">
-        <label class="form-label">组合名（WorkBuddy 里的源名，需唯一）</label>
+        <label class="form-label">组合名（WorkBuddy 里看到的模型名，需唯一）</label>
         <input class="input" id="comboName" placeholder="例：mymix" spellcheck="false">
-        <div class="rc-sub">成员别名会自动带上「组合名-」前缀（如 mymix-glm-5.3），避免与源里的同名模型混淆；可手动修改。</div>
+        <div class="rc-sub">组合会作为<b>一个独立模型</b>（名字=组合名）追加进 WorkBuddy，请求由本地网关按成员顺序调度；成员别名仅内部使用，会自动带上「组合名-」前缀。</div>
         <label class="form-label">成员（按序 fallback：前面的失败重试后切下一个）</label>
         <div id="comboMembers">${memberRowHtml(profileNames, 0)}</div>
         <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
@@ -3082,21 +3373,24 @@
     const profileNames = (state.overview?.profiles || []).map((p) => p.name);
     const rows = (combo.members || [])
       .map((m, i) => {
-        const first = (m.sources || [])[0] || {};
+        const all = m.sources || [];
+        const first = all[0] || {};
+        const rest = all.slice(1);
         return `
-        <div class="member-row" data-idx="${i}">
+        <div class="member-row" data-idx="${i}" data-rest="${esc(JSON.stringify(rest))}">
           <input class="input input-sm mr-alias" value="${esc(m.alias)}" spellcheck="false">
           <select class="input input-sm mr-profile">
             ${profileNames.map((n) => `<option value="${esc(n)}"${n === first.profile ? ' selected' : ''}>${esc(n)}</option>`).join('')}
           </select>
           <select class="input input-sm mr-model" data-preset="${esc(first.model || '')}"></select>
           <button class="icon-btn mr-del" title="移除该行">✕</button>
+          ${rest.length ? `<div class="mr-rest dim">后续后端保持不动：<span class="mono">${esc(rest.map((s) => `${s.profile}/${s.model}`).join(' → '))}</span>（在卡片上用 ↑ 调顺序）</div>` : ''}
         </div>`;
       })
       .join('');
     const body = `
       <div class="form-col">
-        <div class="rc-sub">「${esc(comboName)}」的成员整体覆盖保存；后端链以每行所选的源/模型为准（多后端可在保存后用「添加成员」扩链）</div>
+        <div class="rc-sub">「${esc(comboName)}」的成员整体覆盖保存：每行可改别名/主用后端，已挂的后续后端会保留（回卡片上用「＋备用」「↑」调整整条链）</div>
         <div id="comboMembers">${rows}</div>
         <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
       </div>`;
@@ -3175,10 +3469,9 @@
         },
       ],
     });
-    wireMemberRow($('#modalBody').querySelector('.member-row'), null, comboName);
+    const row = $('#modalBody').querySelector('.member-row');
+    wireMemberRow(row, null, comboName);
   }
-
-  // ───────────────────────── 图片模型 ─────────────────────────
 
   let imageCache = null;
   let mcpCache = null;

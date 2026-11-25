@@ -81,6 +81,17 @@ function ok(label, cond) {
   check('reasoning.effort → reasoning_effort', payload.reasoning_effort, 'high');
   const conv = responsesToChat({ model: 'm', input: 'x', stream: true });
   check('stream 标记', conv.stream, true);
+
+  // effort=none（Codex 选 Disable Thinking）：商汤等上游只认 low/medium/high，
+  // 透传会 400 —— 必须丢弃让上游走默认
+  const p1 = responsesToChat({ model: 'm', input: 'x', reasoning: { effort: 'none' } });
+  check('effort=none 不透传', p1.payload.reasoning_effort, undefined);
+  const p2 = responsesToChat({ model: 'm', input: 'x', reasoning: { effort: 'medium' } });
+  check('effort=medium 正常透传', p2.payload.reasoning_effort, 'medium');
+  const p3 = responsesToChat({ model: 'm', input: 'x', reasoning: { effort: 'minimal' } });
+  check('effort=minimal 归一为 low', p3.payload.reasoning_effort, 'low');
+  const p4 = responsesToChat({ model: 'm', input: 'x' });
+  check('不带 reasoning 时无该字段', p4.payload.reasoning_effort, undefined);
 }
 
 {

@@ -15,8 +15,8 @@ import { describeError } from '../errors.js';
 import type { ComboMember, ModelEntry, Profile, ProfileSummary, SwitchState } from '../types.js';
 import { startProxy, type ProtocolKind, type ProxyModelConfig } from './proxy.js';
 import { hostOf, loadModels, modelsEqual, validateModels } from '../config.js';
-import { backupFile, exists, isDir, listFiles } from '../fsutil.js';
-import { backupsDir, dataDir, modelsFile, profilesDir, resolveConfigRoot, getActiveTargetId, setActiveTarget, wbSwitchHome } from '../paths.js';
+import { backupFile, exists, isDir, listFiles, readJson, removeQuietly } from '../fsutil.js';
+import { backupsDir, dataDir, gatewayDataDir, modelsFile, profilesDir, resolveConfigRoot, getActiveTargetId, setActiveTarget, wbSwitchHome } from '../paths.js';
 import {
   createTargets,
   getTarget as getTargetById,
@@ -41,7 +41,7 @@ import {
 } from '../profiles.js';
 import { readSettings, writeSettings } from '../settings.js';
 import { readState, setActive } from '../state.js';
-import { ProfileError } from '../errors.js';
+import { ProfileError, ConfigError, UsageError } from '../errors.js';
 import {
   migrateFromSourcesJson,
   readCcSwitchProviders,
@@ -66,9 +66,14 @@ import {
   removeComboMember,
   lintCombo,
   replaceComboMembers,
+  buildComboModels,
+  assertMembersResolvable,
+  comboInSync,
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
-import { addRoute, readRoutes, removeRoute, validateAlias, type RouteBackend } from '../gateway/routes.js';
+import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
+import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, type RouteBackend } from '../gateway/routes.js';
+import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
 import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gateway/daemon.js';
 
 // 启动即恢复上次选中的目标工具：GUI 进程没有命令行参数可带，
@@ -339,6 +344,21 @@ export function getOverview(appVersion = '1.0.0'): Overview {
         currentModels ? currentModels.map(fromModelView) : null,
         state.active,
       );
+      // Codex 语义修正：config.toml 只记录「当前选中那一个模型」，
+      // readModels 永远只回 1 条，与 8 条模型的源做全量 modelsEqual 必然不等，
+      // 界面会永远显示「磁盘已改动/待确认」。Codex 的「同步」应该看：
+      // 顶层 model 是否落在这份源的模型清单里。WorkBuddy 不受影响（走上面原逻辑）。
+      if (!isWorkbuddy && currentModels && profiles.length) {
+        const selectedId = currentModels[0]?.id ?? '';
+        for (const p of profiles) {
+          if (p.name === state.active) {
+            p.inSync = Boolean(selectedId) && p.modelCount > 0 &&
+              loadProfile(root, p.name).models.some(m => m.id === selectedId);
+          } else {
+            p.inSync = false;
+          }
+        }
+      }
     } catch {
       profiles = [];
     }
@@ -393,6 +413,14 @@ export function getProfile(nameOrQuery: string): ProfileDetail {
   const p = loadProfile(root, realName);
   const current = readCurrentModelsForTarget(root);
   const state = readState(root);
+  // Codex 语义修正（与 getOverview 一致）：只看「当前选中模型」是否在这份源里
+  let inSync: boolean;
+  if (getActiveTargetId() !== 'workbuddy') {
+    const selectedId = current?.[0]?.id ?? '';
+    inSync = Boolean(selectedId) && p.models.some(m => m.id === selectedId);
+  } else {
+    inSync = current !== null && modelsEqual(p.models, current);
+  }
   return {
     name: p.name,
     description: p.description ?? '',
@@ -401,7 +429,7 @@ export function getProfile(nameOrQuery: string): ProfileDetail {
       : null,
     models: p.models.map(toModelView),
     active: state.active?.toLowerCase() === realName.toLowerCase(),
-    inSync: current !== null && modelsEqual(p.models, current),
+    inSync,
     filePath: path.join(profilesDir(root), `${realName}.json`),
   };
 }
@@ -416,6 +444,11 @@ export function switchProfile(nameOrQuery: string, force = false): SwitchReport 
     const profile = loadProfile(root, nameOrQuery);
     if (!profile.models.length) {
       throw new Error(`源「${profile.name}」是空的，切换后目标工具将没有可用模型。`);
+    }
+    // 组合：切换时同步把组合级路由合入共享路由表（网关按 alias=组合名转发），
+    // 否则 config.toml 写好了 model=z-st，网关却不认识这个模型 → 404
+    if (profile.type === 'combo' && Array.isArray(profile.combo)) {
+      mergeComboIntoRoutes(root, profile);
     }
     const prev = readCurrentModelsForTarget(root);
     const res = target.writeModels(profile.models);
@@ -1003,7 +1036,10 @@ export function getProxiedModelsJson(proxyBaseUrl: string): ModelEntry[] {
 function toComboMembers(inputs: ComboMemberInput[]): ComboMember[] {
   return inputs.map((m) => ({
     alias: m.alias,
-    sources: [{ profile: m.profile, model: m.model }],
+    sources:
+      Array.isArray(m.sources) && m.sources.length
+        ? m.sources.map((s) => ({ profile: s.profile, model: s.model }))
+        : [{ profile: m.profile, model: m.model }],
   }));
 }
 
@@ -1044,9 +1080,8 @@ export function listCombos(): ComboView[] {
 
 function comboInSyncSafe(root: string, p: Profile, current: ModelEntry[]): boolean {
   try {
-    // comboInSync 是内部签名，这里直接用 modelsEqual 近似（组合缓存 models vs 磁盘）
-    void root;
-    return modelsEqual(p.models, current);
+    // 组合级同步判断：models.json 里有 id=组合名 的网关条目即已追加
+    return comboInSync(root, p, current);
   } catch {
     return false;
   }
@@ -1056,6 +1091,11 @@ export interface ComboMemberInput {
   alias: string;
   profile: string;
   model: string;
+  /**
+   * 完整备用链（可选，优先生效）：顺序 = 网关顺序调度的 fallback 顺序。
+   * 界面编辑多后端时用它；只传 profile/model 时等价于单后端。
+   */
+  sources?: ComboSourceView[];
 }
 
 /** 创建组合（成员 = [{alias, profile, model}, ...]，按数组顺序 fallback） */
@@ -1084,9 +1124,98 @@ export function removeComboMemberGui(comboName: string, alias: string): { name: 
   return { name: p.name, memberCount: p.combo?.length ?? 0 };
 }
 
-/** 删除组合（保留被删副本，与普通源删除一致） */
+/** 删除组合（保留被删副本，与普通源删除一致）；同步清理组合级路由 */
 export function deleteCombo(name: string): { name: string; keptCopy: string | null } {
+  const root = getRoot();
+  let aliases = [name];
+  try {
+    const combo = loadCombo(root, name);
+    aliases = [combo.name, ...combo.combo.map(m => m.alias)];
+  } catch {
+    /* 已损坏的组合照删 */
+  }
+  removeAliasesFromRoutes(root, aliases);
   return removeProfile(name);
+}
+
+// ── 组合成员的备用链（一个模型名 → 多个源/模型，按顺序 fallback） ──
+
+export interface ComboSourceView {
+  profile: string;
+  model: string;
+}
+
+/**
+ * 成员备用链的统一改写入口：改完立刻校验引用、重算 models 并落盘。
+ * 顺序即网关的顺序调度顺序（第 1 个是主用，后面依次是备用）。
+ */
+function editComboSources(
+  comboName: string,
+  alias: string,
+  fn: (sources: ComboSourceView[]) => ComboSourceView[],
+): { name: string; alias: string; sources: ComboSourceView[] } {
+  const root = getRoot();
+  const combo = loadCombo(root, comboName);
+  const member = combo.combo.find((m) => m.alias === alias);
+  if (!member) throw new ProfileError(`组合「${combo.name}」里没有成员 ${alias}。`);
+  const next = fn([...member.sources]);
+  if (next.length === 0) {
+    throw new UsageError(`「${alias}」至少要保留一个来源；想彻底不要它请移除成员。`);
+  }
+  member.sources = next;
+  assertMembersResolvable(root, [member]);
+  combo.models = buildComboModels(root, combo.name, combo.combo);
+  saveProfile(root, combo);
+  mergeComboIntoRoutes(root, combo); // 组合级路由同步刷新（备用链变了就更新）
+  return { name: combo.name, alias, sources: member.sources };
+}
+
+/** 给成员的备用链追加一个后端（追加在末尾 = 最后才用） */
+export function addComboBackend(
+  comboName: string,
+  alias: string,
+  source: ComboSourceView,
+): { name: string; alias: string; sources: ComboSourceView[] } {
+  return editComboSources(comboName, alias, (list) => {
+    if (list.some((s) => s.profile === source.profile && s.model === source.model)) {
+      throw new ConfigError(
+        `「${alias}」已经挂了 ${source.profile}/${source.model}。`,
+        '同一个源里同一个模型重复挂没有意义。',
+      );
+    }
+    return [...list, { profile: source.profile, model: source.model }];
+  });
+}
+
+/** 从成员的备用链移除第 index 个后端 */
+export function removeComboBackend(
+  comboName: string,
+  alias: string,
+  index: number,
+): { name: string; alias: string; sources: ComboSourceView[] } {
+  return editComboSources(comboName, alias, (list) => {
+    if (!Number.isInteger(index) || index < 0 || index >= list.length) {
+      throw new UsageError(`后端序号越界：${index}`);
+    }
+    list.splice(index, 1);
+    return list;
+  });
+}
+
+/** 调整备用链顺序：把第 from 个移到第 to 个位置（界面上的「上移/下移」） */
+export function moveComboBackend(
+  comboName: string,
+  alias: string,
+  from: number,
+  to: number,
+): { name: string; alias: string; sources: ComboSourceView[] } {
+  return editComboSources(comboName, alias, (list) => {
+    if (!Number.isInteger(from) || from < 0 || from >= list.length) throw new UsageError(`后端序号越界：${from}`);
+    const target = Math.min(list.length - 1, Math.max(0, to));
+    const [moved] = list.splice(from, 1);
+    list.splice(target, 0, moved!);
+    return list;
+  });
 }
 
 /** 把组合追加进当前 models.json（与点击侧栏组合源切换同语义） */
@@ -1118,6 +1247,239 @@ export interface ImageOverview {
   profiles: { name: string; models: string[] }[];
   gatewayPort: number | null;
   gatewayRunning: boolean;
+}
+
+/** 单个后端的调度状态（页面「模型组 → 调度策略」表格一行） */
+export interface SequenceBackendView {
+  /** profile/model */
+  key: string;
+  profile: string;
+  model: string;
+  /** 引用该后端的路由别名（同一后端可能被多条路由共用） */
+  aliases: string[];
+  /** 是否仍被路由引用（false = 路由已删，只剩历史状态） */
+  inRoutes: boolean;
+  /** 连续异常次数（成功即清零） */
+  consecutive: number;
+  /** 已累计的异常组数 */
+  groups: number;
+  cooling: boolean;
+  cooldownRemainMs: number;
+  /** 当前是否被调度跳过 */
+  skipped: boolean;
+  /** 累计进入冷却次数 */
+  enterCount: number;
+  lastFailAt: string;
+  lastCooldownAt: string;
+}
+
+export interface SequencePanelView {
+  /** 当前生效调度参数（网关在跑时取网关内存里的活值） */
+  config: SeqConfig;
+  defaults: SeqConfig;
+  /** routes.json 里是否显式写过 scheduler 段 */
+  configured: boolean;
+  gatewayRunning: boolean;
+  port: number | null;
+  routeCount: number;
+  backendCount: number;
+  backends: SequenceBackendView[];
+  /** 状态来源：gateway = 实时内存；file = 网关没跑，读上次落盘；none = 无状态 */
+  source: 'gateway' | 'file' | 'none';
+  stateSavedAt: string;
+}
+
+function seqStateFile(): string {
+  return path.join(gatewayDataDir(), 'seq-state.json');
+}
+
+interface RawSeqStats {
+  config?: Partial<SeqConfig>;
+  backends?: {
+    key: string;
+    consecutive?: number;
+    groups?: number;
+    cooling?: boolean;
+    cooldownRemainMs?: number;
+    skipped?: boolean;
+    enterCount?: number;
+    lastFailAt?: string;
+    lastCooldownAt?: string;
+  }[];
+}
+
+/** 拉网关 /wb-gateway/stats 的 sequence 段；网关没跑/超时返回 null */
+async function fetchSeqStats(port: number): Promise<RawSeqStats | null> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1200);
+    const res = await fetch(`http://127.0.0.1:${port}/wb-gateway/stats`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { sequence?: RawSeqStats };
+    return body.sequence ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 模型组页的调度面板：参数 + 各后端异常/冷却实况 */
+export async function getSequencePanel(): Promise<SequencePanelView> {
+  const root = getRoot();
+  const file = readRoutes(root);
+
+  // 路由里出现过的后端（去重），保留别名引用，便于界面显示「这个后端被谁在用」
+  const aliasMap = new Map<string, string[]>();
+  for (const r of file.routes) {
+    for (const b of r.backends) {
+      if (!b?.profile || !b?.model) continue;
+      const key = `${b.profile}/${b.model}`;
+      const arr = aliasMap.get(key) ?? [];
+      if (!arr.includes(r.alias)) arr.push(r.alias);
+      aliasMap.set(key, arr);
+    }
+  }
+
+  const base = (key: string): SequenceBackendView => {
+    const i = key.indexOf('/');
+    return {
+      key,
+      profile: i < 0 ? key : key.slice(0, i),
+      model: i < 0 ? '' : key.slice(i + 1),
+      aliases: aliasMap.get(key) ?? [],
+      inRoutes: aliasMap.has(key),
+      consecutive: 0,
+      groups: 0,
+      cooling: false,
+      cooldownRemainMs: 0,
+      skipped: false,
+      enterCount: 0,
+      lastFailAt: '',
+      lastCooldownAt: '',
+    };
+  };
+
+  const status = getDaemonStatus(root);
+  const port = status.port ?? file.port ?? null;
+  const live = port ? await fetchSeqStats(port) : null;
+
+  const byKey = new Map<string, SequenceBackendView>();
+  for (const key of aliasMap.keys()) byKey.set(key, base(key));
+
+  let source: SequencePanelView['source'] = 'none';
+  let stateSavedAt = '';
+
+  if (live?.backends?.length) {
+    source = 'gateway';
+    for (const s of live.backends) {
+      if (!s?.key) continue;
+      const v = byKey.get(s.key) ?? base(s.key);
+      v.consecutive = Number(s.consecutive) || 0;
+      v.groups = Number(s.groups) || 0;
+      v.cooling = s.cooling === true;
+      v.cooldownRemainMs = Number(s.cooldownRemainMs) || 0;
+      v.skipped = s.skipped === true;
+      v.enterCount = Number(s.enterCount) || 0;
+      v.lastFailAt = s.lastFailAt || '';
+      v.lastCooldownAt = s.lastCooldownAt || '';
+      byKey.set(s.key, v);
+    }
+  } else if (exists(seqStateFile())) {
+    // 网关没跑（或刚崩）：读上次落盘状态，冷却剩余按当时的时间戳现算
+    try {
+      const raw = readJson<{
+        savedAt?: string;
+        states?: Record<string, { consecutive?: number; groups?: number; cooldownUntil?: number; enterCount?: number; lastFailAt?: number; lastCooldownAt?: number }>;
+      }>(seqStateFile());
+      source = 'file';
+      stateSavedAt = typeof raw.savedAt === 'string' ? raw.savedAt : '';
+      for (const [key, s] of Object.entries(raw.states ?? {})) {
+        const v = byKey.get(key) ?? base(key);
+        const until = Number(s?.cooldownUntil) || 0;
+        const remain = until > 0 ? Math.max(0, until - Date.now()) : 0;
+        v.consecutive = Number(s?.consecutive) || 0;
+        v.groups = Number(s?.groups) || 0;
+        v.cooling = remain > 0;
+        v.cooldownRemainMs = remain;
+        v.skipped = remain > 0;
+        v.enterCount = Number(s?.enterCount) || 0;
+        v.lastFailAt = s?.lastFailAt ? new Date(Number(s.lastFailAt)).toISOString() : '';
+        v.lastCooldownAt = s?.lastCooldownAt ? new Date(Number(s.lastCooldownAt)).toISOString() : '';
+        byKey.set(key, v);
+      }
+    } catch {
+      /* 损坏的状态文件当空处理 */
+    }
+  }
+
+  const config = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
+  const effective = live?.config ? normalizeSeqConfig({ ...config, ...live.config }) : config;
+
+  // 有问题的排前面：更符合「一打开就想看谁被停用了」
+  const backends = [...byKey.values()].sort((a, b) => {
+    const rank = (v: SequenceBackendView) => (v.skipped ? 0 : v.consecutive > 0 || v.groups > 0 ? 1 : 2);
+    const d = rank(a) - rank(b);
+    return d !== 0 ? d : a.key.localeCompare(b.key);
+  });
+
+  return {
+    config: effective,
+    defaults: DEFAULT_SEQ_CONFIG,
+    configured: !!file.scheduler,
+    gatewayRunning: !!live,
+    port,
+    routeCount: file.routes.length,
+    backendCount: aliasMap.size,
+    backends,
+    source,
+    stateSavedAt,
+  };
+}
+
+/** 保存调度参数到 routes.json（网关每个请求都会重读，保存即生效，无需重启） */
+export function saveSequenceConfig(patch: Partial<SeqConfig>): { config: SeqConfig; changed: string[] } {
+  const root = getRoot();
+  const file = readRoutes(root);
+  const cur = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
+  const next = normalizeSeqConfig({ ...cur, ...patch });
+  const changed = (Object.keys(next) as (keyof SeqConfig)[]).filter((k) => next[k] !== cur[k]);
+  file.scheduler = next;
+  writeRoutes(root, file);
+  return { config: next, changed };
+}
+
+/** 手动解除停用：清空所有后端的异常计数与冷却 */
+export async function resetSequenceState(): Promise<{ via: 'gateway' | 'file' | 'none'; cleared: number; message: string }> {
+  const root = getRoot();
+  const file = readRoutes(root);
+  const status = getDaemonStatus(root);
+  const port = status.port ?? file.port;
+  if (port) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch(`http://127.0.0.1:${port}/wb-gateway/sequence/reset`, {
+        method: 'POST',
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const body = (await res.json()) as { cleared?: number };
+        const cleared = Number(body.cleared) || 0;
+        return { via: 'gateway', cleared, message: cleared ? `已清空 ${cleared} 条调度状态` : '当前没有异常/冷却记录' };
+      }
+    } catch {
+      /* 落到下面删文件 */
+    }
+  }
+  // 网关没跑：直接删落盘状态（下次启动即空表）
+  const had = exists(seqStateFile());
+  removeQuietly(seqStateFile());
+  return {
+    via: had ? 'file' : 'none',
+    cleared: 0,
+    message: had ? '网关未运行，已清除落盘状态（重启后从零开始）' : '网关未运行，也没有落盘状态',
+  };
 }
 
 function ensureGatewayRunning(root: string): Promise<number | null> {
