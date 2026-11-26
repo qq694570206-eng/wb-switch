@@ -336,7 +336,65 @@ ok('失败与成功计数互不干扰（同一后端先败后成）', () => {
   const snap = s.snapshot()[0];
   assert.equal(snap.consecutive, 0, '连续异常被清');
   assert.equal(snap.okCount, 1, '成功计数独立累计');
+  assert.equal(snap.failCount, 1, '失败计数独立累计');
   assert.equal(snap.lastFailAt, snap.lastFailAt, '失败时间戳保留（历史证据）');
+});
+
+// ── 8. 失败次数统计（与成功统计同口径 → 可算成功率）──────
+ok('失败次数与最近失败时间被记录', () => {
+  const s = new SequenceScheduler({ groupSize: 100, groupThreshold: 100 });
+  s.recordFail('a/1', 'r1');
+  s.recordFail('a/1', 'r2');
+  s.recordFail('a/1', 'r3');
+  const snap = s.snapshot()[0];
+  assert.equal(snap.failCount, 3, '三次失败都计数');
+  assert.ok(snap.lastFailAt, '记录了最近失败时间');
+});
+
+ok('失败次数与连续异常同口径：同请求重试只计一次', () => {
+  const s = new SequenceScheduler({ groupSize: 100, groupThreshold: 100 });
+  s.recordFail('a/1', 'rid-1');
+  s.recordFail('a/1', 'rid-1'); // 同请求多轮重试
+  s.recordFail('a/1', 'rid-1');
+  const snap = s.snapshot()[0];
+  assert.equal(snap.consecutive, 1, '连续异常只计 1');
+  assert.equal(snap.failCount, 1, '失败次数同样只计 1（口径一致）');
+});
+
+ok('冷却中的失败不累加失败次数（与不计入调度判定对齐）', () => {
+  const s = new SequenceScheduler({ groupSize: 1, groupThreshold: 1, cooldownMs: 3600_000 });
+  s.recordFail('a/1', 'r1'); // 直接进冷却
+  const before = s.snapshot()[0].failCount;
+  s.recordFail('a/1', 'r2'); // 冷却中失败：counted=false
+  const after = s.snapshot()[0];
+  assert.equal(before, 1);
+  assert.equal(after.failCount, 1, '冷却中的失败不计入累计失败次数');
+  assert.equal(after.enterCount, 1, '也不重复计进入冷却');
+});
+
+ok('失败次数随状态落盘、重启后保留', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seq-fail-'));
+  const file = path.join(dir, 'seq-state.json');
+  try {
+    const a = new SequenceScheduler({ statePath: file, groupSize: 100, groupThreshold: 100 });
+    a.recordFail('a/1', 'r1');
+    a.recordFail('a/1', 'r2');
+    a.recordOk('a/1', 'r3');
+    a.flush();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(raw.states['a/1'].failCount, 2, '落盘包含失败计数');
+    const b = new SequenceScheduler({ statePath: file });
+    const snap = b.snapshot()[0];
+    assert.equal(snap.failCount, 2, '重启后失败计数保留');
+    assert.equal(snap.okCount, 1, '成功计数同样保留');
+    assert.equal(
+      (snap.okCount / (snap.okCount + snap.failCount)).toFixed(3),
+      '0.333',
+      '成功率可据此计算（口径一致）',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 console.log(`\nsequence: ${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);

@@ -44,6 +44,8 @@ interface SeqState {
   lastReq: string;
   /** 最近一次失败时间戳（0 = 从未） */
   lastFailAt: number;
+  /** 累计失败次数（仅观测，不参与判定；与 okCount 同口径：rid 去重） */
+  failCount: number;
   /** 累计成功次数（仅观测，不参与判定；与 lastFailAt 口径对称） */
   okCount: number;
   /** 最近一次成功时间戳（0 = 从未） */
@@ -85,6 +87,8 @@ export interface SeqSnapshot {
   lastCooldownAt: string;
   /** 最近一次失败时间（ISO，空串 = 从未） */
   lastFailAt: string;
+  /** 累计失败次数（仅观测；与 okCount 同口径，可据此算成功率） */
+  failCount: number;
   /** 累计成功次数（仅观测） */
   okCount: number;
   /** 最近一次成功时间（ISO，空串 = 从未） */
@@ -198,6 +202,9 @@ export class SequenceScheduler {
     }
     s.lastReq = reqKey;
     s.lastFailAt = t;
+    // 累计失败次数：只在「真正计入调度判定」的失败上累加
+    // （冷却中 / 同请求重复上报不计，与 okCount 的 rid 去重口径对称）
+    s.failCount++;
 
     s.consecutive++;
     let enteredCooldown = false;
@@ -287,6 +294,7 @@ export class SequenceScheduler {
         enterCount: s.enterCount,
         lastCooldownAt: s.lastCooldownAt ? new Date(s.lastCooldownAt).toISOString() : '',
         lastFailAt: s.lastFailAt ? new Date(s.lastFailAt).toISOString() : '',
+        failCount: s.failCount,
         okCount: s.okCount,
         lastOkAt: s.lastOkAt ? new Date(s.lastOkAt).toISOString() : '',
       });
@@ -315,6 +323,7 @@ export class SequenceScheduler {
         lastCooldownAt: 0,
         lastReq: '',
         lastFailAt: 0,
+        failCount: 0,
         okCount: 0,
         lastOkAt: 0,
         lastOkReq: '',
@@ -391,6 +400,7 @@ export class SequenceScheduler {
           lastCooldownAt: num(v.lastCooldownAt),
           lastReq: '',
           lastFailAt: num(v.lastFailAt),
+          failCount: num((v as { failCount?: unknown }).failCount),
           okCount: num((v as { okCount?: unknown }).okCount),
           lastOkAt: num((v as { lastOkAt?: unknown }).lastOkAt),
           lastOkReq: '',
@@ -399,8 +409,8 @@ export class SequenceScheduler {
         if (st.cooldownUntil > 0 && now >= st.cooldownUntil) continue;
         // 陈旧的非冷却计数（> 24h 没失败）也丢弃，避免重启后带着远古计数
         if (st.cooldownUntil === 0 && st.lastFailAt > 0 && now - st.lastFailAt > 24 * 3600_000) continue;
-        // 无异常且无冷却：若还有成功统计则保留（观测数据），否则丢弃空状态
-        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0 && st.okCount === 0) continue;
+        // 无异常且无冷却：若还有成功/失败统计则保留（观测数据），否则丢弃空状态
+        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0 && st.okCount === 0 && st.failCount === 0) continue;
         this.states.set(key, st);
       }
     } catch {
