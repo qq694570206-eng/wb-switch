@@ -22,11 +22,12 @@
  * }
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { ConfigError, UsageError } from '../errors.js';
 import { exists, readJson, stringifyJson, writeFileAtomic, ensureDir } from '../fsutil.js';
-import { dataDir, gatewayDataDir } from '../paths.js';
-import { loadProfile, listProfileNames } from '../profiles.js';
+import { dataDir, gatewayDataDir, getActiveTargetId, targetsDataRoot } from '../paths.js';
+import { loadProfile, loadProfileInTarget, listProfileNames, findProfileEverywhere } from '../profiles.js';
 import { maskKey } from '../config.js';
 import { gatewayEntry } from './link.js';
 
@@ -46,6 +47,16 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 45_000;
 
 export interface RouteBackend {
+  /**
+   * 引用哪个 target 的源。
+   *
+   * 缺省 = 写入时的 active target（兼容旧路由表）。
+   * 为什么需要它：源快照按 target 分目录存放，而路由表是跨 target 共享的。
+   * 若两个 target 都有同名源（"ds"），只写 {profile,model} 时网关只能靠
+   * findProfileInOtherTargets 的 readdir 顺序猜，命中谁算谁——不确定的 bug。
+   * 带上 target 后网关可精确解析。
+   */
+  target?: string;
   /** 引用的源（profile）名称 */
   profile: string;
   /** 该源内的模型 id */
@@ -200,8 +211,10 @@ export function mergeComboIntoRoutes(root: string, comboPath: import('../types.j
   const members = comboPath.combo ?? [];
   const legacy = new Set(members.map(m => m.alias));
   file.routes = file.routes.filter(r => !legacy.has(r.alias) && r.alias !== comboPath.name);
+  // 带上当前 target：成员引用的源在哪个 target 的目录下，网关才能精确解析
+  const targetId = getActiveTargetId();
   const backends = members.flatMap(m =>
-    (m.sources ?? []).map(s => ({ profile: s.profile, model: s.model })),
+    (m.sources ?? []).map(s => ({ target: targetId, profile: s.profile, model: s.model })),
   );
   if (backends.length > 0) {
     file.routes.push({ alias: comboPath.name, backends });
@@ -236,10 +249,14 @@ export function ensureRoutesForModels(
 ): RoutesFile {
   const file = readRoutes(root);
   const existing = new Set(file.routes.map(r => r.alias));
+  const targetId = getActiveTargetId();
   let changed = false;
   for (const [alias, backendSources] of modelToProfile) {
     if (existing.has(alias)) continue; // 已有路由（组合/手工配置）不动
-    const backends = backendSources.filter(b => b.profile && b.model);
+    const backends = backendSources
+      .filter(b => b.profile && b.model)
+      // 带上当前 target：网关解析时精确命中，不靠 readdir 顺序猜同名源
+      .map(b => ({ target: targetId, profile: b.profile, model: b.model }));
     if (!backends.length) continue;
     file.routes.push({ alias, backends });
     existing.add(alias);
@@ -304,7 +321,11 @@ export function resolveBackends(
   // server.forwardOnce 按 imagesMode 处理（避免双重推导）。
   return backends.map(b => {
     try {
-      const profile = loadProfile(root, b.profile);
+      // backend.target 存在 → 精确解析该 target 的源，不跨 target 兜底。
+      // 两个 target 都有同名源时，这才能明确取到正确那一份。
+      const profile = b.target
+        ? loadProfileInTarget(root, b.target, b.profile)
+        : loadProfile(root, b.profile);
       const entry = profile.models.find(m => m.id === b.model);
       if (!entry) {
         return { profile: b.profile, model: b.model, url: '', apiKey: '', error: `源「${b.profile}」中没有模型 ${b.model}` };
@@ -324,7 +345,12 @@ export function resolveBackends(
   });
 }
 
-/** 校验整个路由表，返回问题列表（空 = 全部可用） */
+/**
+ * 校验整个路由表，返回问题列表（空 = 全部可用）。
+ *
+ * 增加「歧义」检查：backend 没写 target 而该源名在多个 target 下都存在时，
+ * 网关只能靠 readdir 顺序猜，结果不确定——报出来让用户显式指定。
+ */
 export function lintRoutes(root: string): { alias: string; problems: string[] }[] {
   const file = readRoutes(root);
   const problems: { alias: string; problems: string[] }[] = [];
@@ -333,12 +359,28 @@ export function lintRoutes(root: string): { alias: string; problems: string[] }[
     const errs: string[] = [];
     if (r.backends.length === 0) errs.push('没有后端');
     for (const b of r.backends) {
-      if (!names.has(b.profile.toLowerCase())) {
-        errs.push(`源「${b.profile}」不存在（可用：${[...names].join(', ') || '无'}）`);
+      // 未指定 target：该源名若在多个 target 下都有，属歧义引用
+      if (!b.target) {
+        const hits = findProfileEverywhere(b.profile);
+        if (hits.length > 1) {
+          errs.push(
+            `源「${b.profile}」在多个目标下都存在（${hits.map(h => h.targetId).join('、')}），` +
+              `路由未指定 target，解析结果不确定；请补 target 字段`,
+          );
+        }
+      }
+      // 有 target 的 backend 用精确检查，没有的沿用当前 target 的清单
+      const namesForBackend = b.target
+        ? new Set(listProfileNamesInTarget(b.target).map(n => n.toLowerCase()))
+        : names;
+      if (!namesForBackend.has(b.profile.toLowerCase())) {
+        errs.push(`源「${b.profile}」不存在（可用：${[...namesForBackend].join(', ') || '无'}）`);
         continue;
       }
       try {
-        const profile = loadProfile(root, b.profile);
+        const profile = b.target
+          ? loadProfileInTarget(root, b.target, b.profile)
+          : loadProfile(root, b.profile);
         const m = profile.models.find(x => x.id === b.model);
         if (!m) errs.push(`源「${b.profile}」没有模型 ${b.model}`);
         else if (!m.url) errs.push(`${b.profile}/${b.model} 缺 url`);
@@ -350,6 +392,27 @@ export function lintRoutes(root: string): { alias: string; problems: string[] }[
     if (errs.length) problems.push({ alias: r.alias, problems: errs });
   }
   return problems;
+}
+
+/** 列出某个 target 下的源名（lint 精确检查用） */
+function listProfileNamesInTarget(targetId: string): string[] {
+  const dir = path.join(targetsDataRoot(), targetId, 'profiles');
+  if (!exists(dir)) return [];
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        try {
+          const data = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { name?: unknown };
+          return typeof data.name === 'string' && data.name ? data.name : path.basename(f, '.json');
+        } catch {
+          return path.basename(f, '.json');
+        }
+      });
+  } catch {
+    return [];
+  }
 }
 
 /** 生成指向网关的 models.json 条目列表（bind 用） */

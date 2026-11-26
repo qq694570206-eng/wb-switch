@@ -79,9 +79,9 @@ try {
     ok('applyProfileToTarget 返回写入文件', res.file.endsWith('config.toml'), res.file);
     ok('config.toml 的默认模型是源的第一个', fs.readFileSync(path.join(CODEX, 'config.toml'), 'utf8').includes('"m-alpha"'));
     ok(
-      '补的路由后端指向该源自身',
+      '补的路由后端指向该源自身（并带上 target 供网关精确解析）',
       JSON.stringify(routes.routes.find((r) => r.alias === 'm-alpha')?.backends) ===
-        JSON.stringify([{ profile: 'plain', model: 'm-alpha' }]),
+        JSON.stringify([{ target: 'codex', profile: 'plain', model: 'm-alpha' }]),
       JSON.stringify(routes.routes.find((r) => r.alias === 'm-alpha')),
     );
   }

@@ -24,7 +24,7 @@ import {
   timestamp,
   writeFileAtomic,
 } from './fsutil.js';
-import { backupsDir, profilesDir, safeFileName } from './paths.js';
+import { backupsDir, profilesDir, safeFileName, targetsDataRoot } from './paths.js';
 import { canonical, modelsEqual, summarize, validateModels } from './config.js';
 
 /** 源名称合法性校验 */
@@ -119,15 +119,44 @@ export function listProfileNames(root: string): string[] {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 }
 
-/** 读取单个源（跨 target 兜底：网关等共享组件按源名解析） */
-export function loadProfile(root: string, name: string): Profile {
-  const file = profileReadPath(root, name);
+/**
+ * 读取指定 target 下的源（**精确解析，不跨 target 兜底**）。
+ *
+ * 网关路由表带上 target 后用这个：两个 target 都有同名源时，能明确取到
+ * 正确的那一份，而不是靠 readdir 顺序猜。
+ */
+export function loadProfileInTarget(root: string, targetId: string, name: string): Profile {
+  const dir = path.join(targetsDataRoot(), targetId, 'profiles');
+  const file = path.join(dir, `${safeFileName(name)}.json`);
   if (!exists(file)) {
     throw new ProfileError(
-      `源不存在：${name}`,
-      '用 wb-switch list 查看全部源，或 wb-switch add 新建。',
+      `源不存在：${name}（目标 ${targetId}）`,
+      '用 wb-switch list 查看当前目标下的全部源。',
     );
   }
+  return readProfileFile(file, name);
+}
+
+/** 在所有 target 里找同名源，返回全部命中（用于 lint 报「歧义」） */
+export function findProfileEverywhere(name: string): { targetId: string; file: string }[] {
+  const file = `${safeFileName(name)}.json`;
+  const out: { targetId: string; file: string }[] = [];
+  const targetsRoot = targetsDataRoot();
+  if (!exists(targetsRoot)) return out;
+  try {
+    for (const entry of fs.readdirSync(targetsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = path.join(targetsRoot, entry.name, 'profiles', file);
+      if (exists(candidate)) out.push({ targetId: entry.name, file: candidate });
+    }
+  } catch {
+    /* 读不到目录时视为无命中 */
+  }
+  return out;
+}
+
+/** 从文件读并校验成 Profile（loadProfile / loadProfileInTarget 共用） */
+function readProfileFile(file: string, name: string): Profile {
   const data = readJson<Partial<Profile>>(file);
   const models = validateModels(data.models, `源「${name}」`);
   const type =
@@ -140,6 +169,18 @@ export function loadProfile(root: string, name: string): Profile {
     models,
     ...(Array.isArray(data.combo) ? { combo: data.combo } : {}),
   };
+}
+
+/** 读取单个源（跨 target 兜底：网关等共享组件按源名解析） */
+export function loadProfile(root: string, name: string): Profile {
+  const file = profileReadPath(root, name);
+  if (!exists(file)) {
+    throw new ProfileError(
+      `源不存在：${name}`,
+      '用 wb-switch list 查看全部源，或 wb-switch add 新建。',
+    );
+  }
+  return readProfileFile(file, name);
 }
 
 /**
