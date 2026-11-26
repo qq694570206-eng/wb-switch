@@ -210,6 +210,13 @@ export function listProfiles(
   root: string,
   currentModels: import('./types.js').ModelEntry[] | null,
   activeName: string | null,
+  /**
+   * 自定义「当前配置是否与该源一致」判定。
+   * 用于非 WorkBuddy 目标（如 Codex 只记录当前选中的单个模型，
+   * 全量 modelsEqual 必然为假，需要按「选中模型属于该源」判定）。
+   * 省略时按全量逐一比对（WorkBuddy 语义）。
+   */
+  inSyncOf?: (profileModels: import('./types.js').ModelEntry[]) => boolean,
 ): ProfileSummary[] {
   return listProfileNames(root).map((name) => {
     let profile: Profile | null = null;
@@ -228,7 +235,11 @@ export function listProfiles(
       hosts,
       active: activeName !== null && activeName.toLowerCase() === name.toLowerCase(),
       createdAt: profile?.origin?.createdAt,
-      inSync: currentModels !== null && profile !== null && modelsEqual(models, currentModels),
+      inSync:
+        profile !== null &&
+        (inSyncOf
+          ? inSyncOf(models)
+          : currentModels !== null && modelsEqual(models, currentModels)),
     };
   });
 }

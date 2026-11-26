@@ -404,6 +404,52 @@ function getActiveTargetAdapter(_root: string): TargetAdapter {
   });
 }
 
+/**
+ * 当前目标工具的生效配置文件。
+ * WorkBuddy = models.json；其它目标（Codex）= 各自 configPath()（config.toml）。
+ */
+function activeConfigPath(root: string): string {
+  const t = getActiveTargetAdapter(root);
+  return t.id === 'workbuddy' ? modelsFile(root) : t.configPath();
+}
+
+/** 当前目标下是否为 WorkBuddy（决定走全量 models.json 语义还是「单模型选中」语义） */
+function isWorkbuddyTarget(root: string): boolean {
+  return getActiveTargetAdapter(root).id === 'workbuddy';
+}
+
+/**
+ * 读取当前目标工具生效配置里的模型。
+ * WorkBuddy 走 models.json；其它目标走适配器（Codex 只回当前选中的那一个）。
+ * 文件不存在或解析失败返回 null（不抛）。
+ */
+function readTargetCurrentModels(root: string): ModelEntry[] | null {
+  const t = getActiveTargetAdapter(root);
+  if (t.id === 'workbuddy') {
+    try {
+      return readCurrentModels(root);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return t.readModels();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 「当前配置是否与源一致」的目标感知判定。
+ * WorkBuddy：全量模型逐个比对；其它目标：只看当前选中的模型是否属于该源。
+ */
+function targetInSync(profileModels: ModelEntry[], currentModels: ModelEntry[] | null, root: string): boolean {
+  if (!currentModels || currentModels.length === 0) return false;
+  if (isWorkbuddyTarget(root)) return modelsEqual(profileModels, currentModels);
+  const selected = currentModels[0]!.id;
+  return profileModels.some((m) => m.id === selected);
+}
+
 /** wb-switch targets [list] | targets use <id> */
 function cmdTargets(_a: Args, rest: string[]): number {
   const sub = rest[0];
@@ -472,12 +518,8 @@ function ago(iso?: string | null): string {
 function cmdList(a: Args): number {
   const r = requireRoot(a);
   const state = readState(r);
-  let current: ModelEntry[] | null = null;
-  try {
-    current = readCurrentModels(r);
-  } catch {
-    current = null;
-  }
+  // 目标感知：Codex 下「当前配置」是 config.toml 里选中的那个模型
+  const current = readTargetCurrentModels(r);
 
   const names = listProfileNames(r);
   if (names.length === 0) {
@@ -487,12 +529,13 @@ function cmdList(a: Args): number {
     }
     info('还没有任何源。');
     process.stdout.write(
-      `  ${c.gray('执行')} wb-switch init ${c.gray('把当前 models.json 保存为第一个源，或')} wb-switch add <名称>\n`,
+      `  ${c.gray('执行')} wb-switch init ${c.gray(`把当前 ${isWorkbuddyTarget(r) ? 'models.json' : getActiveTargetAdapter(r).name + ' 配置'} 保存为第一个源，或`)} wb-switch add <名称>\n`,
     );
     return ExitCode.OK;
   }
 
-  const profiles = listProfiles(r, current, state.active);
+  // Codex 等目标只记录当前选中的单个模型 → 一致性按「选中模型属于该源」判定
+  const profiles = listProfiles(r, current, state.active, (models) => targetInSync(models, current, r));
 
   if (has(a, 'json')) {
     jsonOut(
@@ -565,25 +608,30 @@ function cmdList(a: Args): number {
 function cmdCurrent(a: Args): number {
   const r = requireRoot(a);
   const state = readState(r);
-  const file = modelsFile(r);
+  // 目标感知：Codex 目标下诊断/展示的是 config.toml，不是 WorkBuddy 的 models.json
+  const adapter = getActiveTargetAdapter(r);
+  const isWb = adapter.id === 'workbuddy';
+  const file = isWb ? modelsFile(r) : adapter.configPath();
+  const fileLabel = isWb ? 'models.json' : path.basename(file);
   const hasModels = exists(file);
 
   let models: ModelEntry[] | null = null;
   let parseError: string | null = null;
   if (hasModels) {
     try {
-      models = loadModels(file);
+      models = isWb ? loadModels(file) : adapter.readModels();
     } catch (err) {
       parseError = describeError(err);
     }
   }
 
   // 校验 state 指向的源是否真的与磁盘一致
+  // WorkBuddy 比全量；其它目标只看「当前选中的模型是否属于该源」
   let drift = false;
-  if (state.active && models) {
+  if (state.active && models && models.length) {
     try {
       const p = loadProfile(r, state.active);
-      drift = !modelsEqual(p.models, models);
+      drift = !targetInSync(p.models, models, r);
     } catch {
       drift = true;
     }
@@ -591,8 +639,11 @@ function cmdCurrent(a: Args): number {
 
   if (has(a, 'json')) {
     jsonOut({
+      target: adapter.id,
       active: state.active,
       updatedAt: state.updatedAt,
+      configFile: file,
+      // 兼容旧字段名（历史脚本可能读取 modelsFile）
       modelsFile: file,
       modelCount: models?.length ?? 0,
       models: (models ?? []).map((m) => ({
@@ -608,19 +659,21 @@ function cmdCurrent(a: Args): number {
   }
 
   if (!hasModels) {
-    warn(`当前没有 models.json：${file}`);
-    process.stdout.write(`  ${c.gray('WorkBuddy 会使用内置/登录态模型。执行')} wb-switch ${c.gray('可恢复某个源。')}\n`);
+    warn(`当前没有 ${fileLabel}：${file}`);
+    process.stdout.write(
+      `  ${c.gray(`${adapter.name} 会使用内置/登录态模型。执行`)} wb-switch ${c.gray('可恢复某个源。')}\n`,
+    );
     return ExitCode.OK;
   }
   if (parseError) {
-    fail(`models.json 解析失败：${parseError}`);
+    fail(`${fileLabel} 解析失败：${parseError}`);
     return ExitCode.CONFIG;
   }
 
-  heading('当前配置');
+  heading(`当前配置${isWb ? '' : c.gray(`（${adapter.name}）`)}`);
   process.stdout.write(`  源      ${state.active ? c.bold(c.cyan(state.active)) : c.gray('(未通过 wb-switch 切换)')}\n`);
   process.stdout.write(`  文件    ${file}\n`);
-  process.stdout.write(`  模型数  ${models?.length ?? 0}\n`);
+  process.stdout.write(`  模型数  ${models?.length ?? 0}${isWb ? '' : c.gray('（当前选中 1 个）')}\n`);
   if (state.updatedAt) process.stdout.write(`  切换于  ${ago(state.updatedAt)} ${c.gray(`(${state.updatedAt})`)}\n`);
 
   if (models && models.length) {
@@ -638,7 +691,11 @@ function cmdCurrent(a: Args): number {
   }
 
   if (drift) {
-    warn('当前 models.json 与记录的源内容不一致（可能被 WorkBuddy 界面修改过）。');
+    warn(
+      isWb
+        ? '当前 models.json 与记录的源内容不一致（可能被 WorkBuddy 界面修改过）。'
+        : `当前 ${fileLabel} 选中的模型不属于源「${state.active}」（可能被 ${adapter.name} 或其它工具改过）。`,
+    );
     process.stdout.write(
       `  ${c.gray('用')} wb-switch diff ${state.active} ${c.gray('查看差异，或')} wb-switch add <新名> --from-current ${c.gray('另存为新源。')}\n`,
     );
@@ -900,13 +957,9 @@ async function cmdInteractive(a: Args): Promise<number> {
   }
 
   const state = readState(r);
-  let current: ModelEntry[] | null = null;
-  try {
-    current = readCurrentModels(r);
-  } catch {
-    current = null;
-  }
-  const profiles = listProfiles(r, current, state.active);
+  // 目标感知：Codex 下读 config.toml 里选中的模型
+  const current = readTargetCurrentModels(r);
+  const profiles = listProfiles(r, current, state.active, (models) => targetInSync(models, current, r));
   const initialIndex = Math.max(
     profiles.findIndex((p) => p.active),
     0,
@@ -954,7 +1007,17 @@ function cmdInit(a: Args, nameArg?: string): number {
     throw new ProfileError(`源已存在：${realName}`, '换个名称，或加 --force 覆盖。');
   }
 
-  const profile = snapshotCurrent(r, realName, str(a, 'description') ?? str(a, 'desc'));
+  // 目标感知：Codex 目标下从 config.toml 还原当前生效模型，
+  // 不再去读 WorkBuddy 的 models.json（旧实现会串台）
+  const adapter = getActiveTargetAdapter(r);
+  const profile =
+    adapter.id === 'workbuddy'
+      ? snapshotCurrent(r, realName, str(a, 'description') ?? str(a, 'desc'))
+      : snapshotCurrent(r, realName, str(a, 'description') ?? str(a, 'desc'), () => {
+          const models = adapter.readModels();
+          if (!models || models.length === 0) return null;
+          return { models, file: adapter.configPath() };
+        });
   saveProfile(r, profile);
   setActive(r, realName, readState(r).lastBackup ?? null);
 
@@ -1009,18 +1072,26 @@ async function cmdAdd(a: Args): Promise<number> {
     });
   }
 
-  // 2) 以当前配置为模板
+  // 2) 以当前配置为模板（目标感知：Codex 取 config.toml 里选中的模型）
   if (fromCurrent) {
-    const models = readCurrentModels(r);
-    if (!models)
+    const adapter = getActiveTargetAdapter(r);
+    const isWb = adapter.id === 'workbuddy';
+    const models = readTargetCurrentModels(r);
+    if (!models || models.length === 0)
       throw new ConfigError(
-        '当前没有 models.json 可作为模板。',
-        '改用 --url/--key 手工创建，或先在 WorkBuddy 中添加模型。',
+        `当前没有可用的 ${isWb ? 'models.json' : adapter.name + ' 配置'} 作为模板。`,
+        isWb
+          ? '改用 --url/--key 手工创建，或先在 WorkBuddy 中添加模型。'
+          : `改用 --url/--key 手工创建，或先在 ${adapter.name} 中选择一个模型。`,
       );
     return finishAdd(a, r, {
       name: realName,
       description,
-      origin: { type: 'current', path: modelsFile(r), createdAt: new Date().toISOString() },
+      origin: {
+        type: 'current',
+        path: isWb ? modelsFile(r) : adapter.configPath(),
+        createdAt: new Date().toISOString(),
+      },
       models,
     });
   }
@@ -1288,21 +1359,45 @@ function cmdDiff(a: Args): number {
   if (!query) throw new UsageError('用法：wb-switch diff <名称>');
   const realName = resolveProfileName(r, query);
   const profile = loadProfile(r, realName);
-  const current = readCurrentModels(r);
+  // 目标感知：Codex 只记录当前选中的单个模型
+  const adapter = getActiveTargetAdapter(r);
+  const isWb = adapter.id === 'workbuddy';
+  const current = readTargetCurrentModels(r);
+  const cfgLabel = isWb ? 'models.json' : path.basename(adapter.configPath());
 
-  if (current === null) {
-    warn('当前没有 models.json，无法比较。');
+  if (current === null || current.length === 0) {
+    warn(`当前没有 ${cfgLabel}，无法比较。`);
     return ExitCode.OK;
   }
-  if (modelsEqual(current, profile.models)) {
+  if (isWb && modelsEqual(current, profile.models)) {
     ok(`「${realName}」与当前 models.json 完全一致。`);
     return ExitCode.OK;
   }
 
-  const curMap = new Map(current.map((m) => [m.id, m]));
-  const newMap = new Map(profile.models.map((m) => [m.id, m]));
-  const added = profile.models.filter((m) => !curMap.has(m.id));
-  const removed = current.filter((m) => !newMap.has(m.id));
+  // 非 WorkBuddy：diff 语义收窄到「当前选中的这个模型在该源里的差异」，
+  // 不能把源里其余模型全列成「移除」（那只是 Codex 一次只用一个模型）。
+  let baseline = current;
+  let targetModels = profile.models;
+  if (!isWb) {
+    const sel = current[0]!;
+    const mine = profile.models.find((m) => m.id === sel.id);
+    if (!mine) {
+      if (has(a, 'json')) {
+        jsonOut({ profile: realName, selected: sel.id, inProfile: false, profileModels: profile.models.map((m) => m.id) });
+        return ExitCode.OK;
+      }
+      warn(`当前 ${cfgLabel} 选中的模型「${sel.id}」不在源「${realName}」里。`);
+      process.stdout.write(`  ${c.gray('该源包含')} ${profile.models.map((m) => m.id).join(', ') || '-'}\n`);
+      return ExitCode.OK;
+    }
+    baseline = [sel];
+    targetModels = [mine];
+  }
+
+  const curMap = new Map(baseline.map((m) => [m.id, m]));
+  const newMap = new Map(targetModels.map((m) => [m.id, m]));
+  const added = targetModels.filter((m) => !curMap.has(m.id));
+  const removed = baseline.filter((m) => !newMap.has(m.id));
   const changed: { id: string; fields: string[] }[] = [];
   for (const [id, next] of newMap) {
     const prev = curMap.get(id);
@@ -1329,7 +1424,7 @@ function cmdDiff(a: Args): number {
     return ExitCode.OK;
   }
 
-  heading(`差异：当前 models.json ${sym.arrow} 源「${realName}」`);
+  heading(`差异：当前 ${cfgLabel}${isWb ? '' : '（选中模型）'} ${sym.arrow} 源「${realName}」`);
   if (added.length) {
     process.stdout.write(`  ${c.green('+ 新增')} ${added.map((m) => m.id).join(', ')}\n`);
   }
@@ -1351,7 +1446,7 @@ function cmdDiff(a: Args): number {
       }
     }
   }
-  const unchanged = profile.models.filter((m) => curMap.has(m.id) && !changed.some((c2) => c2.id === m.id));
+  const unchanged = targetModels.filter((m) => curMap.has(m.id) && !changed.some((c2) => c2.id === m.id));
   if (unchanged.length && has(a, 'verbose')) {
     process.stdout.write(`  ${c.gray(`= 未变 ${unchanged.map((m) => m.id).join(', ')}`)}\n`);
   }
@@ -1410,9 +1505,11 @@ function cmdConfig(a: Args): number {
 
 function cmdBackup(a: Args): number {
   const r = requireRoot(a);
-  const file = modelsFile(r);
+  // 目标感知：备份当前目标工具的真实配置文件（Codex = config.toml）
+  const adapter = getActiveTargetAdapter(r);
+  const file = adapter.id === 'workbuddy' ? modelsFile(r) : adapter.configPath();
   if (!exists(file)) {
-    warn(`当前没有 models.json 可备份：${file}`);
+    warn(`当前没有 ${path.basename(file)} 可备份：${file}`);
     return ExitCode.CONFIG;
   }
   const target = backupFile(file, backupsDir(r), 'manual');
@@ -1425,7 +1522,9 @@ function cmdBackup(a: Args): number {
 }
 
 function backupList(r: string): { file: string; path: string; size: number; mtime: Date }[] {
-  return listFiles(backupsDir(r), '.json')
+  // 两种格式都列：.json（WorkBuddy models.json）与 .toml（Codex config.toml）。
+  // 还原时再按当前目标校验格式，避免把 Codex 的备份盖到 WorkBuddy 上。
+  return [...listFiles(backupsDir(r), '.json'), ...listFiles(backupsDir(r), '.toml')]
     .map((p) => {
       try {
         const st = fs.statSync(p);
@@ -1465,6 +1564,12 @@ function cmdBackups(a: Args): number {
 
 async function cmdRestore(a: Args): Promise<number> {
   const r = requireRoot(a);
+  // 目标感知：只还原与当前目标配置格式相同的备份（Codex=.toml，WorkBuddy=.json）
+  const adapter = getActiveTargetAdapter(r);
+  const isWb = adapter.id === 'workbuddy';
+  const destFile = isWb ? modelsFile(r) : adapter.configPath();
+  const destExt = path.extname(destFile);
+  const listBackups = () => backupList(r).filter((b) => b.file.endsWith(destExt));
   const arg = a.positional[1];
   let target: string | null = null;
 
@@ -1473,11 +1578,11 @@ async function cmdRestore(a: Args): Promise<number> {
     if (!exists(target)) {
       // 支持按序号：restore 1
       const n = Number.parseInt(arg, 10);
-      const list = backupList(r);
+      const list = listBackups();
       if (Number.isFinite(n) && n >= 1 && n <= list.length) target = list[n - 1]!.path;
     }
   } else {
-    const list = backupList(r);
+    const list = listBackups();
     if (list.length === 0) {
       throw new ConfigError('没有可用备份。', `备份目录为空：${backupsDir(r)}`);
     }
@@ -1503,10 +1608,23 @@ async function cmdRestore(a: Args): Promise<number> {
     throw new ConfigError('找不到指定的备份文件。', '用 wb-switch backups 查看可用备份。');
   }
 
-  const models = validateModels(readJson<unknown>(target), path.basename(target));
+  // 格式校验：不能把 Codex 的 TOML 备份盖到 WorkBuddy 的 models.json 上（反之亦然）
+  if (path.extname(target) !== destExt) {
+    throw new ConfigError(
+      `备份「${path.basename(target)}」不是当前目标 ${adapter.name} 的配置格式（需要 ${destExt}）。`,
+      '先用 wb-switch targets use <目标> 切到对应目标再还原。',
+    );
+  }
+
+  // WorkBuddy 的 models.json 走 JSON 校验；其它目标的配置文件（TOML）原样恢复
+  const models = isWb ? validateModels(readJson<unknown>(target), path.basename(target)) : null;
   if (!has(a, 'yes')) {
     if (!isInteractive()) throw new UsageError('非交互环境还原需要加 -y 确认。');
-    warn(`即将用 ${path.basename(target)}（${models.length} 个模型）覆盖当前 models.json。`);
+    warn(
+      isWb
+        ? `即将用 ${path.basename(target)}（${models!.length} 个模型）覆盖当前 models.json。`
+        : `即将用 ${path.basename(target)} 覆盖 ${adapter.name} 的当前配置（${path.basename(destFile)}）。`,
+    );
     const go = await confirm('继续？', { default: false });
     if (!go) {
       info('已取消。');
@@ -1514,19 +1632,56 @@ async function cmdRestore(a: Args): Promise<number> {
     }
   }
 
-  // 覆盖前再备份一次当前文件
-  const file = modelsFile(r);
-  const safety = backupFile(file, backupsDir(r), 'models-before-restore');
-  const restored = restoreFromBackup(r, target);
+  // 覆盖前再备份一次当前文件（目标感知：Codex 备份 config.toml）
+  const safety = exists(destFile) ? backupFile(destFile, backupsDir(r), 'models-before-restore') : null;
+
+  let restoredCount = models?.length ?? 0;
+  let restoredActive: string | null = null;
+  if (isWb) {
+    restoredActive = restoreFromBackup(r, target).active;
+  } else {
+    // 非 WorkBuddy：备份就是该目标配置文件的归档副本，直接原样写回
+    fs.copyFileSync(target, destFile);
+    try {
+      const sel = adapter.readModels()?.[0]?.id ?? '';
+      if (sel) {
+        for (const n of listProfileNames(r)) {
+          try {
+            if (loadProfile(r, n).models.some((m) => m.id === sel)) {
+              restoredActive = n;
+              break;
+            }
+          } catch {
+            /* 跳过损坏的源 */
+          }
+        }
+      }
+    } catch {
+      /* 读不到就清空指针 */
+    }
+    setActive(r, restoredActive, safety ? path.basename(safety) : undefined);
+    restoredCount = 1;
+  }
+
   if (has(a, 'json')) {
-    jsonOut({ restored: path.basename(target), models: models.length, safety });
+    jsonOut({
+      target: adapter.id,
+      restored: path.basename(target),
+      configFile: destFile,
+      models: restoredCount,
+      safety,
+    });
     return ExitCode.OK;
   }
-  ok(`已还原 ${c.gray(path.basename(target))}（${models.length} 个模型）`);
+  ok(
+    isWb
+      ? `已还原 ${c.gray(path.basename(target))}（${restoredCount} 个模型）`
+      : `已还原 ${c.gray(path.basename(target))} ${sym.arrow} ${destFile}`,
+  );
   if (safety) process.stdout.write(`  ${c.gray('还原前的配置已备份')} ${safety}\n`);
   process.stdout.write(
-    restored.active
-      ? `  ${c.gray('当前源已回填为')} ${c.cyan(restored.active)}\n`
+    restoredActive
+      ? `  ${c.gray('当前源已回填为')} ${c.cyan(restoredActive)}\n`
       : `  ${c.gray('该内容未匹配任何源，当前源指针已清空。')}\n`,
   );
   return ExitCode.OK;
@@ -1745,31 +1900,37 @@ function cmdDoctor(a: Args): number {
     push('数据目录', 'fail', describeError(err));
   }
 
-  // 3. models.json
-  const file = modelsFile(r);
+  // 3. 当前目标工具的生效配置文件（Codex = config.toml，WorkBuddy = models.json）
+  const adapter = getActiveTargetAdapter(r);
+  const isWb = adapter.id === 'workbuddy';
+  const file = isWb ? modelsFile(r) : adapter.configPath();
+  const fileLabel = isWb ? 'models.json' : path.basename(file);
   let diskModels: ModelEntry[] | null = null;
   if (!exists(file)) {
-    push('models.json', 'warn', '不存在（WorkBuddy 将使用内置/登录态模型）');
+    push(fileLabel, 'warn', `不存在（${adapter.name} 将使用内置/登录态模型）`);
   } else {
     try {
-      const models = loadModels(file);
+      const models = isWb ? loadModels(file) : adapter.readModels() ?? [];
       diskModels = models;
       const noKey = models.filter((m) => !m.apiKey).length;
       push(
-        'models.json',
+        fileLabel,
         noKey > 0 ? 'warn' : 'ok',
         `${models.length} 个模型${noKey ? `，${noKey} 个未设置 apiKey` : ''}`,
       );
-      const dup = new Map<string, number>();
-      for (const m of models) {
-        const h = hostOf(m.url);
-        if (h !== '-') dup.set(h, (dup.get(h) ?? 0) + 1);
-      }
-      for (const [h, n] of dup) {
-        if (n > 1) push('地址重复', 'warn', `${h} 出现 ${n} 次（多模型共用一个网关时正常）`);
+      // 地址重复检查只在 WorkBuddy（多模型并存）下有意义；Codex 一次只有一个模型
+      if (isWb) {
+        const dup = new Map<string, number>();
+        for (const m of models) {
+          const h = hostOf(m.url);
+          if (h !== '-') dup.set(h, (dup.get(h) ?? 0) + 1);
+        }
+        for (const [h, n] of dup) {
+          if (n > 1) push('地址重复', 'warn', `${h} 出现 ${n} 次（多模型共用一个网关时正常）`);
+        }
       }
     } catch (err) {
-      push('models.json', 'fail', describeError(err));
+      push(fileLabel, 'fail', describeError(err));
     }
   }
 
@@ -1799,16 +1960,17 @@ function cmdDoctor(a: Args): number {
     if (!hit) {
       push('当前源', 'fail', `指针指向不存在的源「${state.active}」`);
     } else if (diskModels === null) {
-      push('当前源', 'warn', `「${hit}」，但 models.json 不存在`);
+      push('当前源', 'warn', `「${hit}」，但 ${fileLabel} 不存在`);
     } else {
       try {
         const p = loadProfile(r, hit);
-        const same = modelsEqual(p.models, diskModels);
+        // Codex 语义：只看「当前选中的那一个模型」是否在源里
+        const same = targetInSync(p.models, diskModels, r);
         push(
           '当前源',
           same ? 'ok' : 'warn',
           same
-            ? `「${hit}」与磁盘一致（${p.models.length} 个模型）`
+            ? `「${hit}」与磁盘一致（${isWb ? `${p.models.length} 个模型` : `当前选中 ${diskModels[0]?.id ?? '-'}`}）`
             : `「${hit}」与磁盘内容不一致（可能被界面改过）`,
         );
       } catch (err) {
@@ -1817,12 +1979,16 @@ function cmdDoctor(a: Args): number {
     }
   }
 
-  // 6. 备份
-  const bks = backupList(r);
+  // 6. 备份（按当前目标配置格式统计，其它目标的备份单独提一句）
+  const allBks = backupList(r);
+  const mineBks = allBks.filter((b) => b.file.endsWith(path.extname(file)));
+  const otherCount = allBks.length - mineBks.length;
   push(
     '备份',
-    bks.length ? 'ok' : 'warn',
-    bks.length ? `${bks.length} 个，最新 ${bks[0]!.file}` : '暂无备份（首次切换时会自动备份）',
+    mineBks.length ? 'ok' : 'warn',
+    mineBks.length
+      ? `${mineBks.length} 个，最新 ${mineBks[0]!.file}${otherCount ? `（另有 ${otherCount} 个其它目标的备份）` : ''}`
+      : `暂无 ${adapter.name} 的备份${otherCount ? `（目录里有 ${otherCount} 个其它目标的备份）` : '（首次切换时会自动备份）'}`,
   );
 
   // 7. 运行环境
