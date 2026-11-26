@@ -2881,7 +2881,7 @@
           : '网关未运行 · 还没有任何异常记录';
 
     const all = d.backends || [];
-    const hot = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0 || v.enterCount > 0);
+    const hot = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0 || v.enterCount > 0 || v.okCount > 0);
     const attention = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0).length;
     const rows = seqShowAll ? all : hot;
 
@@ -2904,12 +2904,14 @@
               <td class="num">${v.consecutive} <span class="dim">/ ${cfg.groupSize}</span></td>
               <td class="num">${v.groups} <span class="dim">/ ${cfg.groupThreshold}</span></td>
               <td>${stateBadge}</td>
+              <td class="num">${v.okCount || 0}</td>
+              <td class="dim">${v.lastOkAt ? fmtTime(v.lastOkAt) : '—'}</td>
               <td class="num">${v.enterCount || 0}</td>
               <td class="dim">${v.lastFailAt ? fmtTime(v.lastFailAt) : '—'}</td>
             </tr>`;
           })
           .join('')
-      : '<tr><td colspan="7" class="dim seq-empty">还没有异常记录 —— 全部后端都在正常顺序调度</td></tr>';
+      : '<tr><td colspan="9" class="dim seq-empty">还没有任何调度记录 —— 全部后端都在正常顺序调度</td></tr>';
 
     wrap.innerHTML = `
       <div class="row-card seq-card">
@@ -2952,7 +2954,7 @@
               <thead><tr>
                 <th>模型（源/模型）</th><th>被哪些路由用</th>
                 <th class="num">连续异常</th><th class="num">异常组</th>
-                <th>状态</th><th class="num">累计停用</th><th>最近失败</th>
+                <th>状态</th><th class="num">成功</th><th>最近成功</th><th class="num">累计停用</th><th>最近失败</th>
               </tr></thead>
               <tbody>${tableRows}</tbody>
             </table>

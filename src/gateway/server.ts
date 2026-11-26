@@ -351,7 +351,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             }, responsesCtx, maxAttempts);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
-              seq.recordOk(bKey); // v3：成功清连续异常（组记录保留）
+              seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
               attemptsLog.push(`${bKey}:ok`);
               health.releaseProbeSlot(bKey);
               return;

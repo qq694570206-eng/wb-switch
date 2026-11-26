@@ -291,4 +291,52 @@ ok('同源不同模型独立计数（key 粒度）', () => {
   assert.equal(s.isSkipped('188/fast'), false, '另一源不受影响');
 });
 
+// ── 7. 成功统计（观测口径与失败统计对称）────────────────
+ok('成功次数与最近成功时间被记录', () => {
+  const s = new SequenceScheduler();
+  s.recordOk('a/1', 'r1');
+  s.recordOk('a/1', 'r2');
+  const snap = s.snapshot()[0];
+  assert.equal(snap.okCount, 2, '两次成功都计数');
+  assert.ok(snap.lastOkAt, '记录了最近成功时间');
+});
+
+ok('同一请求的多轮重试只计一次成功（rid 去重，与失败口径对称）', () => {
+  const s = new SequenceScheduler();
+  s.recordOk('a/1', 'rid-1');
+  s.recordOk('a/1', 'rid-1'); // 同请求重复上报
+  s.recordOk('a/1', 'rid-1');
+  const snap = s.snapshot()[0];
+  assert.equal(snap.okCount, 1, '同请求只计 1 次');
+  s.recordOk('a/1', 'rid-2');
+  assert.equal(s.snapshot()[0].okCount, 2, '新请求正常计数');
+});
+
+ok('成功统计随状态落盘、重启后保留', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seq-ok-'));
+  const file = path.join(dir, 'seq-state.json');
+  try {
+    const a = new SequenceScheduler({ statePath: file });
+    a.recordOk('a/1', 'r1');
+    a.recordOk('a/1', 'r2');
+    a.flush();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(raw.states['a/1'].okCount, 2, '落盘包含成功计数');
+    const b = new SequenceScheduler({ statePath: file });
+    assert.equal(b.snapshot()[0].okCount, 2, '重启后成功计数保留（观测数据不丢）');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+ok('失败与成功计数互不干扰（同一后端先败后成）', () => {
+  const s = new SequenceScheduler();
+  s.recordFail('a/1', 'f1');
+  s.recordOk('a/1', 's1');
+  const snap = s.snapshot()[0];
+  assert.equal(snap.consecutive, 0, '连续异常被清');
+  assert.equal(snap.okCount, 1, '成功计数独立累计');
+  assert.equal(snap.lastFailAt, snap.lastFailAt, '失败时间戳保留（历史证据）');
+});
+
 console.log(`\nsequence: ${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);

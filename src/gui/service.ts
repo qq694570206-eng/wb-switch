@@ -1350,6 +1350,10 @@ export interface SequenceBackendView {
   enterCount: number;
   lastFailAt: string;
   lastCooldownAt: string;
+  /** 累计成功次数（观测，与失败统计口径对称） */
+  okCount: number;
+  /** 最近一次成功时间（空串 = 从未） */
+  lastOkAt: string;
 }
 
 export interface SequencePanelView {
@@ -1384,6 +1388,8 @@ interface RawSeqStats {
     enterCount?: number;
     lastFailAt?: string;
     lastCooldownAt?: string;
+    okCount?: number;
+    lastOkAt?: string;
   }[];
 }
 
@@ -1435,6 +1441,8 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       enterCount: 0,
       lastFailAt: '',
       lastCooldownAt: '',
+      okCount: 0,
+      lastOkAt: '',
     };
   };
 
@@ -1461,6 +1469,8 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       v.enterCount = Number(s.enterCount) || 0;
       v.lastFailAt = s.lastFailAt || '';
       v.lastCooldownAt = s.lastCooldownAt || '';
+      v.okCount = Number(s.okCount) || 0;
+      v.lastOkAt = s.lastOkAt || '';
       byKey.set(s.key, v);
     }
   } else if (exists(seqStateFile())) {
@@ -1468,7 +1478,7 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
     try {
       const raw = readJson<{
         savedAt?: string;
-        states?: Record<string, { consecutive?: number; groups?: number; cooldownUntil?: number; enterCount?: number; lastFailAt?: number; lastCooldownAt?: number }>;
+        states?: Record<string, { consecutive?: number; groups?: number; cooldownUntil?: number; enterCount?: number; lastFailAt?: number; lastCooldownAt?: number; okCount?: number; lastOkAt?: number }>;
       }>(seqStateFile());
       source = 'file';
       stateSavedAt = typeof raw.savedAt === 'string' ? raw.savedAt : '';
@@ -1484,6 +1494,8 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
         v.enterCount = Number(s?.enterCount) || 0;
         v.lastFailAt = s?.lastFailAt ? new Date(Number(s.lastFailAt)).toISOString() : '';
         v.lastCooldownAt = s?.lastCooldownAt ? new Date(Number(s.lastCooldownAt)).toISOString() : '';
+        v.okCount = Number(s?.okCount) || 0;
+        v.lastOkAt = s?.lastOkAt ? new Date(Number(s.lastOkAt)).toISOString() : '';
         byKey.set(key, v);
       }
     } catch {

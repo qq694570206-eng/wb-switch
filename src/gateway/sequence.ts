@@ -44,6 +44,12 @@ interface SeqState {
   lastReq: string;
   /** 最近一次失败时间戳（0 = 从未） */
   lastFailAt: number;
+  /** 累计成功次数（仅观测，不参与判定；与 lastFailAt 口径对称） */
+  okCount: number;
+  /** 最近一次成功时间戳（0 = 从未） */
+  lastOkAt: number;
+  /** 最近一次成功的请求 id（同请求去重，与 lastReq 对称） */
+  lastOkReq: string;
 }
 
 /** 调度配置（全部可配，routes.json 顶层 scheduler 字段） */
@@ -79,6 +85,10 @@ export interface SeqSnapshot {
   lastCooldownAt: string;
   /** 最近一次失败时间（ISO，空串 = 从未） */
   lastFailAt: string;
+  /** 累计成功次数（仅观测） */
+  okCount: number;
+  /** 最近一次成功时间（ISO，空串 = 从未） */
+  lastOkAt: string;
 }
 
 /** 构造函数参数：调度配置 + 可选的状态落盘路径 */
@@ -88,7 +98,7 @@ export type SequenceSchedulerOptions = Partial<SeqConfig> & { statePath?: string
 interface PersistedState {
   version: 1;
   savedAt: string;
-  states: Record<string, Omit<SeqState, 'lastReq'>>;
+  states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq'>>;
 }
 
 /** 一次失败上报后的状态迁移描述 */
@@ -210,10 +220,28 @@ export class SequenceScheduler {
    * 记一次成功：清连续异常，保留组记录（需求原文）。
    * **不解冷却**——需求要求「冷却期内持续跳过」；并发窗口里漏出去的成功请求
    * 不能把刚判定的问题源立刻放回来（否则 5 组证据白攒）。
+   *
+   * 观测统计：成功次数与最近成功时间与失败侧对称记录（同 key、同触发点），
+   * rid 去重口径与 recordFail 一致——同一请求的多轮重试只计第一次成功，
+   * 避免「重试到成功」被记成 N 次成功，与失败计数口径不对称。
    */
-  recordOk(key: string): void {
-    const s = this.states.get(key);
-    if (!s || s.consecutive === 0) return; // 无变化，省一次落盘
+  recordOk(key: string, reqKey = ''): void {
+    // 成功也要建条目：纯成功的后端（从没失败过）同样需要成功统计，
+    // 否则界面只能看到「出过事」的后端，健康后端反而无数据。
+    const s = this.ensure(key);
+    const t = Date.now();
+    // 成功统计：同请求去重（与 recordFail 的 lastReq 机制对称）
+    if (reqKey && s.lastOkReq === reqKey) {
+      // 同请求重复上报：不重复计数
+    } else {
+      s.lastOkReq = reqKey;
+      s.okCount++;
+      s.lastOkAt = t;
+    }
+    if (s.consecutive === 0) {
+      this.scheduleSave();
+      return;
+    }
     s.consecutive = 0;
     this.scheduleSave();
   }
@@ -259,6 +287,8 @@ export class SequenceScheduler {
         enterCount: s.enterCount,
         lastCooldownAt: s.lastCooldownAt ? new Date(s.lastCooldownAt).toISOString() : '',
         lastFailAt: s.lastFailAt ? new Date(s.lastFailAt).toISOString() : '',
+        okCount: s.okCount,
+        lastOkAt: s.lastOkAt ? new Date(s.lastOkAt).toISOString() : '',
       });
     }
     return out.sort((a, b) => a.key.localeCompare(b.key));
@@ -285,6 +315,9 @@ export class SequenceScheduler {
         lastCooldownAt: 0,
         lastReq: '',
         lastFailAt: 0,
+        okCount: 0,
+        lastOkAt: 0,
+        lastOkReq: '',
       };
       this.states.set(key, s);
     }
@@ -316,9 +349,9 @@ export class SequenceScheduler {
   flush(): void {
     if (!this.statePath) return;
     try {
-      const states: Record<string, Omit<SeqState, 'lastReq'>> = {};
+      const states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq'>> = {};
       for (const [k, s] of this.states) {
-        const { lastReq: _drop, ...rest } = s;
+        const { lastReq: _drop, lastOkReq: _drop2, ...rest } = s;
         states[k] = rest;
       }
       const payload: PersistedState = {
@@ -358,12 +391,16 @@ export class SequenceScheduler {
           lastCooldownAt: num(v.lastCooldownAt),
           lastReq: '',
           lastFailAt: num(v.lastFailAt),
+          okCount: num((v as { okCount?: unknown }).okCount),
+          lastOkAt: num((v as { lastOkAt?: unknown }).lastOkAt),
+          lastOkReq: '',
         };
         // 冷却已过期：等同于到期重置，直接丢弃
         if (st.cooldownUntil > 0 && now >= st.cooldownUntil) continue;
         // 陈旧的非冷却计数（> 24h 没失败）也丢弃，避免重启后带着远古计数
         if (st.cooldownUntil === 0 && st.lastFailAt > 0 && now - st.lastFailAt > 24 * 3600_000) continue;
-        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0) continue;
+        // 无异常且无冷却：若还有成功统计则保留（观测数据），否则丢弃空状态
+        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0 && st.okCount === 0) continue;
         this.states.set(key, st);
       }
     } catch {
