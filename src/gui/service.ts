@@ -72,6 +72,7 @@ import {
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { applyProfileToTarget } from '../targets/apply.js';
+import { readCurrentModelsFor, isProfileInSync, findProfileBySelectedModel } from '../targets/sync.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
 import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
 import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
@@ -188,13 +189,7 @@ export function getTargetInfo(): TargetInfo {
 
 /** 读取「当前目标工具」配置里生效的模型（按各工具的格式解析） */
 function readCurrentModelsForTarget(root: string): ModelEntry[] | null {
-  const t = getTarget();
-  if (t.id === 'workbuddy') return readCurrentModels(root);
-  try {
-    return t.readModels();
-  } catch {
-    return null;
-  }
+  return readCurrentModelsFor(getTarget(), root);
 }
 
 export function toModelView(m: ModelEntry): ModelView {
@@ -321,6 +316,8 @@ export function getOverview(appVersion = '1.0.0'): Overview {
   const rootExists = isWorkbuddy ? isDir(root) : targetInfo.installed;
 
   let currentModels: ModelView[] | null = null;
+  /** 原始 ModelEntry（未经 ModelView 往返），同步判定必须用它 */
+  let rawCurrentModels: ModelEntry[] | null = null;
   let currentError: string | null = null;
   if (!rootExists) {
     currentError = `${targetInfo.name} 配置目录不存在：${targetInfo.configPath}`;
@@ -328,8 +325,8 @@ export function getOverview(appVersion = '1.0.0'): Overview {
     currentError = null;
   } else {
     try {
-      const models = readCurrentModelsForTarget(root);
-      currentModels = models ? models.map(toModelView) : null;
+      rawCurrentModels = readCurrentModelsForTarget(root);
+      currentModels = rawCurrentModels ? rawCurrentModels.map(toModelView) : null;
     } catch (err) {
       currentError = errText(err);
     }
@@ -340,26 +337,16 @@ export function getOverview(appVersion = '1.0.0'): Overview {
   let profiles: ProfileSummary[] = [];
   if (rootExists) {
     try {
-      profiles = listProfiles(
-        root,
-        currentModels ? currentModels.map(fromModelView) : null,
-        state.active,
+      // 同步判定统一委托适配器（isInSync）：WB=全量比对，Codex=选中模型属于该源。
+      // 收口前这里是「先全量 listProfiles 再对 Codex 打补丁」，与 CLI 语义分叉。
+      //
+      // 必须用 rawCurrentModels：ModelView 往返（toModelView→fromModelView）会给
+      // 缺失字段补默认值（如 supportsToolCall:false），全量比对因此永远不等，
+      // 界面会永久显示「待确认」。这是个既有缺陷，收口时一并修掉。
+      const tgt = getTarget();
+      profiles = listProfiles(root, rawCurrentModels, state.active, (models) =>
+        isProfileInSync(tgt, models, rawCurrentModels),
       );
-      // Codex 语义修正：config.toml 只记录「当前选中那一个模型」，
-      // readModels 永远只回 1 条，与 8 条模型的源做全量 modelsEqual 必然不等，
-      // 界面会永远显示「磁盘已改动/待确认」。Codex 的「同步」应该看：
-      // 顶层 model 是否落在这份源的模型清单里。WorkBuddy 不受影响（走上面原逻辑）。
-      if (!isWorkbuddy && currentModels && profiles.length) {
-        const selectedId = currentModels[0]?.id ?? '';
-        for (const p of profiles) {
-          if (p.name === state.active) {
-            p.inSync = Boolean(selectedId) && p.modelCount > 0 &&
-              loadProfile(root, p.name).models.some(m => m.id === selectedId);
-          } else {
-            p.inSync = false;
-          }
-        }
-      }
     } catch {
       profiles = [];
     }
@@ -414,14 +401,8 @@ export function getProfile(nameOrQuery: string): ProfileDetail {
   const p = loadProfile(root, realName);
   const current = readCurrentModelsForTarget(root);
   const state = readState(root);
-  // Codex 语义修正（与 getOverview 一致）：只看「当前选中模型」是否在这份源里
-  let inSync: boolean;
-  if (getActiveTargetId() !== 'workbuddy') {
-    const selectedId = current?.[0]?.id ?? '';
-    inSync = Boolean(selectedId) && p.models.some(m => m.id === selectedId);
-  } else {
-    inSync = current !== null && modelsEqual(p.models, current);
-  }
+  // 同步判定统一委托适配器（与 getOverview / CLI 同一语义，不再各写一份）
+  const inSync = isProfileInSync(getTarget(), p.models, current);
   return {
     name: p.name,
     description: p.description ?? '',
@@ -829,13 +810,7 @@ export function restoreBackup(fileName: string): { active: string | null; safety
     let active: string | null = null;
     try {
       const models = tgt.readModels();
-      const sel = models?.[0]?.id ?? '';
-      if (sel) {
-        const hit = listProfileNames(root).find(n =>
-          loadProfile(root, n).models.some(m => m.id === sel),
-        );
-        if (hit) active = hit;
-      }
+      active = findProfileBySelectedModel(root, models?.[0]?.id ?? '');
     } catch {
       /* 解析失败时指针置空，界面提示用户重新选择 */
     }
@@ -923,10 +898,8 @@ export function runDoctor(): DoctorReport {
       push('当前源', 'warn', `「${hit}」，但配置文件不存在`);
     } else {
       const p = loadProfile(root, hit);
-      // Codex 语义：只看「当前选中的那一个模型」是否在源里（readModels 只回选中项）
-      const same = isWb
-        ? modelsEqual(p.models, diskModels)
-        : diskModels !== null && diskModels.length > 0 && p.models.some(m => m.id === diskModels![0]!.id);
+      // 同步判定统一委托适配器（WB=全量比对，Codex=选中模型属于该源）
+      const same = isProfileInSync(getTarget(), p.models, diskModels);
       push(
         '当前源',
         same ? 'ok' : 'warn',

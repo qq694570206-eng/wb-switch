@@ -12,6 +12,7 @@ import type { ModelEntry } from '../types.js';
 import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
 import { expandPath, writeFileAtomicSafe } from './types.js';
 import { assertDirReady } from './ready.js';
+import { modelsEqual } from '../config.js';
 
 /** WorkBuddy 配置根目录（可用环境变量覆盖，兼容旧行为） */
 export function workbuddyRoot(): string {
@@ -77,6 +78,15 @@ export class WorkBuddyTarget implements TargetAdapter {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 同步判定（multi 语义）：当前 models.json 与该源的内容逐条一致。
+   * 未知字段也参与比较——WB 的配置文件是保真快照，任何字段差异都算不同步。
+   */
+  isInSync(profileModels: ModelEntry[], current: ModelEntry[] | null): boolean {
+    if (current === null) return false;
+    return modelsEqual(profileModels, current);
   }
 
   writeModels(models: ModelEntry[], options: { merge?: boolean } = {}): ApplyResult {

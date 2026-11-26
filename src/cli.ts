@@ -33,6 +33,7 @@ import {
   type TargetId,
 } from './targets/index.js';
 import { applyProfileToTarget } from './targets/apply.js';
+import { readCurrentModelsFor, isProfileInSync } from './targets/sync.js';
 import {
   deleteProfile,
   listProfileNames,
@@ -425,30 +426,15 @@ function isWorkbuddyTarget(root: string): boolean {
  * 文件不存在或解析失败返回 null（不抛）。
  */
 function readTargetCurrentModels(root: string): ModelEntry[] | null {
-  const t = getActiveTargetAdapter(root);
-  if (t.id === 'workbuddy') {
-    try {
-      return readCurrentModels(root);
-    } catch {
-      return null;
-    }
-  }
-  try {
-    return t.readModels();
-  } catch {
-    return null;
-  }
+  return readCurrentModelsFor(getActiveTargetAdapter(root), root);
 }
 
 /**
- * 「当前配置是否与源一致」的目标感知判定。
+ * 「当前配置是否与源一致」的目标感知判定——委托适配器 isInSync（唯一实现）。
  * WorkBuddy：全量模型逐个比对；其它目标：只看当前选中的模型是否属于该源。
  */
 function targetInSync(profileModels: ModelEntry[], currentModels: ModelEntry[] | null, root: string): boolean {
-  if (!currentModels || currentModels.length === 0) return false;
-  if (isWorkbuddyTarget(root)) return modelsEqual(profileModels, currentModels);
-  const selected = currentModels[0]!.id;
-  return profileModels.some((m) => m.id === selected);
+  return isProfileInSync(getActiveTargetAdapter(root), profileModels, currentModels);
 }
 
 /** wb-switch targets [list] | targets use <id> */

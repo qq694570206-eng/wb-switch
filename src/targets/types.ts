@@ -91,6 +91,18 @@ export interface TargetAdapter {
   readModels(): ModelEntry[] | null;
 
   /**
+   * 「当前配置是否与该源一致」的判定——**唯一实现**。
+   *
+   * 这是工具间的本质差异，收口前被复制成 4 个变体：
+   *   cli.targetInSync / service.getOverview 后置补丁 / service.getProfile / service.restoreBackup 内联查找
+   * 其中 GUI 的 getOverview 是「先全量算再打补丁」，与 CLI 语义分叉。
+   *
+   *   - multi（WB）：全量逐条比对（modelsEqual）
+   *   - single（Codex）：当前选中的那个模型是否属于该源
+   */
+  isInSync(profileModels: ModelEntry[], current: ModelEntry[] | null): boolean;
+
+  /**
    * 把一份源/组合写成该工具的「当前配置」。
    * options.merge=true 表示追加模式（保留已有条目）。
    */

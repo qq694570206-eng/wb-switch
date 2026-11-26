@@ -105,6 +105,20 @@ export class CodexTarget implements TargetAdapter {
   }
 
   /**
+   * 同步判定（single 语义）：顶层 model（即 current[0]）是否属于该源。
+   *
+   * Codex 的 config.toml 只记录当前选中的一个模型，readModels 永远只回 1 条，
+   * 与一份含 8 个模型的源做全量比对必然不等——若不按这个语义判定，
+   * 界面会永远显示「待确认」。
+   */
+  isInSync(profileModels: ModelEntry[], current: ModelEntry[] | null): boolean {
+    if (!current || current.length === 0) return false;
+    const selected = String(current[0]?.id ?? '').trim();
+    if (!selected) return false;
+    return profileModels.some((m) => String(m?.id ?? '').trim() === selected);
+  }
+
+  /**
    * 写入 Codex 配置。
    *  - 第一个模型作为 config.toml 的默认 model
    *  - 每个模型都生成 profile 文件，便于 `codex --profile <alias>` 切换
