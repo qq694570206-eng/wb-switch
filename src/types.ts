@@ -29,6 +29,14 @@ export interface ModelEntry {
     supportedEfforts?: string[];
     [key: string]: unknown;
   };
+  /**
+   * 上游原生协议声明（协议原生优先策略）。
+   *
+   * 'auto'（缺省，字段不出现即此语义）= 由网关按上游档案/指纹/嗅探判定；
+   * 显式声明则直接使用该协议，不做探测。
+   * 字段不出现时行为与旧版完全一致——这是向后兼容的关键。
+   */
+  wireProtocol?: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'auto';
   /** 保留未知字段，切换时原样写回，避免丢失新版客户端的配置项 */
   [key: string]: unknown;
 }

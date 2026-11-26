@@ -19,8 +19,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readRoutes, resolveBackends, deriveImagesUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteEntry, type ResolvedBackend } from './routes.js';
+import { loadProfile, loadProfileInTarget } from '../profiles.js';
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
+import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
@@ -75,6 +77,27 @@ type FailureClass =
   | { kind: 'quota'; detail: string }
   | { kind: 'auth'; detail: string }
   | { kind: 'client'; status: number; detail: string };
+
+/**
+ * 取一条路由「第一个后端的源」声明的 wireProtocol（L1 显式配置）。
+ *
+ * 组合各成员的声明可能不同；协商以第一个后端为准，逐后端精确协商留给
+ * forwardOnce 的失败回退处理（404/405 会降级到转换）。
+ */
+function firstDeclarationOf(route: RouteEntry, root: string): WireProtocolSetting | undefined {
+  const b = route.backends?.[0];
+  if (!b) return undefined;
+  try {
+    const profile = b.target
+      ? loadProfileInTarget(root, b.target, b.profile)
+      : loadProfile(root, b.profile);
+    const entry = profile.models.find((m) => m.id === b.model);
+    const v = entry?.wireProtocol;
+    return typeof v === 'string' ? (v as WireProtocolSetting) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function startGatewayServer(options: GatewayOptions): Promise<http.Server> {
   return new Promise((resolve, reject) => {
@@ -230,22 +253,62 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         return;
       }
 
-      // ── Codex / 原生 responses 客户端：翻译成上游 chat 请求 ──
-      // Codex 只支持 wire_api=responses，而多数中转站只有 chat/completions。
-      // 网关在这一层双向转换，使任意 chat 上游都能给 Codex 用。
-      let responsesCtx: { model: string; stream: boolean } | null = null;
-      if (isResponses) {
-        let parsed: Record<string, unknown>;
+      // ── 协议协商（原生优先）──
+      // 客户端协议 = 请求路径决定；上游协议 = 按 L1 显式配置 / L2 指纹 / L3 观测
+      // 判定。只有两者不相交时才转换——上游原生支持 responses 时透传，
+      // 少一次有损转换（OpenAI 官方、部分中转站都属于这种情况）。
+      const clientProtocol: WireProtocol = isResponses ? 'responses' : 'chat';
+      const egressRegistry = readRegistry();
+      // 组合各成员的声明可能不同；这里取第一个后端的声明做判断，
+      // 逐后端精确协商在 forwardOnce 内按 backend 再做一次（见下）。
+      const firstBackendUrl = (() => {
         try {
-          parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
+          return resolveBackends(root, route.backends)[0]?.url ?? '';
         } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'body 不是合法 JSON' } }));
-          return;
+          return '';
         }
-        const conv = responsesToChat(parsed);
-        responsesCtx = { model, stream: conv.stream };
-        body = Buffer.from(JSON.stringify(conv.payload), 'utf8');
+      })();
+
+      // responses 客户端：先看上游能不能直接吃 responses
+      let responsesCtx: { model: string; stream: boolean } | null = null;
+      let passthroughResponses = false;
+      /**
+       * 透传失败后的降级副本：上游虽然「看起来」支持 responses，实际返回
+       * 404/405 或「unknown field」时，改走转换重发。两份 body 都预先算好，
+       * 避免失败路径上再做一次解析。
+       */
+      let convertFallback: { body: Buffer; responsesCtx: { model: string; stream: boolean } } | null = null;
+      if (isResponses) {
+        const decl = firstDeclarationOf(route, root);
+        const neg = negotiateProtocol(firstBackendUrl, decl, egressRegistry, 'responses');
+        const originalBody = body;
+        // 转换版总是先准备好（既用于直接判定，也用于透传失败时降级）
+        let convPayload: Buffer | null = null;
+        let convCtx: { model: string; stream: boolean } | null = null;
+        try {
+          const parsed = JSON.parse(originalBody.toString('utf8')) as Record<string, unknown>;
+          const conv = responsesToChat(parsed);
+          convPayload = Buffer.from(JSON.stringify(conv.payload), 'utf8');
+          convCtx = { model, stream: conv.stream };
+        } catch {
+          if (neg.protocol !== 'responses') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'body 不是合法 JSON' } }));
+            return;
+          }
+          // 透传时 body 解析失败也无妨：上游自己会报错，原样发过去更符合「透传」语义
+        }
+
+        if (neg.protocol === 'responses') {
+          // 透传：原样转发 responses 请求，网关不改 body 也不换格式
+          passthroughResponses = true;
+          if (convPayload && convCtx) convertFallback = { body: convPayload, responsesCtx: convCtx };
+          console.log(`[wb-gateway] ${rid} 协议协商：透传 responses（${neg.reason}）`);
+        } else {
+          body = convPayload!;
+          responsesCtx = convCtx;
+          console.log(`[wb-gateway] ${rid} 协议协商：responses→chat 转换（${neg.reason}）`);
+        }
       }
 
       // ── 图片模型的 chat 适配：把 chat 请求翻译成 images 请求 ──
@@ -407,22 +470,48 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         try {
           const maxAttempts = 1 + cfg.transientRetries;
           let attemptFailure = '';
+          /** 本次后端是否还有「透传 → 转换」的降级机会 */
+          let canFallbackToConvert = passthroughResponses && convertFallback !== null;
+          let usedBody = forwardBody;
+          let usedCtx = responsesCtx;
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             if (clientGone) break;
             if (Date.now() >= deadline) break;
 
-            const result = await forwardOnce(req, forwardBody, backend, res, isLast, rid, route.alias, started, attempt, writeLog, {
+            const result = await forwardOnce(req, usedBody, backend, res, isLast, rid, route.alias, started, attempt, writeLog, {
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, responsesCtx, flow, maxAttempts);
+            }, usedCtx, flow, maxAttempts);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
               attemptsLog.push(`${bKey}:ok`);
               health.releaseProbeSlot(bKey);
+              // 被动观测：记下这个上游确实会说该协议，后续请求直接命中
+              recordOutcome(hostKeyOf(backend.url), passthroughResponses && !canFallbackToConvert ? 'responses' : 'chat', 'ok');
               return;
+            }
+            // ── 透传降级：上游虽然看起来支持 responses，实际没有该端点 ──
+            // 404/405 或 400「unknown field」是协议类信号，不是模型/网络问题，
+            // 改走转换重发一次（同一后端，不消耗调度额度）。
+            if (canFallbackToConvert && result.failure) {
+              const fc0 = result.failure;
+              const protocolish =
+                (fc0.kind === 'client' && (fc0.status === 404 || fc0.status === 405)) ||
+                (fc0.kind === 'client' && /unknown|unsupported|invalid.*(field|parameter)/i.test(fc0.detail)) ||
+                (fc0.kind === 'transient' && (fc0.status === 404 || fc0.status === 405));
+              if (protocolish && !flow.opened) {
+                canFallbackToConvert = false;
+                usedBody = convertFallback!.body;
+                usedCtx = convertFallback!.responsesCtx;
+                attemptsLog.push(`${bKey}:passthrough-failed→convert`);
+                // 记录协议不可用（达到阈值后进负缓存，下次直接转换）
+                recordOutcome(hostKeyOf(backend.url), 'responses', 'protocol-unsupported');
+                attempt--; // 降级不算一次瞬时重试
+                continue;
+              }
             }
             // ── 失败记账（必须早于 final 返回）──
             // final 分支是「最后一个后端失败，错误已透传给客户端」，它同样是一次真实失败；
