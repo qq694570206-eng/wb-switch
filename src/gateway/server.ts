@@ -18,7 +18,7 @@ import { request as httpsRequest } from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readRoutes, resolveBackends, deriveImagesUrl, type RouteEntry, type ResolvedBackend } from './routes.js';
+import { readRoutes, resolveBackends, deriveImagesUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteEntry, type ResolvedBackend } from './routes.js';
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { StringDecoder } from 'node:string_decoder';
@@ -51,8 +51,12 @@ const MAX_BODY = 64 * 1024 * 1024;
 
 /** 单后端瞬时类重试上限（不含首次，即最多 1+N 次尝试） */
 const TRANSIENT_RETRIES = 3;
-/** 首字节超时（ms）：连接 + 等响应头 */
-const FIRST_BYTE_TIMEOUT_MS = 15_000;
+/** 流式请求心跳间隔（ms）：让客户端知道「还活着」，避免它按无数据超时放弃 */
+const HEARTBEAT_MS = Number(process.env.WB_GW_HEARTBEAT_MS) > 0
+  ? Math.max(50, Number(process.env.WB_GW_HEARTBEAT_MS))
+  : 5_000;
+/** 已收到响应头后的空闲保护（ms）：上游半死时断开，别让客户端无限等待 */
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
 /** 图片生成请求超时（ms）：U1.5 实测 ~100s，放宽到 5min 上限 */
 const IMAGES_TIMEOUT_MS = 5 * 60_000;
 /** 全链默认预算（ms） */
@@ -269,9 +273,68 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         imagesMode = url.endsWith('/images/edits') ? 'edits' : 'generations';
       }
 
+      // ── 流式请求：提前开流 + 心跳保活 ──
+      // 客户端（WorkBuddy 等）在「一个字节都没收到」时大约 24s 就会放弃，
+      // 并把放弃归类成「用户已取消」；而思考型模型/长上下文常常 20~40s 才出首字节。
+      // 所以对流式请求先回 200 + SSE 头，并周期发注释心跳（`: keep-alive`），
+      // 让客户端知道网关还在等；真实数据一到就停心跳、按原样透传。
+      // 代价：开流之后无法再用状态码表达失败，失败统一以 SSE error 事件下发。
+      let clientStream = false;
+      if (isChat && !imagesMode) {
+        try {
+          const probe = JSON.parse(forwardBody.toString('utf8')) as { stream?: unknown };
+          clientStream = probe.stream === true;
+        } catch { /* 解析失败按非流式处理 */ }
+      }
+      let heartbeat: NodeJS.Timeout | null = null;
+      const flow: StreamFlow = { opened: false, stop() { /* 由 openStream 赋值 */ } };
+      const openStream = (): void => {
+        if (flow.opened || res.headersSent || res.writableEnded) return;
+        flow.opened = true;
+        try {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            'x-wb-gateway': `rid=${rid},alias=${route.alias},pending=1`,
+          });
+        } catch {
+          return;
+        }
+        heartbeat = setInterval(() => {
+          try {
+            if (!res.writableEnded) res.write(': keep-alive\n\n');
+          } catch { /* 客户端已走 */ }
+        }, HEARTBEAT_MS);
+        flow.stop = () => {
+          if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+        };
+      };
+
+      /**
+       * 终态失败。已开流时不能用状态码，改用 SSE error 事件 + [DONE]，
+       * 客户端据此显示错误信息（而不是「用户已取消」）。
+       */
+      const failFinal = (attempts: string[], reason: string, detail = ''): void => {
+        if (flow.opened && !res.writableEnded) {
+          flow.stop();
+          try {
+            res.write(`data: ${JSON.stringify({ error: { message: `wb-gateway: ${reason}`, type: 'gateway_error', rid, attempts, detail } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+          } catch { /* ignore */ }
+          try { res.end(); } catch { /* ignore */ }
+          return;
+        }
+        writeFinalFailure(res, rid, route.alias, attempts, reason);
+      };
+
       // ── 客户端取消传播 ──
       let clientGone = false;
-      res.on('close', () => { clientGone = true; });
+      res.on('close', () => {
+        clientGone = true;
+        if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+      });
 
       const backends = resolveBackends(root, route.backends, { kind: route.kind });
       const usable = backends.filter(b => !b.error);
@@ -309,6 +372,9 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const attemptsLog: string[] = [];
       let lastFailure = '';
 
+      // 流式请求在真正开始转发前开流（此后的等待都有心跳兜着）
+      if (clientStream) openStream();
+
       for (let i = 0; i < ordered.length; i++) {
         if (clientGone) {
           writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
@@ -316,7 +382,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         }
         if (Date.now() > deadline) {
           attemptsLog.push('budget-exhausted');
-          writeFinalFailure(res, rid, route.alias, attemptsLog, `预算 ${cfg.budgetMs}ms 耗尽`);
+          failFinal(attemptsLog, `预算 ${cfg.budgetMs}ms 耗尽`);
           writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: 'budget' });
           return;
         }
@@ -350,7 +416,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, responsesCtx, maxAttempts);
+            }, responsesCtx, flow, maxAttempts);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
@@ -413,7 +479,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         }
       }
 
-      writeFinalFailure(res, rid, route.alias, attemptsLog.length ? attemptsLog : ['no-attempt'], lastFailure || 'all backends failed');
+      failFinal(attemptsLog.length ? attemptsLog : ['no-attempt'], lastFailure || 'all backends failed');
       writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 502, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: lastFailure });
     }
 
@@ -423,6 +489,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       outcome: 'ok' | 'final' | 'retry';
       failure?: FailureClass;
       detail?: string;
+    }
+
+    /** 提前开流后的状态句柄（流式请求才有） */
+    interface StreamFlow {
+      opened: boolean;
+      stop: () => void;
     }
 
     interface ImagesContext {
@@ -446,6 +518,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       writeLog: (l: LogLine) => void,
       imagesCtx?: ImagesContext,
       responsesCtx?: { model: string; stream: boolean } | null,
+      streamFlow?: StreamFlow,
       maxAttempts = 1,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
@@ -456,6 +529,23 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       }
       const backendLabel = `${backend.profile}/${backend.model}`;
       const bKey = backendLabel;
+      /** 客户端侧已经用 SSE 开了流：状态码已发出，失败只能用 error 事件表达 */
+      const streamOpened = !!streamFlow?.opened;
+
+      /** 已开流时的失败下发：停心跳 → 写 SSE error 事件 → [DONE] */
+      const sendStreamError = (status: number, body: string): void => {
+        streamFlow?.stop();
+        let msg = body;
+        try {
+          const j = JSON.parse(body) as { error?: { message?: unknown } };
+          if (typeof j?.error?.message === 'string') msg = j.error.message;
+        } catch { /* 非 JSON：保留原文 */ }
+        try {
+          res.write(`data: ${JSON.stringify({ error: { message: `wb-gateway: 上游 ${status}：${String(msg).slice(0, 500)}`, type: 'upstream_error', rid } })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end(); // 终态：必须收尾，否则客户端会一直等（就是「卡住不返回」）
+        } catch { /* 客户端已走 */ }
+      };
 
       let outBody: Buffer;
       try {
@@ -479,7 +569,32 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
       return new Promise<ForwardResult>(resolvePromise => {
         let settled = false;
+        // ── 时间预算分两段 ──
+        // 建连慢 = 后端不可达，快速换源；首字节慢 = 模型在思考，必须耐心等。
+        // 早期把两者合成一个 15s 的 socket 超时，慢模型会被当失败掐掉，
+        // 客户端等不到任何字节就显示「用户已取消」。
+        let phaseTimer: NodeJS.Timeout | null = null;
+        const clearPhase = (): void => {
+          if (phaseTimer) { clearTimeout(phaseTimer); phaseTimer = null; }
+        };
+        const rt = cfgRef.cfg;
+        const isImages = !!imagesCtx?.imagesMode;
+        const connectMs = isImages ? IMAGES_TIMEOUT_MS : rt.connectTimeoutMs;
+        const firstByteMs = isImages ? IMAGES_TIMEOUT_MS : rt.firstByteTimeoutMs;
+        const armFirstByte = (): void => {
+          clearPhase();
+          phaseTimer = setTimeout(() => {
+            phaseTimer = null;
+            upstreamReq.destroy(new Error(`first-byte timeout ${firstByteMs}ms`));
+          }, firstByteMs);
+        };
+        phaseTimer = setTimeout(() => {
+          phaseTimer = null;
+          upstreamReq.destroy(new Error(`connect timeout ${connectMs}ms`));
+        }, connectMs);
+
         const finish = (r: ForwardResult) => {
+          clearPhase();
           if (!settled) { settled = true; resolvePromise(r); }
         };
 
@@ -493,6 +608,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             headers,
           },
           upstreamRes => {
+            clearPhase(); // 已经拿到响应头：首字节预算到此为止，剩余时间交给流式传输
+            // 流式阶段的空闲保护：上游半死时别让客户端永远挂着
+            // （心跳只能向客户端证明网关还活着，证明不了上游还活着）
+            upstreamReq.setTimeout(STREAM_IDLE_TIMEOUT_MS, () => {
+              upstreamReq.destroy(new Error(`stream idle timeout ${STREAM_IDLE_TIMEOUT_MS}ms`));
+            });
+            // 响应结束就撤掉空闲计时，避免它在 keep-alive 复用的 socket 上误伤下一个请求
+            upstreamRes.on('close', () => upstreamReq.setTimeout(0));
             const status = upstreamRes.statusCode ?? 502;
             const retryAfter = parseRetryAfter(upstreamRes.headers['retry-after']);
 
@@ -523,12 +646,16 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 }
 
                 if (fc) {
-                  // isLast 且失败：透传原始错误 + 诊断头
-                  try {
-                    res.setHeader('x-wb-gateway', `rid=${rid},attempts=${attempt},backend=${backendLabel},class=${fc.kind}`);
-                    res.writeHead(status, { 'Content-Type': String(upstreamRes.headers['content-type'] ?? 'application/json') });
-                    res.end(errBody || JSON.stringify({ error: { message: `upstream ${status}` } }));
-                  } catch { /* ignore */ }
+                  // isLast 且失败：透传原始错误 + 诊断头（已开流则改发 error 事件）
+                  if (streamOpened) {
+                    sendStreamError(status, errBody);
+                  } else {
+                    try {
+                      res.setHeader('x-wb-gateway', `rid=${rid},attempts=${attempt},backend=${backendLabel},class=${fc.kind}`);
+                      res.writeHead(status, { 'Content-Type': String(upstreamRes.headers['content-type'] ?? 'application/json') });
+                      res.end(errBody || JSON.stringify({ error: { message: `upstream ${status}` } }));
+                    } catch { /* ignore */ }
+                  }
                   writeLog({
                     ts: now(), rid, alias, backend: backendLabel, status,
                     ms: Date.now() - started, bytes: Buffer.byteLength(errBody), attempt,
@@ -539,10 +666,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 }
 
                 // 不可分类的非 2xx（理论到这里都是 fail 类）：透传
-                try {
-                  res.writeHead(status, { 'Content-Type': String(upstreamRes.headers['content-type'] ?? 'application/json') });
-                  res.end(errBody);
-                } catch { /* ignore */ }
+                if (streamOpened) {
+                  sendStreamError(status, errBody);
+                } else {
+                  try {
+                    res.writeHead(status, { 'Content-Type': String(upstreamRes.headers['content-type'] ?? 'application/json') });
+                    res.end(errBody);
+                  } catch { /* ignore */ }
+                }
                 finish({ outcome: 'ok' });
               });
               return;
@@ -674,33 +805,44 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             // 另一个源），界面就会显示成另一个模型，看起来像被偷偷换了模型。
             // 因此这种情况下把 model 改写成 alias；真实后端走 x-wb-gateway 头与日志。
             const ctype = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
+            const isSse = ctype.includes('text/event-stream');
+            const isJson = ctype.includes('application/json');
+            // 已提前开流（SSE 头已发）：上游若无视 stream 返回整包 JSON，必须包成 SSE 事件，
+            // 否则客户端按 SSE 解析会直接报错。
+            const wrapJsonAsSse = streamOpened && isJson;
             const echoAlias = alias !== String(backend.model) ? alias : null;
-            const echoJson = !!echoAlias && ctype.includes('application/json');
-            const echoSse = !!echoAlias && ctype.includes('text/event-stream');
+            const echoJson = !streamOpened && !!echoAlias && isJson;
+            const echoSse = !!echoAlias && isSse;
+
+            // 真实数据要来了：先停心跳，避免注释行插进上游的半行数据中间
+            if (streamOpened) streamFlow?.stop();
 
             const outHeaders: Record<string, string | string[]> = {};
             for (const [k, v] of Object.entries(upstreamRes.headers)) {
               const key = k.toLowerCase();
               if (['connection', 'transfer-encoding', 'keep-alive'].includes(key)) continue;
               // 整包改写后长度不再等于上游长度：交给 Node 用 chunked 重新算
-              if (key === 'content-length' && (upstreamRes.headers['transfer-encoding'] || echoJson)) continue;
-              outHeaders[k] = v as string | string[];
+              if (key === 'content-length' && (upstreamRes.headers['transfer-encoding'] || echoJson || wrapJsonAsSse)) continue;
+              outHeaders[key] = v as string | string[];
             }
-            try {
-              // 名字被改写过时留一条诊断头：客户端只看到 alias，真实后端在这里/日志里
-              if (echoAlias) res.setHeader('x-wb-gateway', `rid=${rid},backend=${backendLabel},alias=${alias}`);
-              res.writeHead(status, outHeaders);
-            } catch { /* ignore */ }
+            if (!streamOpened) {
+              try {
+                // 名字被改写过时留一条诊断头：客户端只看到 alias，真实后端在这里/日志里
+                if (echoAlias) res.setHeader('x-wb-gateway', `rid=${rid},backend=${backendLabel},alias=${alias}`);
+                res.writeHead(status, outHeaders);
+              } catch { /* ignore */ }
+            }
 
             let bytes = 0;
             let streamFailed = false;
             const sse = echoSse ? new SseModelRewriter(echoAlias!) : null;
             const decoder = sse ? new StringDecoder('utf8') : null;
             const jsonChunks: Buffer[] = [];
+            const buffering = echoJson || wrapJsonAsSse;
             upstreamRes.on('data', (chunk: Buffer) => {
               bytes += chunk.length;
-              // 非流式 JSON 要拿到整包才能改写（否则 JSON 会被切成半截写出去）
-              if (echoJson) { jsonChunks.push(chunk); return; }
+              // 需要整包才能改写/包装（否则 JSON 会被切成半截写出去）
+              if (buffering) { jsonChunks.push(chunk); return; }
               try {
                 const out = sse ? sse.push(decoder!.write(chunk)) : chunk;
                 if (out.length && !res.write(out)) upstreamRes.pause(); // 背压
@@ -709,9 +851,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             res.on('drain', () => upstreamRes.resume());
             upstreamRes.on('end', () => {
               try {
-                if (echoJson) {
+                if (buffering) {
                   const raw = Buffer.concat(jsonChunks).toString('utf8');
-                  res.end(rewriteJsonModel(raw, echoAlias!));
+                  const body = echoAlias ? rewriteJsonModel(raw, echoAlias) : raw;
+                  if (wrapJsonAsSse) res.write(`data: ${body}\n\ndata: [DONE]\n\n`);
+                  else res.write(body);
+                  res.end();
                 } else {
                   if (sse) {
                     // 冲掉被 TCP 切断的末尾半行 + 解码器残留的多字节字符
@@ -752,12 +897,10 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           },
         );
 
-        // 首字节超时
-        // 首字节超时：图片生成是长任务（SenseNova U1.5 实测 ~100s 整包返回），
-        // 图片请求放宽到 IMAGES_TIMEOUT_MS；普通 chat 保持 15s
-        const timeoutMs = imagesCtx?.imagesMode ? IMAGES_TIMEOUT_MS : FIRST_BYTE_TIMEOUT_MS;
-        upstreamReq.setTimeout(timeoutMs, () => {
-          upstreamReq.destroy(new Error(`first-byte timeout ${timeoutMs}ms`));
+        // 连接建立后，把计时从「建连预算」切到「首字节预算」
+        upstreamReq.on('socket', sock => {
+          if (sock.connecting) sock.once('connect', armFirstByte);
+          else armFirstByte();
         });
 
         upstreamReq.on('error', err => {
@@ -967,16 +1110,26 @@ interface RuntimeConfig {
   scheduling: 'priority' | 'round-robin';
   transientRetries: number;
   budgetMs: number;
+  connectTimeoutMs: number;
+  firstByteTimeoutMs: number;
 }
 
-function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budgetMs?: unknown }): RuntimeConfig {
+function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budgetMs?: unknown; connectTimeoutMs?: unknown; firstByteTimeoutMs?: unknown }): RuntimeConfig {
   let transientRetries = TRANSIENT_RETRIES;
   if (typeof file.retry === 'number' && file.retry >= 0) {
     transientRetries = Math.min(Math.floor(file.retry), 20);
   }
   const scheduling = file.scheduling === 'round-robin' ? 'round-robin' : 'priority';
   const budgetMs = typeof file.budgetMs === 'number' && file.budgetMs > 1000 ? Math.floor(file.budgetMs) : DEFAULT_BUDGET_MS;
-  return { scheduling, transientRetries, budgetMs };
+  const connectTimeoutMs =
+    typeof file.connectTimeoutMs === 'number' && file.connectTimeoutMs >= 1000
+      ? Math.min(Math.floor(file.connectTimeoutMs), 300_000)
+      : DEFAULT_CONNECT_TIMEOUT_MS;
+  const firstByteTimeoutMs =
+    typeof file.firstByteTimeoutMs === 'number' && file.firstByteTimeoutMs >= 1000
+      ? Math.min(Math.floor(file.firstByteTimeoutMs), 3_600_000)
+      : DEFAULT_FIRST_BYTE_TIMEOUT_MS;
+  return { scheduling, transientRetries, budgetMs, connectTimeoutMs, firstByteTimeoutMs };
 }
 export { resolveRuntimeConfig };
 

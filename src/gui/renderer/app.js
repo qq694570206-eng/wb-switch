@@ -2922,6 +2922,7 @@
             组内严格按配置顺序请求：顺序就是每个成员的备用链（卡片上用「＋备用」加后端、↑ 调优先），改完点「追加到当前」写进路由表。
             失败先累计「连续异常」，满 <b>${cfg.groupSize}</b> 次记 1 组；组数到 <b>${cfg.groupThreshold}</b> 就停用该后端，冷却结束后自动归位。
             成功调用会清零连续异常，但不清已攒的组。
+            流式请求在等首字节期间会发心跳保活，思考型模型再慢也不会被客户端误判成「已取消」。
           </div>
           <div class="seq-form">
             <label class="seq-field">连续异常
@@ -2935,6 +2936,12 @@
             </label>
             <label class="seq-field">冷却抖动
               <span class="seq-input"><input class="input input-sm" id="seqJitterPct" type="number" min="0" max="50" step="1" value="${jitterPct}"><em>%</em></span>
+            </label>
+            <label class="seq-field" title="发完请求后等上游吐出第一个字节的上限。思考型模型/长上下文常要 20~40s，压太短会被当成失败（界面会显示「用户已取消」）">首字节超时
+              <span class="seq-input"><input class="input input-sm" id="seqFirstByteSec" type="number" min="1" max="3600" value="${Math.round((d.timeouts?.firstByteTimeoutMs ?? 45000) / 1000)}"><em>秒</em></span>
+            </label>
+            <label class="seq-field" title="建连（TCP/TLS 握手）超时。连不上说明后端不可达，快速换下一个源">建连超时
+              <span class="seq-input"><input class="input input-sm" id="seqConnectSec" type="number" min="1" max="300" value="${Math.round((d.timeouts?.connectTimeoutMs ?? 10000) / 1000)}"><em>秒</em></span>
             </label>
             <div class="seq-btns">
               <button class="btn btn-primary btn-sm" id="seqSave">保存</button>
@@ -2977,6 +2984,11 @@
           groupThreshold: readNum('#seqGroupThreshold', cfg.groupThreshold, 1, 99),
           cooldownMs: readNum('#seqCooldownMin', cooldownMin, 1, 1440) * 60_000,
           cooldownJitter: readNum('#seqJitterPct', jitterPct, 0, 50) / 100,
+          // 传输层时间预算（写 routes.json 顶层，网关下一个请求即生效）
+          firstByteTimeoutMs:
+            readNum('#seqFirstByteSec', Math.round((d.timeouts?.firstByteTimeoutMs ?? 45000) / 1000), 1, 3600) * 1000,
+          connectTimeoutMs:
+            readNum('#seqConnectSec', Math.round((d.timeouts?.connectTimeoutMs ?? 10000) / 1000), 1, 300) * 1000,
         };
         const r = await call(api.seqSave(patch));
         toast(
@@ -2993,6 +3005,9 @@
       $('#seqGroupThreshold').value = dflt.groupThreshold;
       $('#seqCooldownMin').value = Math.round(dflt.cooldownMs / 60_000);
       $('#seqJitterPct').value = Math.round(dflt.cooldownJitter * 100);
+      const t = d.timeoutDefaults || {};
+      if ($('#seqFirstByteSec')) $('#seqFirstByteSec').value = Math.round((t.firstByteTimeoutMs ?? 45000) / 1000);
+      if ($('#seqConnectSec')) $('#seqConnectSec').value = Math.round((t.connectTimeoutMs ?? 10000) / 1000);
       toast('ok', '已填入默认值', '点「保存」才会写进路由表');
     };
 

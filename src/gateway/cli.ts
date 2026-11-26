@@ -30,6 +30,8 @@ import {
   resolveBackends,
   routesFile,
   validateAlias,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_FIRST_BYTE_TIMEOUT_MS,
   type RouteBackend,
 } from './routes.js';
 import {
@@ -124,6 +126,9 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
   process.stdout.write(`  路由数   ${routes.routes.length}\n`);
   if (stats) {
     process.stdout.write(`  调度     ${stats.scheduling ?? '-'} · 预算 ${stats.budgetMs ?? '-'}ms\n`);
+    process.stdout.write(
+      `  超时     首字节 ${routes.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS}ms · 建连 ${routes.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS}ms\n`,
+    );
     const backends = stats.backends as Array<{ key: string; circuit: string; available: boolean; cooldownRemainMs: number; ok: number; fail: number; inflight: number; p95: number | null; successRate: number | null; lastError?: string }>;
     if (Array.isArray(backends) && backends.length > 0) {
       process.stdout.write(`  后端健康\n`);

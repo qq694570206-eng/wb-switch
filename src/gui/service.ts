@@ -72,7 +72,7 @@ import {
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
-import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, type RouteBackend } from '../gateway/routes.js';
+import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
 import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
 import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gateway/daemon.js';
 
@@ -1372,6 +1372,15 @@ export interface SequencePanelView {
   /** 状态来源：gateway = 实时内存；file = 网关没跑，读上次落盘；none = 无状态 */
   source: 'gateway' | 'file' | 'none';
   stateSavedAt: string;
+  /** 传输层时间预算（routes.json 顶层，与调度参数分开存） */
+  timeouts: GatewayTimeouts;
+  timeoutDefaults: GatewayTimeouts;
+}
+
+/** 传输层时间预算（ms） */
+export interface GatewayTimeouts {
+  connectTimeoutMs: number;
+  firstByteTimeoutMs: number;
 }
 
 function seqStateFile(): string {
@@ -1530,19 +1539,51 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
     backends,
     source,
     stateSavedAt,
+    timeouts: readTimeouts(file),
+    timeoutDefaults: {
+      connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
+      firstByteTimeoutMs: DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+    },
   };
 }
 
-/** 保存调度参数到 routes.json（网关每个请求都会重读，保存即生效，无需重启） */
-export function saveSequenceConfig(patch: Partial<SeqConfig>): { config: SeqConfig; changed: string[] } {
+/** 读 routes.json 里的传输层时间预算（缺省回落默认值） */
+function readTimeouts(file: ReturnType<typeof readRoutes>): GatewayTimeouts {
+  return {
+    connectTimeoutMs: file.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    firstByteTimeoutMs: file.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+  };
+}
+
+/**
+ * 保存调度参数到 routes.json（网关每个请求都会重读，保存即生效，无需重启）。
+ * 传输层时间预算一并写顶层字段：它不属于 scheduler 段（调度是“怎么选”，传输是“等多久”）。
+ */
+export function saveSequenceConfig(
+  patch: Partial<SeqConfig> & Partial<GatewayTimeouts>,
+): { config: SeqConfig; changed: string[]; timeouts: GatewayTimeouts } {
   const root = getRoot();
   const file = readRoutes(root);
   const cur = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
   const next = normalizeSeqConfig({ ...cur, ...patch });
-  const changed = (Object.keys(next) as (keyof SeqConfig)[]).filter((k) => next[k] !== cur[k]);
+  const changed: string[] = (Object.keys(next) as (keyof SeqConfig)[]).filter((k) => next[k] !== cur[k]);
   file.scheduler = next;
+
+  // 时间预算：只接受合理范围，非法值忽略（不让手抖把网关弄成 1ms 全超时）
+  const curT = readTimeouts(file);
+  const pick = (v: unknown, min: number, max: number, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? Math.floor(v) : fallback;
+  const nextT: GatewayTimeouts = {
+    connectTimeoutMs: pick(patch.connectTimeoutMs, 1000, 300_000, curT.connectTimeoutMs),
+    firstByteTimeoutMs: pick(patch.firstByteTimeoutMs, 1000, 3_600_000, curT.firstByteTimeoutMs),
+  };
+  file.connectTimeoutMs = nextT.connectTimeoutMs;
+  file.firstByteTimeoutMs = nextT.firstByteTimeoutMs;
+  if (nextT.connectTimeoutMs !== curT.connectTimeoutMs) changed.push('connectTimeoutMs');
+  if (nextT.firstByteTimeoutMs !== curT.firstByteTimeoutMs) changed.push('firstByteTimeoutMs');
+
   writeRoutes(root, file);
-  return { config: next, changed };
+  return { config: next, changed, timeouts: nextT };
 }
 
 /** 手动解除停用：清空所有后端的异常计数与冷却 */

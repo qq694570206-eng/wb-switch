@@ -35,6 +35,15 @@ export const DEFAULT_GATEWAY_PORT = 7533;
 /** 失败时单后端重试次数（仍失败才切下一个源） */
 export const DEFAULT_RETRY = 10;
 
+/** 建连超时默认值（ms） */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * 首字节超时默认值（ms）。
+ * 思考型模型 / 长上下文预填充常常 20~40s 才出首字节，早期写死 15s 会把它们
+ * 当失败掐掉，客户端表现为「用户已取消」。流式请求有心跳保活，可以放心放宽。
+ */
+export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 45_000;
+
 export interface RouteBackend {
   /** 引用的源（profile）名称 */
   profile: string;
@@ -64,6 +73,17 @@ export interface RoutesFile {
   scheduling?: 'priority' | 'round-robin';
   /** v2 全链时间预算（ms）；缺省 60000 */
   budgetMs?: number;
+  /**
+   * 建连超时（ms）：TCP/TLS 握手多久没完成就放弃该后端，默认 10000。
+   * 与首字节分开：连接慢属于“后端不可达”，应该快速换源，不该吃掉等待预算。
+   */
+  connectTimeoutMs?: number;
+  /**
+   * 首字节超时（ms）：请求发完到上游吐出第一个响应字节的等待上限，默认 45000。
+   * 思考型模型 / 长上下文预填充常常 20~40s 才出首字节，压得太短会被误判为失败
+   * （客户端侧表现为「用户已取消」）。流式请求另有心跳保活，可以放心放宽。
+   */
+  firstByteTimeoutMs?: number;
   /**
    * v3 顺序调度参数（可选）：
    *   groupSize       连续异常多少次记 1 组（默认 10）
@@ -123,7 +143,18 @@ export function readRoutes(root: string): RoutesFile {
     raw.scheduler && typeof raw.scheduler === 'object' && !Array.isArray(raw.scheduler)
       ? (raw.scheduler as RoutesFile['scheduler'])
       : undefined;
-  return { port, retry, scheduling, budgetMs, scheduler, routes: entries };
+  const num = (v: unknown, min: number, max: number): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? Math.floor(v) : undefined;
+  return {
+    port,
+    retry,
+    scheduling,
+    budgetMs,
+    scheduler,
+    connectTimeoutMs: num(raw.connectTimeoutMs, 1000, 300_000),
+    firstByteTimeoutMs: num(raw.firstByteTimeoutMs, 1000, 3_600_000),
+    routes: entries,
+  };
 }
 
 /**
