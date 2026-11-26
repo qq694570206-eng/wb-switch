@@ -41,11 +41,28 @@ export function validateProfileName(name: string): string {
   return n;
 }
 
-function profilePath(root: string, name: string): string {
-  const primary = path.join(profilesDir(root), `${safeFileName(name)}.json`);
+/**
+ * 本 target 的源文件路径（**写入专用**）。
+ *
+ * 它绝不跨 target 兜底：写入、删除、重命名只允许落在当前 target 的目录里。
+ * 历史 bug：写路径复用了「跨 target 读兜底」，导致 target=codex 时
+ * saveProfile('foo') 把内容写进 targets/workbuddy/profiles/foo.json
+ * （正方向串写），deleteProfile 更会把 WorkBuddy 的源文件搬进 codex 的 backups。
+ */
+export function profileWritePath(root: string, name: string): string {
+  return path.join(profilesDir(root), `${safeFileName(name)}.json`);
+}
+
+/**
+ * 源文件路径（**读取专用**，带跨 target 兜底）。
+ *
+ * 为什么读要兜底：网关路由表引用的是全局唯一的源名，而源快照按 target 分目录
+ * 存放。网关等共享组件不应因「当前 target 不同」就找不到源。
+ * 写入路径必须用 profileWritePath，两者不可混用。
+ */
+export function profileReadPath(root: string, name: string): string {
+  const primary = profileWritePath(root, name);
   if (exists(primary)) return primary;
-  // 跨 target 兜底：路由表引用的是全局唯一的源名，而源快照按 target 分目录存放。
-  // 网关等共享组件不应因「当前 target 不同」就找不到源。
   try {
     const alt = findProfileInOtherTargets(name);
     if (alt) return alt;
@@ -78,6 +95,15 @@ function findProfileInOtherTargets(name: string): string | null {
   return null;
 }
 
+/** findProfileInOtherTargets 的容错版（不抛错，仅用于报错文案定位） */
+function safeFindInOtherTargets(name: string): string | null {
+  try {
+    return findProfileInOtherTargets(name);
+  } catch {
+    return null;
+  }
+}
+
 /** 列出所有源名称（按字母序） */
 export function listProfileNames(root: string): string[] {
   const dir = profilesDir(root);
@@ -93,9 +119,9 @@ export function listProfileNames(root: string): string[] {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 }
 
-/** 读取单个源 */
+/** 读取单个源（跨 target 兜底：网关等共享组件按源名解析） */
 export function loadProfile(root: string, name: string): Profile {
-  const file = profilePath(root, name);
+  const file = profileReadPath(root, name);
   if (!exists(file)) {
     throw new ProfileError(
       `源不存在：${name}`,
@@ -116,11 +142,16 @@ export function loadProfile(root: string, name: string): Profile {
   };
 }
 
-/** 写入源（新增或覆盖） */
+/**
+ * 写入源（新增或覆盖）。
+ *
+ * 只写当前 target：若这个名字的源原先只存在于别的 target（读兜底命中），
+ * 本次保存会在当前 target 下生成一份独立副本，而不是改写别的 target 的文件。
+ */
 export function saveProfile(root: string, profile: Profile): void {
   const dir = profilesDir(root);
   ensureDir(dir);
-  const file = profilePath(root, profile.name);
+  const file = profileWritePath(root, profile.name);
   writeFileAtomic(file, stringifyJson(profile, { indent: 2, trailingNewline: true, eol: '\n' }));
 }
 
@@ -168,10 +199,25 @@ export function resolveProfileName(root: string, query: string): string {
 /**
  * 删除源。默认保留一份副本到 backups/deleted-*，避免误删后无法恢复。
  * purge=true 时同时清理该副本。
+ *
+ * 只删除当前 target 的源：如果该名字的源实际存在于**另一个 target**，
+ * 这里直接报错（并指出它属于谁），绝不把别的 target 的文件搬走。
+ * 历史 bug：删除走读兜底路径，导致 target=codex 下删源会把
+ * workbuddy/profiles/bar.json 移动到 codex/backups/deleted-bar-*.json。
  */
 export function deleteProfile(root: string, name: string, purge = false): string | null {
-  const file = profilePath(root, name);
+  const file = profileWritePath(root, name);
   if (!exists(file)) {
+    // 只存在于别的 target → 明确拒绝，避免跨 target 搬文件
+    const elsewhere = safeFindInOtherTargets(name);
+    if (elsewhere) {
+      // 路径形如 …/targets/<targetId>/profiles/x.json → 取 <targetId> 作为归属提示
+      const owner = path.basename(path.dirname(path.dirname(elsewhere)));
+      throw new ProfileError(
+        `源「${name}」不属于当前目标工具（它属于 ${owner}）。`,
+        '请先切换到该目标工具再删除，避免影响其他工具的配置。',
+      );
+    }
     throw new ProfileError(`源不存在：${name}`);
   }
   let kept: string | null = null;
@@ -190,10 +236,19 @@ export function deleteProfile(root: string, name: string, purge = false): string
   return kept;
 }
 
-/** 重命名源（同时更新 state 指针由调用方负责） */
+/** 重命名源（同时更新 state 指针由调用方负责）。只操作当前 target。 */
 export function renameProfile(root: string, oldName: string, newName: string): void {
-  const src = profilePath(root, oldName);
-  if (!exists(src)) throw new ProfileError(`源不存在：${oldName}`);
+  const src = profileWritePath(root, oldName);
+  if (!exists(src)) {
+    const elsewhere = safeFindInOtherTargets(oldName);
+    if (elsewhere) {
+      throw new ProfileError(
+        `源「${oldName}」不属于当前目标工具，无法在此重命名。`,
+        '请先切换到该源所属的目标工具。',
+      );
+    }
+    throw new ProfileError(`源不存在：${oldName}`);
+  }
   if (profileExists(root, newName)) throw new ProfileError(`源已存在：${newName}`);
   const profile = loadProfile(root, oldName);
   profile.name = validateProfileName(newName);
