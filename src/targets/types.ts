@@ -55,7 +55,22 @@ export interface TargetAdapter {
   /** 配置格式 */
   readonly format: TargetInfo['format'];
   /** 原生协议 */
-  readonly protocol: 'chat' | 'responses';
+  readonly protocol: 'chat' | 'responses' | 'anthropic';
+  /**
+   * 模型选择语义：
+   *   - multi：全量并存（WorkBuddy 的 models.json 是数组，所有条目同时可用）
+   *   - single：单选（Codex 的 config.toml 只有顶层 model，同一时刻只生效一个）
+   *
+   * 决定「追加」的语义与「是否同步」的判定方式——这是工具间的本质差异，
+   * 不允许上层用 if (id === 'xxx') 硬编码。
+   */
+  readonly selection: 'multi' | 'single';
+  /**
+   * 投影后的模型是否指向本地网关。
+   * true 时 applyProfileToTarget 必须补路由，否则网关 404「未知模型」。
+   * WorkBuddy 的普通源直连上游 → false；Codex 全部经网关 → true。
+   */
+  readonly routesViaGateway: boolean;
 
   /** 配置文件路径（按环境变量解析） */
   configPath(): string;

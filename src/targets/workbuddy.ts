@@ -28,6 +28,10 @@ export class WorkBuddyTarget implements TargetAdapter {
   readonly name = 'WorkBuddy';
   readonly format = 'json-array' as const;
   readonly protocol = 'chat' as const;
+  /** 数组格式：所有条目并存，切换 = 整体替换，追加 = 尾部增量 */
+  readonly selection = 'multi' as const;
+  /** 普通源直连上游，不经网关转发；组合条目自带网关地址 */
+  readonly routesViaGateway = false;
 
   constructor(private overrideRoot?: string) {}
 

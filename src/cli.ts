@@ -32,6 +32,7 @@ import {
   type TargetAdapter,
   type TargetId,
 } from './targets/index.js';
+import { applyProfileToTarget } from './targets/apply.js';
 import {
   deleteProfile,
   listProfileNames,
@@ -82,7 +83,7 @@ import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
 import { probeProvider, probeModel, updateHealth, readHealth, type ProbeResult } from './gateway/probe.js';
-import { mergeComboIntoRoutes, ensureRoutesForModels } from './gateway/routes.js';
+import { mergeComboIntoRoutes, ensureRoutesForModels } from './gateway/routes.js'; // 仍在 combo/gateway 子命令使用
 import {
   c,
   confirm,
@@ -792,21 +793,8 @@ function cmdUse(a: Args, nameArg?: string): number {
       process.stdout.write(`  模型数    ${profile.models.length}\n`);
       return ExitCode.OK;
     }
-    // 组合：切换时同步把组合级路由合入共享路由表（alias=组合名），
-    // 否则目标工具指向组合，网关却不认识 → 404
-    if (profile.type === 'combo' && Array.isArray(profile.combo)) {
-      mergeComboIntoRoutes(r, profile);
-    } else {
-      // 普通源：为「路由表里还没有」的模型补自路由（backend=该模型所在源）。
-      // 非 WorkBuddy 目标的模型全指向网关，没有路由网关就 404「未知模型」。
-      const map = new Map<string, { profile: string; model: string }[]>();
-      for (const m of profile.models) {
-        if (!map.has(m.id)) map.set(m.id, [{ profile: profile.name, model: m.id }]);
-      }
-      ensureRoutesForModels(r, map);
-    }
-    const res = target.writeModels(profile.models);
-    setActive(r, profile.name, readState(r).lastBackup ?? null);
+    // 路由补齐 + 写目标 + state 指针：统一由 applyProfileToTarget（唯一写入口）完成
+    const res = applyProfileToTarget({ target, root: r, profile, mode: 'switch' });
     const vendor = profile.models[0]?.vendor || 'Custom';
     process.stdout.write(`✓ 已切换到「${profile.name}」(${res.modelCount} 个模型 · ${vendor})\n`);
     process.stdout.write(`  写入 ${target.configPath()}\n`);

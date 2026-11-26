@@ -71,6 +71,7 @@ import {
   comboInSync,
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
+import { applyProfileToTarget } from '../targets/apply.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
 import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
 import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
@@ -445,23 +446,9 @@ export function switchProfile(nameOrQuery: string, force = false): SwitchReport 
     if (!profile.models.length) {
       throw new Error(`源「${profile.name}」是空的，切换后目标工具将没有可用模型。`);
     }
-    // 组合：切换时同步把组合级路由合入共享路由表（网关按 alias=组合名转发），
-    // 否则 config.toml 写好了 model=z-st，网关却不认识这个模型 → 404
-    if (profile.type === 'combo' && Array.isArray(profile.combo)) {
-      mergeComboIntoRoutes(root, profile);
-    } else {
-      // 普通源：为「路由表里还没有」的模型补自路由（backend=该模型所在源），
-      // 已有路由不动（组合/手工配置的转发链不被覆盖）。
-      // Codex 的模型全指向网关，没有路由网关就 404。
-      const map = new Map<string, { profile: string; model: string }[]>();
-      for (const m of profile.models) {
-        if (!map.has(m.id)) map.set(m.id, [{ profile: profile.name, model: m.id }]);
-      }
-      ensureRoutesForModels(root, map);
-    }
     const prev = readCurrentModelsForTarget(root);
-    const res = target.writeModels(profile.models);
-    setActive(root, profile.name, readState(root).lastBackup ?? null);
+    // 路由补齐 + 写目标 + state 指针：唯一写入口
+    const res = applyProfileToTarget({ target, root, profile, mode: 'switch' });
     return {
       name: profile.name,
       identical: false,
@@ -730,12 +717,14 @@ export function listTemplates(): VendorTemplate[] {
     // switchTo 只懂 models.json，会误把 JSON 写进 Codex 侧。
     const target = getTarget();
     if (target.id !== 'workbuddy') {
-      const map = new Map<string, { profile: string; model: string }[]>();
-      for (const m of next) {
-        if (!map.has(m.id)) map.set(m.id, [{ profile: realName, model: m.id }]);
-      }
-      ensureRoutesForModels(root, map);
-      target.writeModels(next);
+      // 重存 = 把编辑后的源内容同步过去（整体替换语义 + 补路由），唯一写入口
+      applyProfileToTarget({
+        target,
+        root,
+        profile: { ...prev, name: realName, models: next },
+        mode: 'resave',
+        updateState: false,
+      });
     } else {
       // WorkBuddy：用切换逻辑写盘，自带备份与回读校验
       switchTo(realName, { configDir: root, force: true });

@@ -23,6 +23,7 @@ import { loadProfile } from './profiles.js';
 import { appendToState, readState, removeFromAppended } from './state.js';
 import { mergeComboIntoRoutes, readRoutes, removeAliasesFromRoutes, ensureRoutesForModels } from './gateway/routes.js';
 import { gatewayEntry } from './gateway/link.js';
+import { applyProfileToTarget } from './targets/apply.js';
 import { createTargets, readCurrentTarget } from './targets/index.js';
 import { wbSwitchHome } from './paths.js';
 import type { TargetAdapter } from './targets/types.js';
@@ -132,21 +133,24 @@ export function useCombo(name: string, options: AppendOptions = {}): AppendResul
     saveModels(target, mergedResult.merged);
     total = mergedResult.merged.length;
   } else {
-    // 非 WorkBuddy 目标（如 Codex）：按该目标自己的格式写入（merge 模式保留已有条目）。
-    // Codex 的语义是「顶层 model = 当前选中」，追加组合 = 把组合设为当前选中模型
-    //（readModels 只还原当前那一个，所以清单由 [组合] + 历史条目组成，以组合为首选）。
+    // 非 WorkBuddy 目标（如 Codex）：按该目标自己的格式写入。
+    // 路由补齐 + 写入 + state 指针统一由 applyProfileToTarget（唯一写入口）完成；
+    // 单选语义下「追加组合」= 把组合设为当前选中模型。
     const existing = (() => {
       try { return targetTool.readModels() ?? []; } catch { return []; }
     })();
     const already = existing.some(m => m.id === wanted.id);
-    if (already) {
-      skipped = [wanted];
-      // 已存在也把「选中」切到组合上（追加 = 生效）
-      total = targetTool.writeModels([wanted, ...existing.filter(m => m.id !== wanted.id)]).modelCount;
-    } else {
-      added = [wanted];
-      total = targetTool.writeModels([wanted, ...existing]).modelCount;
-    }
+    if (already) skipped = [wanted];
+    else added = [wanted];
+    const res = applyProfileToTarget({
+      target: targetTool,
+      root,
+      profile: { ...profile, models: [wanted, ...existing] },
+      mode: 'switch',
+      existing,
+      updateState: false,
+    });
+    total = res.modelCount;
   }
 
   // 成员链合入路由表（alias = 组合名；旧版成员 alias 路由一并清理）
@@ -183,25 +187,25 @@ export function appendProfile(name: string, options: AppendOptions = {}): Append
 
   const targetTool = activeTargetAdapter(root);
   if (!isWorkBuddyTarget(targetTool)) {
-    // 非 WorkBuddy 目标（如 Codex）：普通源的追加 = 该目标当前清单 + 源模型 merge 写入
+    // 非 WorkBuddy 目标（如 Codex）：追加 = 现有清单 + 源模型（单选语义下即设为当前）。
+    // 路由补齐 + 写入统一由 applyProfileToTarget（唯一写入口）完成。
     const existing = (() => {
       try { return targetTool.readModels() ?? []; } catch { return []; }
     })();
     const existingIds = new Set(existing.map(m => m.id));
-    const addedModels = profile.models.filter(m => !existingIds.has(m.id));
-    const skippedModels = profile.models.filter(m => existingIds.has(m.id));
-    const res = targetTool.writeModels([...existing, ...addedModels]);
-    // 追加的模型也指向网关：为「路由表里还没有」的模型补自路由，否则 404
-    const map = new Map<string, { profile: string; model: string }[]>();
-    for (const m of profile.models) {
-      if (!map.has(m.id)) map.set(m.id, [{ profile: profile.name, model: m.id }]);
-    }
-    ensureRoutesForModels(root, map);
+    const res = applyProfileToTarget({
+      target: targetTool,
+      root,
+      profile,
+      mode: 'append',
+      existing,
+      updateState: false,
+    });
     const state = appendToState(root, profile.name);
     return {
       name: profile.name,
-      added: addedModels,
-      skipped: skippedModels,
+      added: res.added,
+      skipped: profile.models.filter(m => existingIds.has(m.id)),
       renamed: [],
       total: res.modelCount,
       appended: state.appended ?? [profile.name],
