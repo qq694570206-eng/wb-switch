@@ -16,6 +16,7 @@ import { ConfigError, ProfileError, UsageError } from './errors.js';
 import type { ComboMember, ModelEntry, Profile } from './types.js';
 import { loadProfile, listProfileNames, profileExists, saveProfile, validateProfileName } from './profiles.js';
 import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes } from './gateway/routes.js';
+import { gatewayEntry } from './gateway/link.js';
 
 /** 组合内别名的合法性（与网关 alias 规则一致） */
 export function validateComboAlias(alias: string): string {
@@ -115,19 +116,9 @@ export function buildComboModels(root: string, name: string, members: ComboMembe
   } catch {
     /* 路由表读不到就用默认端口 */
   }
-  return [
-    {
-      id: name,
-      name,
-      vendor: 'wb-combo',
-      url: `http://127.0.0.1:${port}/v1/chat/completions`,
-      apiKey: 'wb-gateway',
-      supportsToolCall: true,
-      supportsImages: false,
-      supportsReasoning: false,
-      useCustomProtocol: false,
-    },
-  ];
+  // 组合 = 一个独立模型条目，指向网关；结构与 bind 生成的网关条目一致，
+  // 统一由 gateway/link 构造（vendor=wb-combo 仍用于识别旧版展开条目）
+  return [gatewayEntry(name, port, { combo: true })];
 }
 
 /** 读取组合；非组合报错 */

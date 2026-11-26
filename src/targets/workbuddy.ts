@@ -11,6 +11,7 @@ import path from 'node:path';
 import type { ModelEntry } from '../types.js';
 import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
 import { expandPath, writeFileAtomicSafe } from './types.js';
+import { assertDirReady } from './ready.js';
 
 /** WorkBuddy 配置根目录（可用环境变量覆盖，兼容旧行为） */
 export function workbuddyRoot(): string {
@@ -45,6 +46,15 @@ export class WorkBuddyTarget implements TargetAdapter {
     // 有 models.json 就算装过；否则有其它 WorkBuddy 特征目录也算
     if (fs.existsSync(this.configPath())) return true;
     return fs.existsSync(path.join(root, 'config'));
+  }
+
+  /** 就绪校验：WorkBuddy 配置根存在且可写，文案只提 WorkBuddy */
+  assertReady(): void {
+    assertDirReady(
+      this.root(),
+      'WorkBuddy',
+      '请确认路径正确；Windows 默认路径为 C:\\Users\\<用户名>\\.workbuddy。',
+    );
   }
 
   readModels(): ModelEntry[] | null {

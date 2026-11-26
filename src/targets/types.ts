@@ -63,6 +63,15 @@ export interface TargetAdapter {
   /** 是否已安装/有配置 */
   installed(): boolean;
 
+  /**
+   * 校验该工具的运行环境（目录存在 + 可写），不满足则抛出带工具名的错误。
+   *
+   * 收口前 CLI/GUI/appender 各有 4 份 prepareRoot 拷贝且文案写死
+   * 「WorkBuddy 配置目录不存在」，Codex 目标下报错串台。现在每个适配器
+   * 只对自己负责：WB 校验 models.json 所在根，Codex 校验 config.toml 所在 home。
+   */
+  assertReady(): void;
+
   /** 读取当前配置里的模型列表；文件不存在返回 null */
   readModels(): ModelEntry[] | null;
 

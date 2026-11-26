@@ -243,7 +243,8 @@ async function main() {
   r = await run(['nonsense-cmd'], { env: envA });
   assert(r.code === 2, '未知命令 → 2', `code=${r.code}`);
 
-  r = await run(['list'], { env: { WB_CONFIG_DIR: path.join(os.tmpdir(), 'wb-switch-does-not-exist-xyz') } });
+  const missingDir = path.join(os.tmpdir(), `wb-switch-does-not-exist-${process.pid}-${Date.now()}`);
+  r = await run(['list'], { env: { WB_CONFIG_DIR: missingDir, WB_SWITCH_HOME: path.join(missingDir, '.wbs') } });
   assert(r.code === 5, '配置目录不存在 → 5', `code=${r.code}`);
 
   const dirC = tmpConfig('bad');

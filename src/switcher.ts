@@ -34,6 +34,8 @@ import { loadModels, modelsEqual, saveModels, validateModels } from './config.js
 import { findMatchingProfile, loadProfile, resolveProfileName, listProfileNames } from './profiles.js';
 import { readSettings } from './settings.js';
 import { readState, setActive } from './state.js';
+import { createTargets, readCurrentTarget } from './targets/index.js';
+import { wbSwitchHome } from './paths.js';
 
 export interface SwitchOptions {
   /** 只演算不写入 */
@@ -63,12 +65,34 @@ export interface SwitchResult {
   previousModelCount: number;
 }
 
-/** 校验运行环境：目录存在且可写 */
+/**
+ * 校验运行环境：目标工具的配置根存在且可写。
+ *
+ * 委托给当前 target 适配器的 assertReady()：WorkBuddy 校验 models.json 所在根，
+ * Codex 校验 config.toml 所在 home，错误文案按工具名生成（不再一律说
+ * 「WorkBuddy 配置目录不存在」）。同时确保本工具自己的数据目录可用。
+ */
 export function prepareRoot(root: string): void {
-  if (!isDir(root)) {
+  // 顺序重要：必须先校验工具配置根，再准备数据目录。
+  // assertWritable 会 mkdir -p 自己的数据目录，若先执行，在
+  // WB_CONFIG_DIR === WB_SWITCH_HOME 这类布局下会把「不存在的根」创建出来，
+  // 让根目录校验假性通过。
+  let adapter: ReturnType<typeof createTargets>[number] | null = null;
+  try {
+    const id = readCurrentTarget(wbSwitchHome());
+    const all = createTargets({ workbuddyRoot: root });
+    adapter = all.find((t) => t.id === id) ?? all[0] ?? null;
+  } catch {
+    adapter = null;
+  }
+  if (adapter) {
+    adapter.assertReady();
+  } else if (!isDir(root)) {
+    // 适配器解析失败（未知 target / 极端环境）时退化为「根目录必须存在」，
+    // 保持旧版的退出码语义：目录不存在 → EnvError(5)
     throw new EnvError(
-      `WorkBuddy 配置目录不存在：${root}`,
-      '请确认路径正确；Windows 默认路径为 C:\\Users\\<用户名>\\.workbuddy。',
+      `配置目录不存在：${root}`,
+      '请确认目标工具已安装并至少运行过一次。',
     );
   }
   assertWritable(dataDir(root));

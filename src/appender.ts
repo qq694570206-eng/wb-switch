@@ -22,6 +22,7 @@ import { loadModels, saveModels } from './config.js';
 import { loadProfile } from './profiles.js';
 import { appendToState, readState, removeFromAppended } from './state.js';
 import { mergeComboIntoRoutes, readRoutes, removeAliasesFromRoutes, ensureRoutesForModels } from './gateway/routes.js';
+import { gatewayEntry } from './gateway/link.js';
 import { createTargets, readCurrentTarget } from './targets/index.js';
 import { wbSwitchHome } from './paths.js';
 import type { TargetAdapter } from './targets/types.js';
@@ -97,18 +98,8 @@ export function useCombo(name: string, options: AppendOptions = {}): AppendResul
   const targetTool = activeTargetAdapter(root);
   const isWb = isWorkBuddyTarget(targetTool);
 
-  // 组合唯一条目：指向网关
-  const wanted: ModelEntry = {
-    id: profile.name,
-    name: profile.name,
-    vendor: 'wb-combo',
-    url: `http://127.0.0.1:${port}/v1/chat/completions`,
-    apiKey: 'wb-gateway',
-    supportsToolCall: true,
-    supportsImages: false,
-    supportsReasoning: false,
-    useCustomProtocol: false,
-  };
+  // 组合唯一条目：指向网关（结构与 bind 的网关条目一致，统一由 link 构造）
+  const wanted: ModelEntry = gatewayEntry(profile.name, port, { combo: true });
 
   let added: ModelEntry[] = [];
   let skipped: ModelEntry[] = [];
@@ -287,13 +278,15 @@ function mergeEntries(
   return { merged, added, skipped, renamed };
 }
 
+/**
+ * 校验目标工具的配置根（委托适配器 assertReady）。
+ * 与 switcher.prepareRoot 同一语义，历史上这里有一份逐字重复的实现，
+ * 文案写死 WorkBuddy 导致 Codex 目标下报错串台。
+ */
 function prepareAppendRoot(root: string): void {
-  if (!isDir(root)) {
-    throw new EnvError(
-      `WorkBuddy 配置目录不存在：${root}`,
-      '请确认路径正确；Windows 默认路径为 C:\\Users\\<用户名>\\.workbuddy。',
-    );
-  }
+  // 先校验工具配置根，再准备数据目录（assertWritable 会创建目录，
+  // 顺序反了会让「根不存在」假性通过）
+  activeTargetAdapter(root).assertReady();
   assertWritable(dataDir(root));
 }
 

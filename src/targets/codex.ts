@@ -25,6 +25,8 @@ import path from 'node:path';
 import type { ModelEntry } from '../types.js';
 import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
 import { expandPath, writeFileAtomicSafe } from './types.js';
+import { assertDirReady } from './ready.js';
+import { gatewayBaseV1 } from '../gateway/link.js';
 import { readTopLevel, setTopLevel, setTable } from '../toml.js';
 
 /** Codex 配置根（$CODEX_HOME 优先） */
@@ -43,9 +45,12 @@ export class CodexTarget implements TargetAdapter {
   readonly format = 'toml' as const;
   readonly protocol = 'responses' as const;
 
-  /** 网关地址（由上层注入，默认本机 7533） */
+  /**
+   * 网关地址（由 registry 从 routes.json 的端口注入）。
+   * 默认值也走 link.ts，不在此处硬编码端口——改端口时只有路由表一处来源。
+   */
   constructor(
-    private gatewayBase = 'http://127.0.0.1:7533/v1',
+    private gatewayBase = gatewayBaseV1(),
     private overrideHome?: string,
   ) {}
 
@@ -59,6 +64,15 @@ export class CodexTarget implements TargetAdapter {
 
   installed(): boolean {
     return fs.existsSync(this.home());
+  }
+
+  /** 就绪校验：Codex home 存在且可写，文案只提 Codex（不再串台 WorkBuddy） */
+  assertReady(): void {
+    assertDirReady(
+      this.home(),
+      'Codex',
+      '请确认 Codex 已安装并至少运行过一次，或检查 CODEX_HOME 环境变量。',
+    );
   }
 
   /** Codex 的模型是在 provider 后面，读回来只有「当前选中的那一个」 */

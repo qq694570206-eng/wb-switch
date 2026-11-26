@@ -28,6 +28,7 @@ import { exists, readJson, stringifyJson, writeFileAtomic, ensureDir } from '../
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { loadProfile, listProfileNames } from '../profiles.js';
 import { maskKey } from '../config.js';
+import { gatewayEntry } from './link.js';
 
 /** 默认监听端口（避开 GUI 常用的 7532） */
 export const DEFAULT_GATEWAY_PORT = 7533;
@@ -353,19 +354,13 @@ export function lintRoutes(root: string): { alias: string; problems: string[] }[
 
 /** 生成指向网关的 models.json 条目列表（bind 用） */
 export function buildGatewayModels(file: RoutesFile, port: number): import('../types.js').ModelEntry[] {
-  return file.routes.map(r => ({
-    id: r.alias,
-    name: r.alias,
-    vendor: 'wb-gateway',
-    // 图片模型也统一指向 chat 端点：网关会在 chat 适配层把请求转成 images 调用，
-    // WorkBuddy 侧零改动（聊天框里 @ 该模型发 prompt 即可生图）
-    url: `http://127.0.0.1:${port}/v1/chat/completions`,
-    apiKey: 'wb-gateway',
-    supportsToolCall: true,
-    supportsImages: r.kind === 'image' ? true : false,
-    supportsReasoning: false,
-    useCustomProtocol: false,
-  }));
+  return file.routes.map(r =>
+    gatewayEntry(r.alias, port, {
+      // 图片模型也统一指向 chat 端点：网关会在 chat 适配层把请求转成 images 调用，
+      // WorkBuddy 侧零改动（聊天框里 @ 该模型发 prompt 即可生图）
+      supportsImages: r.kind === 'image',
+    }),
+  );
 }
 
 /** 脱敏展示用 */
