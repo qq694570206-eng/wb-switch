@@ -21,7 +21,7 @@ import { dataDir, modelsFile, resolveConfigRoot } from './paths.js';
 import { loadModels, saveModels } from './config.js';
 import { loadProfile } from './profiles.js';
 import { appendToState, readState, removeFromAppended } from './state.js';
-import { mergeComboIntoRoutes, readRoutes, removeAliasesFromRoutes } from './gateway/routes.js';
+import { mergeComboIntoRoutes, readRoutes, removeAliasesFromRoutes, ensureRoutesForModels } from './gateway/routes.js';
 import { createTargets, readCurrentTarget } from './targets/index.js';
 import { wbSwitchHome } from './paths.js';
 import type { TargetAdapter } from './targets/types.js';
@@ -200,6 +200,12 @@ export function appendProfile(name: string, options: AppendOptions = {}): Append
     const addedModels = profile.models.filter(m => !existingIds.has(m.id));
     const skippedModels = profile.models.filter(m => existingIds.has(m.id));
     const res = targetTool.writeModels([...existing, ...addedModels]);
+    // 追加的模型也指向网关：为「路由表里还没有」的模型补自路由，否则 404
+    const map = new Map<string, { profile: string; model: string }[]>();
+    for (const m of profile.models) {
+      if (!map.has(m.id)) map.set(m.id, [{ profile: profile.name, model: m.id }]);
+    }
+    ensureRoutesForModels(root, map);
     const state = appendToState(root, profile.name);
     return {
       name: profile.name,

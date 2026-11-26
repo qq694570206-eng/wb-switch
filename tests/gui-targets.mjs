@@ -153,6 +153,86 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
   ok('未知目标被拒绝', threw);
 }
 
+// ───────────── 7. Codex 下「从当前配置复制」→ 不得读 WorkBuddy 的 models.json ─────────────
+{
+  switchTargetTool('codex');
+  // 现状：Codex 选中 cx-a（上一节切换过）
+  const svc = await import('../dist/gui/service.js');
+  const before = fs.readFileSync(path.join(process.env.WB_CONFIG_DIR, 'models.json'), 'utf8');
+  const r = svc.createFromCurrent('codex-snap');
+  ok('快照源创建成功', r.name === 'codex-snap');
+  // 快照里的模型必须是 Codex 当前选中的（cx-a），不是 WorkBuddy 的 wb-model-a
+  const snapFile = path.join(TMP, 'targets', 'codex', 'profiles', 'codex-snap.json');
+  const snap = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
+  ok('快照来自 Codex 配置（cx-a 而非 wb-model-a）', snap.models[0]?.id === 'cx-a');
+  // WorkBuddy 的 models.json 不能被碰
+  ok('WorkBuddy models.json 未被改动', fs.readFileSync(path.join(process.env.WB_CONFIG_DIR, 'models.json'), 'utf8') === before);
+}
+
+// ───────────── 8. Codex 下导入源 → 落在 codex 的 profiles 目录 ─────────────
+{
+  const svc = await import('../dist/gui/service.js');
+  const importFile = path.join(TMP, 'import-me.json');
+  fs.writeFileSync(importFile, JSON.stringify([{ id: 'cx-new', url: 'https://n.example/v1', apiKey: 'k2' }]));
+  const r = svc.importProfile(importFile, 'codex-imported');
+  ok('导入成功', r.name === 'codex-imported');
+  ok('导入落在 codex profiles', fs.existsSync(path.join(TMP, 'targets', 'codex', 'profiles', 'codex-imported.json')));
+  ok('没有误写到 workbuddy profiles', !fs.existsSync(path.join(TMP, 'targets', 'workbuddy', 'profiles', 'codex-imported.json')));
+}
+
+// ───────────── 9. Codex 下切换普通源 → 网关路由自动补齐（否则 404） ─────────────
+{
+  const svc = await import('../dist/gui/service.js');
+  const rep = svc.switchProfile('codex-imported');
+  ok('切换成功', rep.modelCount === 1);
+  const toml = fs.readFileSync(path.join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
+  ok('默认模型是 cx-new', toml.includes('model = "cx-new"'));
+  // routes.json 里必须有 cx-new 的路由（backend 指向它所在的源）
+  const routes = JSON.parse(fs.readFileSync(path.join(TMP, 'gateway', 'routes.json'), 'utf8'));
+  const hit = routes.routes.find((x) => x.alias === 'cx-new');
+  ok('网关路由自动生成（alias=cx-new）', Boolean(hit));
+  ok('路由 backend 指向源自身', hit?.backends?.[0]?.profile === 'codex-imported' && hit?.backends?.[0]?.model === 'cx-new');
+  // 切回旧源后路由保留（不因切换被删）
+  svc.switchProfile('srcC');
+  const routes2 = JSON.parse(fs.readFileSync(path.join(TMP, 'gateway', 'routes.json'), 'utf8'));
+  ok('切换后旧路由保留', routes2.routes.some((x) => x.alias === 'cx-new'));
+}
+
+// ───────────── 10. Codex 下编辑当前源并保存 → 写 config.toml 不写 models.json ─────────────
+{
+  const svc = await import('../dist/gui/service.js');
+  // 让 codex-imported 成为当前源
+  svc.switchProfile('codex-imported');
+  const before = fs.readFileSync(path.join(process.env.WB_CONFIG_DIR, 'models.json'), 'utf8');
+  const res = svc.saveProfileModels(
+    'codex-imported',
+    [{ id: 'cx-new', name: 'cx-new', vendor: 'Custom', url: 'https://n.example/v1/chat/completions', apiKey: 'k2' }],
+    undefined,
+  );
+  ok('保存报告 synced', res.synced === true);
+  ok('WorkBuddy models.json 未被触碰', fs.readFileSync(path.join(process.env.WB_CONFIG_DIR, 'models.json'), 'utf8') === before);
+  const toml = fs.readFileSync(path.join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
+  ok('编辑写进了 Codex config.toml', toml.includes('model = "cx-new"'));
+}
+
+// ───────────── 11. Codex 下立即备份 → 备份的是 config.toml ─────────────
+{
+  const svc = await import('../dist/gui/service.js');
+  const r = svc.backupNow();
+  ok('备份文件是 toml', r.file.endsWith('.toml'));
+  ok('备份落在 codex backups', fs.existsSync(path.join(TMP, 'targets', 'codex', 'backups', r.file)));
+}
+
+// ───────────── 12. Codex 下协议代理不可启动 ─────────────
+{
+  const svc = await import('../dist/gui/service.js');
+  const r = await svc.startProtocolProxy();
+  ok('协议代理对 Codex 返回 null', r === null);
+}
+
+// 收尾：切回 workbuddy，避免影响其它测试的模块级状态
+switchTargetTool('workbuddy');
+
 fs.rmSync(TMP, { recursive: true, force: true });
 
 console.log(`\nGUI targets: ${pass} 项通过${fails.length ? `，${fails.length} 项失败` : ''}`);

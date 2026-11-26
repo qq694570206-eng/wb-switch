@@ -491,6 +491,11 @@
     renderTargetSwitcher();
     renderSidebar();
     renderDetail();
+    // 目标感知：协议转换代理只服务于 WorkBuddy 的 models.json，
+    // 非 WorkBuddy 目标（如 Codex）走网关转发（自带协议转换），按钮隐藏避免误导。
+    const isWb = (state.overview?.target?.id || 'workbuddy') === 'workbuddy';
+    const protocolBtn = $('#btnProtocol');
+    if (protocolBtn) protocolBtn.style.display = isWb ? '' : 'none';
     $('#statusPath').textContent = `${state.overview.configRoot}`;
     $('#statusVersion').textContent = `v${state.overview.appVersion}`;
   }

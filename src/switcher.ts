@@ -223,13 +223,31 @@ export function restoreFromBackup(
   return { active: matched };
 }
 
-/** 把当前 models.json 保存为源 */
+/** 把当前生效配置保存为源（WorkBuddy 读 models.json；其它目标由注入的 reader 决定） */
 export function snapshotCurrent(
   root: string,
   name: string,
   description?: string,
+  reader?: () => { models: ModelEntry[]; file: string } | null,
 ): Profile {
   prepareRoot(root);
+  // 目标感知：非 WorkBuddy 目标（如 Codex）由调用方传入读取器，
+  // 从该目标自己的配置（config.toml 等）还原当前生效的模型。
+  if (reader) {
+    const hit = reader();
+    if (!hit || hit.models.length === 0) {
+      throw new ConfigError(
+        `当前目标工具没有可保存的模型。`,
+        '请先在该目标里选择/配置一个模型，或用「手工填写 / 从模板创建」新建源。',
+      );
+    }
+    return {
+      name,
+      description,
+      origin: { type: 'current', path: hit.file, createdAt: new Date().toISOString() },
+      models: hit.models,
+    };
+  }
   const file = modelsFile(root);
   if (!exists(file)) {
     throw new ConfigError(

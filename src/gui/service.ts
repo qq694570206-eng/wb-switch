@@ -72,7 +72,7 @@ import {
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
-import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, type RouteBackend } from '../gateway/routes.js';
+import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, type RouteBackend } from '../gateway/routes.js';
 import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
 import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gateway/daemon.js';
 
@@ -449,6 +449,15 @@ export function switchProfile(nameOrQuery: string, force = false): SwitchReport 
     // 否则 config.toml 写好了 model=z-st，网关却不认识这个模型 → 404
     if (profile.type === 'combo' && Array.isArray(profile.combo)) {
       mergeComboIntoRoutes(root, profile);
+    } else {
+      // 普通源：为「路由表里还没有」的模型补自路由（backend=该模型所在源），
+      // 已有路由不动（组合/手工配置的转发链不被覆盖）。
+      // Codex 的模型全指向网关，没有路由网关就 404。
+      const map = new Map<string, { profile: string; model: string }[]>();
+      for (const m of profile.models) {
+        if (!map.has(m.id)) map.set(m.id, [{ profile: profile.name, model: m.id }]);
+      }
+      ensureRoutesForModels(root, map);
     }
     const prev = readCurrentModelsForTarget(root);
     const res = target.writeModels(profile.models);
@@ -494,7 +503,7 @@ export function switchProfile(nameOrQuery: string, force = false): SwitchReport 
   };
 }
 
-/** 把当前 models.json 存为新源，并设为当前源（与 CLI init 行为一致） */
+/** 把当前生效配置存为新源，并设为当前源（与 CLI init 行为一致） */
 export function createFromCurrent(name: string, description = ''): { name: string; modelCount: number } {
   const root = getRoot();
   prepareRoot(root);
@@ -502,9 +511,23 @@ export function createFromCurrent(name: string, description = ''): { name: strin
   if (profileExists(root, realName)) {
     throw new Error(`源已存在：${realName}`);
   }
-  const profile = snapshotCurrent(root, realName, description || undefined);
+  const target = getTarget();
+  // 目标感知：非 WorkBuddy（如 Codex）从它自己的配置还原当前模型，
+  // 不再去读 WorkBuddy 的 models.json（旧实现串台 Codex 用户）。
+  const profile = snapshotCurrent(
+    root,
+    realName,
+    description || undefined,
+    target.id === 'workbuddy'
+      ? undefined
+      : () => {
+          const models = target.readModels();
+          if (!models || !models.length) return null;
+          return { models, file: target.configPath() };
+        },
+  );
   if (profile.models.length === 0) {
-    throw new Error('当前 models.json 没有任何模型，无法保存为源。');
+    throw new Error('当前配置里没有任何模型，无法保存为源。');
   }
   saveProfile(root, profile);
   setActive(root, realName, readState(root).lastBackup ?? null);
@@ -703,8 +726,20 @@ export function listTemplates(): VendorTemplate[] {
   const state = readState(root);
   const isActive = state.active?.toLowerCase() === realName.toLowerCase();
   if (isActive) {
-    // 用切换逻辑写盘，自带备份与回读校验
-    switchTo(realName, { configDir: root, force: true });
+    // 目标感知：非 WorkBuddy（如 Codex）用适配器写它自己的配置；
+    // switchTo 只懂 models.json，会误把 JSON 写进 Codex 侧。
+    const target = getTarget();
+    if (target.id !== 'workbuddy') {
+      const map = new Map<string, { profile: string; model: string }[]>();
+      for (const m of next) {
+        if (!map.has(m.id)) map.set(m.id, [{ profile: realName, model: m.id }]);
+      }
+      ensureRoutesForModels(root, map);
+      target.writeModels(next);
+    } else {
+      // WorkBuddy：用切换逻辑写盘，自带备份与回读校验
+      switchTo(realName, { configDir: root, force: true });
+    }
     return { synced: true, modelCount: next.length };
   }
   return { synced: false, modelCount: next.length };
@@ -761,15 +796,19 @@ export function importProfile(file: string, name: string): { name: string; model
   return { name: realName, modelCount: models.length };
 }
 
-/** 手动备份当前 models.json（切换已不再自动备份） */
+/** 手动备份当前生效配置（WorkBuddy=models.json，Codex=config.toml） */
 export function backupNow(): { file: string; size: number } {
   const root = getRoot();
-  const src = modelsFile(root);
-  if (!exists(src)) throw new Error('当前没有 models.json 可备份');
-  const target = backupFile(src, backupsDir(root), 'manual');
-  if (!target) throw new Error('备份失败：源文件不存在');
-  const st = fs.statSync(target);
-  return { file: path.basename(target), size: st.size };
+  const target = getTarget();
+  // 目标感知：备份当前目标工具的真实配置文件；旧实现写死 models.json，
+  // Codex 页签下点「立即备份」实际备份的是 WorkBuddy 的文件（串台）。
+  const src = target.id === 'workbuddy' ? modelsFile(root) : target.configPath();
+  if (!exists(src)) throw new Error(`当前没有可备份的配置文件：${src}`);
+  const targetDir = backupsDir(root);
+  const saved = backupFile(src, targetDir, 'manual');
+  if (!saved) throw new Error('备份失败：源文件不存在');
+  const st = fs.statSync(saved);
+  return { file: path.basename(saved), size: st.size };
 }
 
 /** 读取设置 */
@@ -788,7 +827,32 @@ export function restoreBackup(fileName: string): { active: string | null; safety
   prepareRoot(root);
   const target = path.join(backupsDir(root), path.basename(fileName));
   if (!exists(target)) throw new Error(`备份文件不存在：${fileName}`);
-  const safety = backupFile(modelsFile(root), backupsDir(root), 'models-before-restore');
+  const tgt = getTarget();
+  const isWb = tgt.id === 'workbuddy';
+  // 目标感知：安全快照与还原都作用于当前目标自己的配置文件。
+  // 旧实现写死 models.json：Codex 页签下还原会覆盖 WorkBuddy 的 models.json（串台）。
+  const srcFile = isWb ? modelsFile(root) : tgt.configPath();
+  const safety = exists(srcFile) ? backupFile(srcFile, backupsDir(root), 'models-before-restore') : null;
+  if (!isWb) {
+    // 非 WorkBuddy：备份就是该目标配置文件的归档副本，直接原样恢复，
+    // 并按内容回填当前源指针（Codex 的 readModels 只回选中模型）。
+    fs.copyFileSync(target, srcFile);
+    let active: string | null = null;
+    try {
+      const models = tgt.readModels();
+      const sel = models?.[0]?.id ?? '';
+      if (sel) {
+        const hit = listProfileNames(root).find(n =>
+          loadProfile(root, n).models.some(m => m.id === sel),
+        );
+        if (hit) active = hit;
+      }
+    } catch {
+      /* 解析失败时指针置空，界面提示用户重新选择 */
+    }
+    setActive(root, active, readState(root).lastBackup ?? null);
+    return { active, safety };
+  }
   const res = restoreFromBackup(root, target);
   return { active: res.active, safety };
 }
@@ -821,21 +885,26 @@ export function runDoctor(): DoctorReport {
     push('写入权限', 'fail', errText(err));
   }
 
-  const mFile = modelsFile(root);
+  // 目标感知：按当前目标工具读它自己的生效配置（Codex 是 config.toml），
+  // 诊断的应该是用户正在用的那份配置，而不是永远诊断 WorkBuddy 的 models.json。
+  const target = getTarget();
+  const isWb = target.id === 'workbuddy';
+  const mFile = isWb ? modelsFile(root) : target.configPath();
+  const fileLabel = isWb ? 'models.json' : target.configPath().split('/').pop() ?? '配置文件';
   let diskModels: ModelEntry[] | null = null;
   if (!exists(mFile)) {
-    push('models.json', 'warn', '不存在（WorkBuddy 会使用内置/登录态模型）');
+    push(fileLabel, 'warn', `不存在（${target.name} 会使用内置/登录态模型）`);
   } else {
     try {
-      diskModels = readCurrentModels(root);
+      diskModels = readCurrentModelsForTarget(root);
       const noKey = (diskModels ?? []).filter((m) => !m.apiKey).length;
       push(
-        'models.json',
+        fileLabel,
         noKey > 0 ? 'warn' : 'ok',
         `${diskModels?.length ?? 0} 个模型${noKey ? `，${noKey} 个未设置 apiKey` : ''}`,
       );
     } catch (err) {
-      push('models.json', 'fail', errText(err));
+      push(fileLabel, 'fail', errText(err));
     }
   }
 
@@ -862,14 +931,19 @@ export function runDoctor(): DoctorReport {
     if (!hit) {
       push('当前源', 'fail', `指向不存在的源「${state.active}」`);
     } else if (diskModels === null) {
-      push('当前源', 'warn', `「${hit}」，但 models.json 不存在`);
+      push('当前源', 'warn', `「${hit}」，但配置文件不存在`);
     } else {
       const p = loadProfile(root, hit);
-      const same = modelsEqual(p.models, diskModels);
+      // Codex 语义：只看「当前选中的那一个模型」是否在源里（readModels 只回选中项）
+      const same = isWb
+        ? modelsEqual(p.models, diskModels)
+        : diskModels !== null && diskModels.length > 0 && p.models.some(m => m.id === diskModels![0]!.id);
       push(
         '当前源',
         same ? 'ok' : 'warn',
-        same ? `「${hit}」与磁盘一致（${p.models.length} 个模型）` : `「${hit}」与磁盘内容不一致（可能在界面里改过）`,
+        same
+          ? `「${hit}」与磁盘一致（${isWb ? `${p.models.length} 个模型` : `当前选中 ${diskModels![0]!.id}`}）`
+          : `「${hit}」与磁盘内容不一致（可能在界面里改过）`,
       );
     }
   }
@@ -931,6 +1005,11 @@ export async function startProtocolProxy(proxyUrl?: string): Promise<{
   proxyBaseUrl: string;
   needsProxy: string[];
 } | null> {
+  // 目标感知：协议转换代理只服务于 WorkBuddy 的 models.json（替换其中的 url）。
+  // 非 WorkBuddy 目标（如 Codex）走网关转发，网关自带协议转换，用不到它；
+  // 旧实现仍扫描 WorkBuddy 的 models.json，在 Codex 页签下点开会误改 WorkBuddy 配置。
+  if (getActiveTargetId() !== 'workbuddy') return null;
+
   // 先停旧的
   if (proxyState) {
     proxyState.stop();

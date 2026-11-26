@@ -188,6 +188,38 @@ export function removeAliasesFromRoutes(root: string, aliases: string[]): Routes
   return file;
 }
 
+/**
+ * 非 WorkBuddy 目标（如 Codex）写入模型清单后，按需补齐网关路由。
+ *
+ * Codex 的所有模型都指向网关（wire_api=responses），网关按模型名查表转发；
+ * 若路由表里没有该模型的条目，请求进来就是 404「未知模型」。
+ * 此函数为每个「还没有路由」的模型生成一条自路由（backend = 该模型所在源自身），
+ * 已有路由的模型保持不动（用户手工配过的转发链不被覆盖）。
+ *
+ * 模型 → 所在源的映射由调用方提供（一个模型可能出现在多个源里，取第一个）。
+ */
+export function ensureRoutesForModels(
+  root: string,
+  modelToProfile: Map<string, { profile: string; model: string }[]>,
+): RoutesFile {
+  const file = readRoutes(root);
+  const existing = new Set(file.routes.map(r => r.alias));
+  let changed = false;
+  for (const [alias, backendSources] of modelToProfile) {
+    if (existing.has(alias)) continue; // 已有路由（组合/手工配置）不动
+    const backends = backendSources.filter(b => b.profile && b.model);
+    if (!backends.length) continue;
+    file.routes.push({ alias, backends });
+    existing.add(alias);
+    changed = true;
+  }
+  if (changed) {
+    file.routes.sort((a, b) => a.alias.localeCompare(b.alias, 'zh-CN'));
+    writeRoutes(root, file);
+  }
+  return file;
+}
+
 /** 新增一条路由；alias 已存在则报错（或 force 覆盖） */
 export function addRoute(
   root: string,
