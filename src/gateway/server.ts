@@ -21,6 +21,8 @@ import path from 'node:path';
 import { readRoutes, resolveBackends, deriveImagesUrl, type RouteEntry, type ResolvedBackend } from './routes.js';
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
+import { StringDecoder } from 'node:string_decoder';
+import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
 import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
 
@@ -586,7 +588,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 try {
                   if (responsesCtx.stream) {
                     // 上游是 chat SSE：逐行解析并转成 responses 事件
-                    const streamer = new ChatToResponsesStreamer(String(backend.model));
+                    const streamer = new ChatToResponsesStreamer(String(alias));
                     let out = '';
                     let sawSse = false;
                     for (const line of raw.split(/\r?\n/)) {
@@ -635,7 +637,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                     res.end(out);
                   } else {
                     const chat = JSON.parse(raw) as Record<string, unknown>;
-                    const conv = chatToResponses(chat, String(backend.model));
+                    const conv = chatToResponses(chat, String(alias));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(conv));
                   }
@@ -666,29 +668,59 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               return;
             }
 
-            // 普通 chat：直接流式透传
+            // ── 普通 chat：默认纯透传；仅当「响应 model 需要改写」时做最小干预 ──
+            // 客户端（WorkBuddy / Codex）把响应体里的 model 当作「这条回答出自哪个模型」。
+            // 上游回显的是后端真实模型名，一旦别名≠后端名（组合 / 网关别名 / 回退命中
+            // 另一个源），界面就会显示成另一个模型，看起来像被偷偷换了模型。
+            // 因此这种情况下把 model 改写成 alias；真实后端走 x-wb-gateway 头与日志。
+            const ctype = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
+            const echoAlias = alias !== String(backend.model) ? alias : null;
+            const echoJson = !!echoAlias && ctype.includes('application/json');
+            const echoSse = !!echoAlias && ctype.includes('text/event-stream');
+
             const outHeaders: Record<string, string | string[]> = {};
             for (const [k, v] of Object.entries(upstreamRes.headers)) {
               const key = k.toLowerCase();
               if (['connection', 'transfer-encoding', 'keep-alive'].includes(key)) continue;
-              if (key === 'content-length' && upstreamRes.headers['transfer-encoding']) continue;
+              // 整包改写后长度不再等于上游长度：交给 Node 用 chunked 重新算
+              if (key === 'content-length' && (upstreamRes.headers['transfer-encoding'] || echoJson)) continue;
               outHeaders[k] = v as string | string[];
             }
             try {
+              // 名字被改写过时留一条诊断头：客户端只看到 alias，真实后端在这里/日志里
+              if (echoAlias) res.setHeader('x-wb-gateway', `rid=${rid},backend=${backendLabel},alias=${alias}`);
               res.writeHead(status, outHeaders);
             } catch { /* ignore */ }
 
             let bytes = 0;
             let streamFailed = false;
+            const sse = echoSse ? new SseModelRewriter(echoAlias!) : null;
+            const decoder = sse ? new StringDecoder('utf8') : null;
+            const jsonChunks: Buffer[] = [];
             upstreamRes.on('data', (chunk: Buffer) => {
               bytes += chunk.length;
+              // 非流式 JSON 要拿到整包才能改写（否则 JSON 会被切成半截写出去）
+              if (echoJson) { jsonChunks.push(chunk); return; }
               try {
-                if (!res.write(chunk)) upstreamRes.pause(); // 背压
+                const out = sse ? sse.push(decoder!.write(chunk)) : chunk;
+                if (out.length && !res.write(out)) upstreamRes.pause(); // 背压
               } catch { upstreamRes.pause(); }
             });
             res.on('drain', () => upstreamRes.resume());
             upstreamRes.on('end', () => {
-              try { res.end(); } catch { /* ignore */ }
+              try {
+                if (echoJson) {
+                  const raw = Buffer.concat(jsonChunks).toString('utf8');
+                  res.end(rewriteJsonModel(raw, echoAlias!));
+                } else {
+                  if (sse) {
+                    // 冲掉被 TCP 切断的末尾半行 + 解码器残留的多字节字符
+                    const tail = sse.flush() + decoder!.end();
+                    if (tail) res.write(tail);
+                  }
+                  res.end();
+                }
+              } catch { /* ignore */ }
               if (streamFailed) health.recordFail(bKey, 'stream', 'mid-stream');
               writeLog({ ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started, bytes, outcome: 'ok' });
               finish({ outcome: 'ok' });

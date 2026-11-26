@@ -145,7 +145,9 @@ async function post(url, body, headers = {}) {
   const r = await post(`http://127.0.0.1:${gwPort}/v1/chat/completions`, { model: 'glm-fallback', messages: [] });
   const body = JSON.parse(r.text);
   check('失败转移到 B(200)', r.status === 200 && body.upstream === 'B');
-  check('model 改写为后端真实名', body.model === 'glm-4.7b');
+  // 客户端只应看到自己请求的别名；后端真名（glm-4.7b）属于诊断信息，
+  // 走 x-wb-gateway 响应头与日志，不进响应体（否则界面会显示成另一个模型）
+  check('model 回显为请求别名', body.model === 'glm-fallback');
 }
 
 // ── 测试 3：第一个后端成功就直接用 ──
@@ -153,6 +155,7 @@ async function post(url, body, headers = {}) {
   const r = await post(`http://127.0.0.1:${gwPort}/v1/chat/completions`, { model: 'glm-bfirst', messages: [] });
   const body = JSON.parse(r.text);
   check('首后端命中 B', r.status === 200 && body.upstream === 'B');
+  check('命中后端名≠别名时也回显别名', body.model === 'glm-bfirst');
 }
 
 // ── 测试 4：/v1/models ──
