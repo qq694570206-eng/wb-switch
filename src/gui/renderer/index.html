@@ -160,8 +160,8 @@
           <label class="check-row auto-backup-row">
             <input type="checkbox" id="autoBackupToggle" />
             <div class="check-body">
-              <div class="check-name">切换时自动备份</div>
-              <div class="check-detail">开启后每次切换前会把当前 models.json 归档到 backups/。关闭时切换仍可失败自动回滚，只是不留历史。</div>
+              <div class="check-name">切换时自动备份<span class="pill pill-global">全局</span></div>
+              <div class="check-detail">这是全局设置（存在 <code>~/.wb-switch/settings.json</code>），对所有目标工具同时生效。开启后每次切换前会把当前目标的配置文件归档到 backups/；关闭时切换仍可失败自动回滚，只是不留历史。</div>
             </div>
           </label>
           <div id="backupList" class="stack"></div>

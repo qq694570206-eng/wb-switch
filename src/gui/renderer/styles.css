@@ -557,6 +557,24 @@ button {
   color: var(--accent);
 }
 
+/* 全局作用域标记：数据存于 ~/.wb-switch 根级，切换目标不失效 */
+.pill-global {
+  margin-left: 6px;
+  padding: 0 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-weight: 500;
+  vertical-align: 1px;
+}
+/* 说明文字里的路径/文件名 */
+.check-detail code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
 /* ───────────────── 按钮 ───────────────── */
 
 .btn {
@@ -1219,6 +1237,10 @@ button {
 }
 .toast.info .ti {
   color: var(--accent);
+}
+/* 部分成功：既不是全绿也不是全红，用警告色区分，避免被当成成功 */
+.toast.warn .ti {
+  color: var(--warn);
 }
 .toast .tx {
   min-width: 0;

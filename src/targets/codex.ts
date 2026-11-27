@@ -49,6 +49,8 @@ export class CodexTarget implements TargetAdapter {
   readonly selection = 'single' as const;
   /** 所有模型都指向本地网关（wire_api=responses，由网关转 chat） */
   readonly routesViaGateway = true;
+  /** 配置是 config.toml，备份归档同样是 .toml */
+  readonly backupExt = '.toml';
 
   /**
    * 网关地址（由 registry 从 routes.json 的端口注入）。

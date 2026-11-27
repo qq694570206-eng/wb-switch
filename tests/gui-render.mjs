@@ -181,6 +181,54 @@ function modeClass(m) {
   ok('sourceId 在 title 里也转义', /\$\{esc\(m\.sourceId\)\}/.test(src), 'sourceId 未转义');
 }
 
+// ── 10. 渲染层不得出现 Node 全局（contextIsolation 下必抛 ReferenceError）──
+{
+  // 源码注释里提到 Buffer 是允许的，只检查真实代码行
+  const codeLines = src
+    .split('\n')
+    .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
+  const codeOnly = codeLines.join('\n');
+  ok('渲染层没有 Buffer 引用', !/\bBuffer\b/.test(codeOnly), '拖放导入曾因此必抛 ReferenceError');
+  ok('渲染层没有 require(', !/\brequire\s*\(/.test(codeOnly), '渲染层拿到 Node 能力');
+  ok('渲染层没有 process.env', !/\bprocess\.env\b/.test(codeOnly), '渲染层读取环境变量');
+  ok('拖放导入走 importJson IPC', /api\.importJson\(JSON\.stringify\(data\)/.test(codeOnly));
+}
+
+// ── 11. 失败不得报成功：MCP 安装看业务 ok ──
+{
+  ok('MCP 安装检查了业务 ok', /if \(!mcpCache\?\.ok\)/.test(src), '仍可能失败报成功');
+  ok('MCP 安装失败走 err toast', /toast\('err', 'MCP 配置未能写入'/.test(src));
+}
+
+// ── 12. 图片路由默认不覆盖同名 ──
+{
+  ok('图片路由新建默认 force=false', /api\.imageRouteAdd\(alias, backends, false\)/.test(src), '仍会静默覆盖同名路由');
+  ok('同名路由二次确认', src.includes('覆盖已有图片路由'), '缺少覆盖确认');
+  ok('确认框展示了新旧后端差异', src.includes('现有后端：') && src.includes('新后端：'));
+}
+
+// ── 13. 批量嗅探必须分项统计 ──
+{
+  ok('批量嗅探统计成功数', src.includes('okList'), '仍用总数冒充成功数');
+  ok('批量嗅探统计失败数', src.includes('failList'));
+  ok('批量嗅探校验 reachable', /r\?\.reachable/.test(src), '没抛错但不可达仍算成功');
+  ok('批量嗅探不再无条件报成功', !/toast\('ok', `已嗅探 \$\{targets\.length\} 个源`\)/.test(src));
+}
+
+// ── 14. 弹窗取消必须 resolve（否则 await 悬挂、busy 锁不释放）──
+{
+  ok('openModal 支持 onClose 回调', /function openModal\(\{[^}]*onClose/s.test(src), '外部关闭无法通知调用方');
+  ok('closeModal 触发 onClose', /onModalExternalClose\s*=\s*null;\s*\n\s*if \(cb\) cb\(\);/.test(src.replace(/\r/g, '')));
+  ok('confirmDialog 幂等 resolve', /if \(settled\) return;/.test(src), '按钮+关闭会重复 resolve');
+  ok('confirmDialog 注册了 onClose', /onClose: \(\) => done\(false\)/.test(src), 'ESC/遮罩关闭仍悬挂');
+}
+
+// ── 15. 配置文件名不再按 target id 硬编码 ──
+{
+  ok('备份弹窗用 currentConfigName()', /currentConfigName\(\)/.test(src), 'Codex 下会谎称 models.json');
+  ok('currentConfigName 从 configPath 推导', /target\?\.configPath/.test(src), '又回到按目标 id 分支');
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

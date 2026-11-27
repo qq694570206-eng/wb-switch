@@ -296,8 +296,19 @@ function backupKind(file: string): BackupView['kind'] {
   return 'other';
 }
 
+/**
+ * 列出当前目标的备份归档。
+ *
+ * 扩展名来自 adapter 的 backupExt：备份是「目标配置文件的副本」，
+ * WorkBuddy/Claude 是 .json，Codex 是 .toml。旧实现写死 '.json'，
+ * 于是 Codex 的备份能创建却永远不在列表里（创建→列表→还原 断链）。
+ *
+ * 刻意**只**列本目标的扩展名：Codex 目录里历史遗留的 .json 是当年
+ * 串台时误备份的 WorkBuddy models.json，把它列出来再还原会写坏 config.toml。
+ */
 export function listBackups(root = getRoot()): BackupView[] {
-  return listFiles(backupsDir(root), '.json')
+  const dir = backupsDir(root);
+  return listFiles(dir, getTarget().backupExt)
     .map((p) => {
       try {
         const st = fs.statSync(p);

@@ -34,6 +34,8 @@ export class WorkBuddyTarget implements TargetAdapter {
   readonly selection = 'multi' as const;
   /** 普通源直连上游，不经网关转发；组合条目自带网关地址 */
   readonly routesViaGateway = false;
+  /** 配置是 models.json，备份归档同样是 .json */
+  readonly backupExt = '.json';
 
   constructor(private overrideRoot?: string) {}
 

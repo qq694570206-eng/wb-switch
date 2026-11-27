@@ -69,6 +69,16 @@ export interface TargetAdapter {
    */
   readonly routesViaGateway: boolean;
 
+  /**
+   * 备份文件扩展名（含点号）。
+   *
+   * 备份归档是「该目标配置文件的副本」，扩展名必须跟配置文件一致：
+   * WorkBuddy/Claude 是 .json，Codex 是 .toml。GUI 列表此前写死 '.json'，
+   * 导致 Codex 备份能创建却不出现在列表里（L1 断链）。
+   * 这是与目标强相关的事实，只能由 adapter 声明。
+   */
+  readonly backupExt: string;
+
   /** 配置文件路径（按环境变量解析） */
   configPath(): string;
 

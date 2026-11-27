@@ -93,6 +93,17 @@
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
 
+  /**
+   * 当前目标的配置文件显示名（models.json / config.toml / settings.json）。
+   * 直接从 overview.target.configPath 取 basename，不再按目标 id 分支——
+   * 否则 Codex/Claude 下备份弹窗会错误地说「覆盖当前 models.json」。
+   */
+  function currentConfigName() {
+    const p = state.overview?.target?.configPath || '';
+    const base = p.split(/[\\/]/).pop();
+    return base || '当前配置';
+  }
+
   /** token 数人性化：131072 → 128K，1000000 → 1M，1234 → 1.2K */
   function fmtTokens(n) {
     if (!Number.isFinite(n) || n <= 0) return String(n);
@@ -108,15 +119,19 @@
   function toast(kind, text, hint) {
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
+    const icon = kind === 'ok' ? '✓' : kind === 'err' || kind === 'warn' ? '!' : 'i';
     el.innerHTML =
-      `<span class="ti">${kind === 'ok' ? '✓' : kind === 'err' ? '!' : 'i'}</span>` +
+      `<span class="ti">${icon}</span>` +
       `<div class="tx">${esc(text)}${hint ? `<span class="th">${esc(hint)}</span>` : ''}</div>`;
     $('#toasts').appendChild(el);
-    setTimeout(() => {
-      el.style.transition = 'opacity .2s ease';
-      el.style.opacity = '0';
-      setTimeout(() => el.remove(), 240);
-    }, kind === 'err' ? 7000 : 3200);
+    setTimeout(
+      () => {
+        el.style.transition = 'opacity .2s ease';
+        el.style.opacity = '0';
+        setTimeout(() => el.remove(), 240);
+      },
+      kind === 'err' ? 7000 : kind === 'warn' ? 5000 : 3200,
+    );
   }
 
   function reportError(err) {
@@ -127,7 +142,17 @@
 
   // ───────────────────────── 模态 ─────────────────────────
 
-  function openModal({ title, body, footer = [], wide = false }) {
+  /**
+   * 当前弹窗的「被外部关闭」回调。
+   *
+   * closeModal() 有三条不经过按钮的关闭路径：ESC、点遮罩、右上角 ✕。
+   * confirmDialog 的 Promise 只能靠按钮 resolve，走这三条就会永远挂着，
+   * 调用方的 await 既不继续也不结束（悬挂 Promise + busy 锁无法释放）。
+   * 这里登记一个回调，让 confirmDialog 在任意关闭方式下都能 resolve(false)。
+   */
+  let onModalExternalClose = null;
+
+  function openModal({ title, body, footer = [], wide = false, onClose = null }) {
     $('#modalTitle').textContent = title;
     const bodyEl = $('#modalBody');
     bodyEl.innerHTML = '';
@@ -145,6 +170,7 @@
       footEl.appendChild(btn);
     }
     $('#modal').classList.toggle('wide', wide);
+    onModalExternalClose = onClose;
     $('#overlay').hidden = false;
   }
 
@@ -152,10 +178,23 @@
     $('#overlay').hidden = true;
     $('#modalBody').innerHTML = '';
     $('#modalFoot').innerHTML = '';
+    // 取出并清空回调：按钮路径自己 resolve 后会把这里置空，
+    // 因此这里只有在「非按钮关闭」时才会真正触发一次。
+    const cb = onModalExternalClose;
+    onModalExternalClose = null;
+    if (cb) cb();
   }
 
   function confirmDialog({ title, message, hint, confirmLabel = '确定', danger = false }) {
     return new Promise((resolve) => {
+      // 幂等 resolve：后到的调用一律无效，避免「按钮 + 关闭」重复触发
+      let settled = false;
+      const done = (v) => {
+        if (settled) return;
+        settled = true;
+        onModalExternalClose = null;
+        resolve(v);
+      };
       const box = document.createElement('div');
       box.innerHTML =
         `<p class="confirm-msg">${esc(message)}</p>` +
@@ -163,21 +202,23 @@
       openModal({
         title,
         body: box,
+        // ESC / 遮罩 / ✕ 一律视为取消：不写库，且让 await 正常返回
+        onClose: () => done(false),
         footer: [
           {
             label: '取消',
             className: 'btn btn-quiet',
             onClick: () => {
+              done(false);
               closeModal();
-              resolve(false);
             },
           },
           {
             label: confirmLabel,
             className: danger ? 'btn btn-danger' : 'btn btn-primary',
             onClick: () => {
+              done(true);
               closeModal();
-              resolve(true);
             },
           },
         ],
@@ -725,7 +766,7 @@
     const okToGo = await confirmDialog({
       title: '删除备份',
       message: `删除备份「${file}」？`,
-      hint: '只删备份归档，不影响当前 models.json 与现有源。',
+      hint: `只删备份归档，不影响当前的 ${currentConfigName()} 与现有源。`,
       confirmLabel: '删除',
       danger: true,
     });
@@ -741,7 +782,7 @@
   async function doRestore(file) {
     const okToGo = await confirmDialog({
       title: '还原备份',
-      message: `用「${file}」覆盖当前 models.json？`,
+      message: `用「${file}」覆盖当前 ${currentConfigName()}？`,
       hint: '还原前会再备份一次当前配置，可以再还原回来。',
       confirmLabel: '还原',
     });
@@ -2893,14 +2934,31 @@
           toast('info', '没有可嗅探的实名源');
           return;
         }
+        // 分项统计：不要用「尝试了几个」冒充「成功了几个」。
+        // 之前无论成败都提示「已嗅探 N 个源」，失败源被静默吞掉。
+        const okList = [];
+        const failList = [];
         for (const s of targets) {
           try {
-            await call(api.sourceSniff(s.id));
-          } catch {
-            /* 单个失败不影响其余 */
+            const r = await call(api.sourceSniff(s.id));
+            // 业务可达才算成功：请求没抛错但探不到上游，仍是失败
+            if (r?.reachable) okList.push(s.label || s.id);
+            else failList.push(`${s.label || s.id}（不可达）`);
+          } catch (err) {
+            failList.push(`${s.label || s.id}（${err?.message || '嗅探失败'}）`);
           }
         }
-        toast('ok', `已嗅探 ${targets.length} 个源`);
+        if (!failList.length) {
+          toast('ok', `嗅探完成：${okList.length} 个源全部可达`);
+        } else if (!okList.length) {
+          toast('err', `${failList.length} 个源全部失败`, failList.join('、'));
+        } else {
+          toast(
+            'warn',
+            `嗅探完成：${okList.length} 成功、${failList.length} 失败`,
+            `失败：${failList.join('、')}`,
+          );
+        }
         await loadSources();
       });
     };
@@ -2937,10 +2995,16 @@
       void guarded(async () => {
         mcpCache = await call(api.mcpInstall());
         renderMcpCard();
+        // IPC 成功 ≠ 配置可用：installMcpConfig 在找不到可写目录时会返回 ok=false，
+        // 之前无条件 toast 成功，属于「失败报成功」。这里以业务 ok 为准。
+        if (!mcpCache?.ok) {
+          toast('err', 'MCP 配置未能写入', mcpCache?.hint || '启动器或 mcp.json 状态异常');
+          return;
+        }
         toast(
           'ok',
           'MCP 配置已写入',
-          '重启 WorkBuddy（或重新加载 MCP）后即可在工具列表看到 wb-switch-image',
+          '投递给 WorkBuddy：重启 WorkBuddy（或重新加载 MCP）后即可看到 wb-switch-image',
         );
       });
     };
@@ -2974,7 +3038,9 @@
           toast(
             'ok',
             on ? '已开启切换时自动备份' : '已改为手动备份',
-            on ? '每次切换前会归档到 backups/' : '切换不再留历史备份，失败仍会自动回滚',
+            // autoBackup 存在全局 settings.json，不是当前目标的设置，
+            // 文案必须说清「所有目标」，否则用户会以为只影响当前页签。
+            on ? '全局生效：所有目标每次切换前都会归档到各自 backups/' : '全局生效：所有目标切换都不再留历史备份，失败仍会自动回滚',
           );
         } catch (err) {
           e.target.checked = !on; // 保存失败就还原开关，别让界面说谎
@@ -3103,10 +3169,8 @@
                 if (!name) { toast('err', '请填写源名称'); return; }
                 void (async () => {
                   await guarded(async () => {
-                    // 走 IPC 写文件再导入
-                    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                    const buf = Buffer !== undefined ? null : null; // renderer 没有 Buffer
-                    // 用 API 传 JSON 字符串，主进程写临时文件
+                    // 渲染层无 Node 能力（contextIsolation + nodeIntegration:false），
+                    // 直接把 JSON 字符串交给主进程写临时文件再导入，不在这里构造 Buffer/Blob。
                     const r = await call(api.importJson(JSON.stringify(data), name));
                     closeModal();
                     await reload(r.name);
@@ -4132,8 +4196,28 @@
                 toast('err', '至少一个后端');
                 return;
               }
-              await call(api.imageRouteAdd(alias, backends, true));
-              toast('ok', `图片路由「${alias}」已创建`, `${backends.length} 个后端 · kind=image`);
+              // 默认不覆盖：别名已存在时先拿到后端错误，展示新旧差异并二次确认，
+              // 只有用户明确同意才带 force=true 重试。旧实现固定传 true，
+              // 同名路由会被静默覆盖（全局共享资源，影响其它客户端）。
+              const exists = (imageCache?.routes || []).some((r) => r.alias === alias);
+              if (exists) {
+                const old = imageCache.routes.find((r) => r.alias === alias);
+                const oldText = old.backends.map((b) => `${b.profile}/${b.model}`).join(' → ');
+                const newText = backends.map((b) => `${b.profile}/${b.model}`).join(' → ');
+                const go = await confirmDialog({
+                  title: '覆盖已有图片路由',
+                  message: `图片路由「${alias}」已存在，覆盖它将影响所有调用该别名的客户端。`,
+                  hint: `现有后端：${oldText}；新后端：${newText}`,
+                  confirmLabel: '覆盖',
+                  danger: true,
+                });
+                if (!go) return; // 取消 → 不写入，弹窗内容也不会落库
+                await call(api.imageRouteAdd(alias, backends, true));
+                toast('ok', `图片路由「${alias}」已覆盖`, `${backends.length} 个后端 · kind=image`);
+              } else {
+                await call(api.imageRouteAdd(alias, backends, false));
+                toast('ok', `图片路由「${alias}」已创建`, `${backends.length} 个后端 · kind=image`);
+              }
               closeModal();
               await loadImage();
             }),

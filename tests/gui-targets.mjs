@@ -221,6 +221,28 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
   const r = svc.backupNow();
   ok('备份文件是 toml', r.file.endsWith('.toml'));
   ok('备份落在 codex backups', fs.existsSync(path.join(TMP, 'targets', 'codex', 'backups', r.file)));
+
+  // 创建 → 列表 → 还原 必须闭环：旧实现 listBackups 写死 '.json'，
+  // Codex 的 .toml 备份备份成功却在列表里永远看不到（也还原不了）。
+  const list = svc.listBackups();
+  ok('Codex 备份出现在列表里', list.some((b) => b.file === r.file));
+  ok('Codex 备份列表扩展名都是 toml', list.every((b) => b.file.endsWith('.toml')));
+
+  // 反向验证：先改坏 config.toml，再还原，必须恢复成备份内容
+  const tomlPath = path.join(process.env.CODEX_HOME, 'config.toml');
+  const backupBody = fs.readFileSync(path.join(TMP, 'targets', 'codex', 'backups', r.file), 'utf8');
+  fs.writeFileSync(tomlPath, 'model = "wrecked"\n', 'utf8');
+  svc.restoreBackup(r.file);
+  ok('Codex 备份可还原', fs.readFileSync(tomlPath, 'utf8') === backupBody);
+}
+
+// ───────────── 11b. WorkBuddy 下不列出 Codex 的 .toml 备份（防串台） ─────────────
+{
+  switchTargetTool('workbuddy');
+  const svc = await import('../dist/gui/service.js');
+  const list = svc.listBackups();
+  ok('WorkBuddy 备份列表不含 toml', list.every((b) => b.file.endsWith('.json')));
+  switchTargetTool('codex');
 }
 
 // ───────────── 12. Codex 下协议代理不可启动 ─────────────

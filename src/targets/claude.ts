@@ -47,6 +47,8 @@ export class ClaudeTarget implements TargetAdapter {
   readonly selection = 'single' as const;
   /** 模型全指向本地网关：由网关裁决原生 anthropic 还是 chat→anthropic 转换 */
   readonly routesViaGateway = true;
+  /** 配置是 settings.json，备份归档同样是 .json */
+  readonly backupExt = '.json';
 
   constructor(
     private gatewayBase = gatewayBaseV1(),
