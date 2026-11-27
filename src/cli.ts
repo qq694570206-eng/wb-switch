@@ -20,11 +20,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { ConfigError, ExitCode, ProfileError, UsageError, WbError, describeError } from './errors.js';
 import type { ModelEntry, Profile } from './types.js';
-import { backupsDir, dataDir, modelsFile, profilesDir, resolveConfigRoot, resolveRootArg, setActiveTarget, getActiveTargetId, wbSwitchHome } from './paths.js';
+import { backupsDir, dataDir, modelsFile, profilesDir, resolveRootArg, wbSwitchHome } from './paths.js';
 import { ensureMigration } from './migration.js';
 import {
-  createTargets,
-  getTarget,
   listTargets,
   readCurrentTarget,
   writeCurrentTarget,
@@ -33,7 +31,7 @@ import {
   type TargetId,
 } from './targets/index.js';
 import { applyProfileToTarget } from './targets/apply.js';
-import { readCurrentModelsFor, isProfileInSync } from './targets/sync.js';
+import { isProfileInSync } from './targets/sync.js';
 import {
   deleteProfile,
   listProfileNames,
@@ -49,11 +47,8 @@ import {
   migrateFromSourcesJson,
   importFromCcSwitch,
   readCcSwitchProviders,
-  type CcSwitchProvider,
 } from './migrate.js';
 import {
-  prepareRoot,
-  readCurrentModels,
   switchTo,
   snapshotCurrent,
   restoreFromBackup,
@@ -85,7 +80,7 @@ import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
 import { probeProvider, probeModel, updateHealth, readHealth, type ProbeResult } from './gateway/probe.js';
-import { mergeComboIntoRoutes, ensureRoutesForModels } from './gateway/routes.js'; // 仍在 combo/gateway 子命令使用
+import { ensureRoutesForModels } from './gateway/routes.js'; // 仍在 combo/gateway 子命令使用
 import {
   c,
   confirm,
@@ -104,269 +99,35 @@ import {
 } from './ui.js';
 
 import { VERSION } from './version.js';
+import { parseArgs, has, str, type Args } from './cli/args.js';
+import { printHelp, printVersion } from './cli/help.js';
+import {
+  root,
+  requireRoot,
+  jsonOut,
+  initTarget,
+  getActiveTargetAdapter,
+  isWorkbuddyTarget,
+  readTargetCurrentModels,
+  targetInSync,
+  ago,
+} from './cli/common.js';
 
 /** 超过这个模型数，切换时给出醒目提醒（不硬拦，只提醒） */
 const MODEL_COUNT_WARN = 50;
 
 // ─────────────────────────── 参数解析 ───────────────────────────
+// 已抽到 ./cli/args.ts（纯函数、可独立测试；新增 flag 请改那里）
 
-interface Args {
-  positional: string[];
-  flags: Map<string, string | boolean>;
-  configDir?: string;
-}
-const BOOLEAN_FLAGS = new Set([
-  'help',
-  'version',
-  'yes',
-  'dry-run',
-  'force',
-  'json',
-  'verbose',
-  'quiet',
-  'backup',
-  'no-backup',
-  'from-current',
-  'switch',
-  'reveal',
-  'purge',
-  'list',
-  'purge',
-  'no-color',
-  'ascii',
-  'pause',
-  'no-pause',
-  'about',
-]);
 
-const STRING_FLAGS = new Set([
-  'config-dir',
-  'target',
-  'description',
-  'desc',
-  'from',
-  'url',
-  'key',
-  'model',
-  'id',
-  'vendor',
-  'output',
-  'name',
-  'out',
-  'port',
-  'lines',
-  'profile',
-  // 源管理与转换规则（sources / translate）
-  'label',
-  'protocol',
-  'source',
-  'scope',
-  'url-match',
-  'model2',
-  'profile2',
-  'model3',
-  'profile3',
-  'model4',
-  'profile4',
-  'model5',
-  'profile5',
-  'alias',
-  'after',
-  'on-conflict',
-  'conflict',
-]);
 
-function parseArgs(argv: string[]): Args {
-  const positional: string[] = [];
-  const flags = new Map<string, string | boolean>();
+// 帮助与版本文案已抽到 ./cli/help.ts
 
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (token === '--') {
-      positional.push(...argv.slice(i + 1));
-      break;
-    }
-    if (token.startsWith('--')) {
-      const eq = token.indexOf('=');
-      const key = (eq >= 0 ? token.slice(2, eq) : token.slice(2)).toLowerCase();
-      if (eq >= 0) {
-        flags.set(key, token.slice(eq + 1));
-        continue;
-      }
-      if (STRING_FLAGS.has(key)) {
-        const next = argv[i + 1];
-        if (next === undefined || next.startsWith('-')) {
-          throw new UsageError(`参数 --${key} 需要一个值。`);
-        }
-        flags.set(key, next);
-        i++;
-        continue;
-      }
-      flags.set(key, true);
-      continue;
-    }
-    if (token.startsWith('-') && token.length > 1) {
-      // 短参数可组合：-yf
-      const chars = token.slice(1);
-      for (const ch of chars) {
-        switch (ch) {
-          case 'h':
-            flags.set('help', true);
-            break;
-          case 'V':
-            flags.set('version', true);
-            break;
-          case 'y':
-            flags.set('yes', true);
-            break;
-          case 'n':
-            flags.set('dry-run', true);
-            break;
-          case 'f':
-            flags.set('force', true);
-            break;
-          case 'v':
-            flags.set('verbose', true);
-            break;
-          case 'q':
-            flags.set('quiet', true);
-            break;
-          case 'd':
-          case 'o':
-          case 't': {
-            const val = argv[i + 1];
-            if (!val) throw new UsageError(`参数 -${ch} 需要一个值。`);
-            const map: Record<string, string> = { d: 'config-dir', o: 'output', t: 'target' };
-            flags.set(map[ch]!, val);
-            i++;
-            break;
-          }
-          default:
-            throw new UsageError(`未知参数：-${ch}`, '运行 wb-switch help 查看全部用法。');
-        }
-      }
-      continue;
-    }
-    positional.push(token);
-  }
-
-  const cfg = flags.get('config-dir');
-  return { positional, flags, configDir: typeof cfg === 'string' ? cfg : undefined };
-}
-
-const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
-const str = (a: Args, k: string): string | undefined => {
-  const v = a.flags.get(k);
-  return typeof v === 'string' ? v : undefined;
-};
-
-// ─────────────────────────── 帮助 ───────────────────────────
-
-function printHelp(): void {
-  const b = (s: string) => c.bold(s);
-  const g = (s: string) => c.gray(s);
-  process.stdout.write(`
-${b('wb-switch')} ${g(`v${VERSION}`)} — 模型源切换（WorkBuddy / Codex）
-
-${b('用法')}
-  wb-switch                        ${g('交互式选择源并立即切换')}
-  wb-switch <名称>                 ${g('直接切换到指定源（简写）')}
-  wb-switch use <名称>             ${g('切换到指定源')}
-  wb-switch list                   ${g('列出全部源，标记当前源')}
-  wb-switch current                ${g('显示当前生效的源')}
-  wb-switch show <名称>            ${g('查看某个源的模型明细')}
-  wb-switch diff <名称>            ${g('对比源与当前 models.json 的差异')}
-
-${b('目标工具（WorkBuddy / Codex）')}
-  wb-switch targets                ${g('列出全部目标工具，标记当前项')}
-  wb-switch targets use <id>       ${g('切换目标工具（workbuddy | codex）')}
-  wb-switch --target <id> <命令>   ${g('临时指定目标工具，不改全局设置')}
-
-${b('源管理')}
-  wb-switch init [名称]            ${g('把当前 models.json 保存为第一个源（默认名 default）')}
-  wb-switch add <名称>             ${g('新增源（交互式，或配合 --url/--key 非交互）')}
-  wb-switch rename <旧> <新>       ${g('重命名源')}
-  wb-switch remove <名称>          ${g('删除源（默认移入 backups 以便恢复）')}
-  wb-switch export [名称]          ${g('导出源为 JSON（默认输出到 stdout）')}
-  wb-switch import <文件> [名称]   ${g('从 JSON 文件导入源')}
-
-${b('迁移与导入')}
-  wb-switch migrate                 ${g('把旧 sources.json 批量迁移为 profiles')}
-  wb-switch import-ccswitch         ${g('从 CC Switch 导入 provider 为源')}
-  wb-switch ccs                     ${g('只读列出 CC Switch 里的 provider')}
-  wb-switch ccswitch --app claude   ${g('筛选 app_type 导入（可逗号分隔多个）')}
-
-${b('网关（同名模型路由）')}
-  wb-switch gateway                 ${g('查看网关状态')}
-  wb-switch gateway start           ${g('后台启动网关（默认端口 7533）')}
-  wb-switch gateway stop            ${g('停止网关')}
-  wb-switch gateway routes          ${g('查看路由表')}
-  wb-switch gateway route add <别名> --profile <源> --model <模型ID> [--profile2 <源> --model2 <模型ID>]
-                                    ${g('添加路由：同名模型多后端，按序失败转移')}
-  wb-switch gateway route remove <别名>  ${g('删除路由')}
-  wb-switch gateway lint            ${g('校验路由表引用')}
-  wb-switch gateway bind [源名]     ${g('生成指向网关的 models.json 源并切换')}
-  wb-switch gateway logs            ${g('查看请求日志（alias → 后端 · 状态 · 耗时）')}
-  wb-switch gateway install         ${g('安装 launchd 开机自启（macOS）')}
-
-${b('备份与自检')}
-  wb-switch backup                 ${g('立即备份当前 models.json（切换时默认不自动备份）')}
-  wb-switch backups                ${g('查看历史备份')}
-  wb-switch restore [备份文件]     ${g('还原 models.json（缺省选最新备份）')}
-  wb-switch config                 ${g('查看设置（autoBackup 等）')}
-  wb-switch config autoBackup=on   ${g('开启「切换前自动备份」')}
-  wb-switch doctor                 ${g('检查配置目录、文件与环境是否正常')}
-
-${b('常用选项')}
-  -d, --config-dir <目录>          ${g('指定 WorkBuddy 配置目录（默认 %USERPROFILE%\\.workbuddy）')}
-  -t, --target <id>               ${g('指定目标工具：workbuddy | codex（默认取既有设置）')}
-  -y, --yes                        ${g('跳过确认')}
-  -n, --dry-run                    ${g('只演算不写入')}
-  -f, --force                      ${g('内容一致时也强制重写')}
-  -v, --verbose                    ${g('输出更多细节')}
-      --json                       ${g('以 JSON 输出（便于脚本调用）')}
-      --backup                     ${g('本次切换前归档备份一份')}
-      --no-backup                  ${g('本次切换不归档备份（默认即如此）')}
-      --no-color / --ascii         ${g('禁用颜色 / 使用纯 ASCII 符号')}
-  -h, --help                       ${g('显示帮助')}
-  -V, --version                    ${g('显示版本')}
-
-${b('新增源的参数形式')}
-  wb-switch add <名称> --from-current           ${g('以当前配置为模板新建源')}
-  wb-switch add <名称> --from <文件.json>       ${g('从文件导入模型列表')}
-  wb-switch add <名称> --url <地址> --key <密钥> [--model <模型ID>] [--vendor <厂商>] [--switch]
-
-${b('示例')}
-  ${g('# 首次使用：把当前配置存成源')}
-  wb-switch init work
-
-  ${g('# 再存一份备用网关')}
-  wb-switch add backup --url https://api.example.com/v1/chat/completions --key sk-xxx --model gpt-4o --switch
-
-  ${g('# 日常切换（不带参数即出现选择器）')}
-  wb-switch
-`);
-}
-
-function printVersion(): void {
-  process.stdout.write(`wb-switch ${VERSION}\n`);
-}
 
 // ─────────────────────────── 公共辅助 ───────────────────────────
 
-function root(a: Args): string {
-  return resolveRootArg(a.configDir);
-}
 
-function requireRoot(a: Args): string {
-  const r = root(a);
-  prepareRoot(r);
-  return r;
-}
 
-function jsonOut(value: unknown): void {
-  process.stdout.write(JSON.stringify(value, null, 2) + '\n');
-}
 
 // ─────────────────────── 目标工具（target）───────────────────────
 
@@ -376,73 +137,26 @@ function jsonOut(value: unknown): void {
  * 优先级：--target 参数 > current-target.json > workbuddy（默认）
  * 迁移只在首次（新目录还没有数据）执行，幂等。
  */
-function initTarget(a: Args): string {
-  const explicit = str(a, 'target');
-  let id: string;
-  if (explicit) {
-    if (!TARGET_IDS.includes(explicit as TargetId)) {
-      fail(`未知目标工具「${explicit}」。可用：${TARGET_IDS.join('、')}`);
-    }
-    id = explicit;
-    // --target 是「临时指定」，不写全局设置（否则一次临时命令会改掉默认目标，
-    // 让后续命令莫名其妙落在别的工具上）。要持久切换用 `targets use`。
-  } else {
-    id = readCurrentTarget(wbSwitchHome());
-  }
-  setActiveTarget(id);
-  // 迁移旧数据（只对 workbuddy 有意义；其它 target 无旧数据）
-  if (id === 'workbuddy') {
-    try {
-      const rep = ensureMigration(resolveRootArg(a.configDir));
-      if (rep.migrated && !has(a, 'json')) {
-        process.stderr.write(
-          `  ${c.gray('已迁移旧数据到')} ${rep.to}${c.gray('：')}${rep.items.join('、')}\n`,
-        );
-      }
-    } catch {
-      /* 迁移失败不阻塞主流程 */
-    }
-  }
-  return id;
-}
 
 /** 取当前目标的适配器（initTarget 之后才有效） */
-function getActiveTargetAdapter(_root: string): TargetAdapter {
-  return getTarget(getActiveTargetId(), {
-    workbuddyRoot: _root,
-  });
-}
 
 /**
  * 当前目标工具的生效配置文件。
  * WorkBuddy = models.json；其它目标（Codex）= 各自 configPath()（config.toml）。
  */
-function activeConfigPath(root: string): string {
-  const t = getActiveTargetAdapter(root);
-  return t.id === 'workbuddy' ? modelsFile(root) : t.configPath();
-}
 
 /** 当前目标下是否为 WorkBuddy（决定走全量 models.json 语义还是「单模型选中」语义） */
-function isWorkbuddyTarget(root: string): boolean {
-  return getActiveTargetAdapter(root).id === 'workbuddy';
-}
 
 /**
  * 读取当前目标工具生效配置里的模型。
  * WorkBuddy 走 models.json；其它目标走适配器（Codex 只回当前选中的那一个）。
  * 文件不存在或解析失败返回 null（不抛）。
  */
-function readTargetCurrentModels(root: string): ModelEntry[] | null {
-  return readCurrentModelsFor(getActiveTargetAdapter(root), root);
-}
 
 /**
  * 「当前配置是否与源一致」的目标感知判定——委托适配器 isInSync（唯一实现）。
  * WorkBuddy：全量模型逐个比对；其它目标：只看当前选中的模型是否属于该源。
  */
-function targetInSync(profileModels: ModelEntry[], currentModels: ModelEntry[] | null, root: string): boolean {
-  return isProfileInSync(getActiveTargetAdapter(root), profileModels, currentModels);
-}
 
 /** wb-switch targets [list] | targets use <id> */
 function cmdTargets(_a: Args, rest: string[]): number {
@@ -492,20 +206,6 @@ function cmdTargets(_a: Args, rest: string[]): number {
 }
 
 /** 相对时间描述 */
-function ago(iso?: string | null): string {
-  if (!iso) return '-';
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return '-';
-  const diff = Date.now() - t;
-  const min = Math.floor(diff / 60000);
-  if (min < 1) return '刚刚';
-  if (min < 60) return `${min} 分钟前`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  const day = Math.floor(hr / 24);
-  if (day < 30) return `${day} 天前`;
-  return new Date(t).toLocaleDateString('zh-CN');
-}
 
 // ─────────────────────────── 命令：list ───────────────────────────
 

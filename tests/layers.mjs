@@ -211,6 +211,56 @@ try {
   fs.rmSync(TMP, { recursive: true, force: true });
 }
 
+// ─────────── 6. 阶段⑧ 拆分后的结构断言 ───────────
+// 拆文件不是为了好看，是为了「改一处不会误伤另一处」。
+// 这几条把结构钉住，防止后续又把逻辑揉回去。
+{
+  const exists = (rel) => fs.existsSync(path.join(SRC, rel));
+
+  // service.ts 只做 re-export，不再自己实现
+  const svcImports = importsOf('gui/service.ts');
+  ok('service.ts re-export 源管理模块', svcImports.includes('./sources-gui.js'), svcImports.join(','));
+  ok('service.ts re-export 图片模块', svcImports.includes('./image-gui.js'), svcImports.join(','));
+
+  const imgImports = importsOf('gui/image-gui.ts');
+  const srcImports = importsOf('gui/sources-gui.ts');
+
+  // 子模块不得反向 import service 的**运行时**导出（type-only 会在编译期擦除，
+  // 不产生循环；但仍要求运行时零回指，避免初始化顺序问题）
+  const imgText = fs.readFileSync(path.join(SRC, 'gui/image-gui.ts'), 'utf8');
+  const srcText = fs.readFileSync(path.join(SRC, 'gui/sources-gui.ts'), 'utf8');
+  const runtimeImportOfService = (text) => {
+    // 只匹配非 type-only 的 import { ... } from './service.js'
+    const re = /^import\s+(?!type\b)\{([^}]*)\}\s+from\s+'\.\/service\.js'/m;
+    return re.test(text);
+  };
+  ok('image-gui 无运行时依赖 service（type-only 允许）', !runtimeImportOfService(imgText));
+  ok('sources-gui 无运行时依赖 service（type-only 允许）', !runtimeImportOfService(srcText));
+  ok('两者都从 shared 取公共工具', imgImports.includes('./shared.js') && srcImports.includes('./shared.js'));
+
+  // shared 是叶子：不得反向依赖
+  const sharedImports = importsOf('gui/shared.ts');
+  ok('shared 不依赖 service', !sharedImports.includes('./service.js'));
+  ok('shared 不依赖子模块', !sharedImports.some((m) => m.includes('image-gui') || m.includes('sources-gui')));
+
+  // cli 拆分
+  ok('cli/args.ts 存在', exists('cli/args.ts'));
+  ok('cli/help.ts 存在', exists('cli/help.ts'));
+  ok('cli/common.ts 存在', exists('cli/common.ts'));
+  const cliText = fs.readFileSync(path.join(SRC, 'cli.ts'), 'utf8');
+  ok('cli.ts 不再自己定义 parseArgs', !/^function parseArgs/m.test(cliText));
+  ok('cli.ts 从 cli/args 引入 parseArgs', /from '\.\/cli\/args\.js'/.test(cliText));
+
+  // gateway 拆分
+  ok('gateway/control.ts 存在', exists('gateway/control.ts'));
+  ok('gateway/util.ts 存在', exists('gateway/util.ts'));
+  const srvText = fs.readFileSync(path.join(SRC, 'gateway/server.ts'), 'utf8');
+  ok('server.ts 不再自己处理 /healthz', !srvText.includes("url === '/healthz'"));
+  ok('server.ts 委托给 tryHandleControl', srvText.includes('tryHandleControl('));
+  ok('server.ts 不再定义 now()', !/^function now\(\)/m.test(srvText));
+  ok('server.ts 不再定义 RuntimeConfig', !/^interface RuntimeConfig/m.test(srvText));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

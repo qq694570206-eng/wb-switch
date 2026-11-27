@@ -20,16 +20,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readRoutes, resolveBackends, deriveImagesUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteEntry, type ResolvedBackend } from './routes.js';
 import { loadProfile, loadProfileInTarget } from '../profiles.js';
-import { dataDir, gatewayDataDir } from '../paths.js';
-import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
+import { gatewayDataDir } from '../paths.js';
+import { chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
 import { readRules as readRuleTable, canTranslate } from '../translate/rules.js';
 import { decide, ruleAllows } from '../translate/decide.js';
 import { planPath, type ConversionPath } from '../translate/plan.js';
 import { getTranslator } from '../translate/registry.js';
-import { anthropicRequestToChat, chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
+import { chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
+import { now, sleep, type RuntimeConfig } from './util.js';
+import { tryHandleControl } from './control.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
 import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
 
@@ -285,43 +287,10 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const started = Date.now();
       const url = req.url ?? '/';
       const { routeMap, cfg } = loadRouteMap();
-
-      if (url === '/healthz' || url === '/wb-gateway/healthz') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, routes: routeMap.size, ts: now() }));
-        return;
-      }
-
-      if (req.method === 'GET' && (url === '/wb-gateway/stats' || url === '/wb-gateway/stats/')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          ts: now(),
-          routes: routeMap.size,
-          scheduling: cfg.scheduling,
-          budgetMs: cfg.budgetMs,
-          backends: health.snapshot(),
-          // v3 顺序调度状态：各模型连续异常 / 组数 / 冷却剩余
-          sequence: { config: seq.getConfig(), backends: seq.snapshot() },
-        }));
-        return;
-      }
-
-      // 手动解禁：清空顺序调度的异常计数与冷却（页面上「全部恢复」按钮用）
-      if (req.method === 'POST' && url === '/wb-gateway/sequence/reset') {
-        const before = seq.snapshot().length;
-        seq.reset();
-        req.resume(); // 排空 body，避免 keep-alive 连接上残留字节影响下一个请求
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, cleared: before, ts: now() }));
-        return;
-      }
-
-      if (req.method === 'GET' && (url === '/v1/models' || url === '/v1/models/')) {
-        const models = [...routeMap.keys()].sort().map(id => ({ id, object: 'model', owned_by: 'wb-gateway' }));
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ object: 'list', data: models }));
-        return;
-      }
+      // ── 控制端点（healthz / stats / sequence-reset / models）──
+      // 已抽到 gateway/control.ts：同步返回、不碰上游、不写转发日志，
+      // 与代理转发是两类东西。
+      if (tryHandleControl(req, res, { routeMap, cfg, health, seq }).handled) return;
 
       const isChat = req.method === 'POST' && (url.endsWith('/chat/completions') || url.endsWith('/completions'));
       // Codex 只发 /v1/responses；网关把它翻译成上游的 chat/completions
@@ -1470,13 +1439,6 @@ function wrapImagesAsChat(raw: string, alias: string, rid: string): string {
 
 // ─────────────────────────── 模块级辅助 ───────────────────────────
 
-interface RuntimeConfig {
-  scheduling: 'priority' | 'round-robin';
-  transientRetries: number;
-  budgetMs: number;
-  connectTimeoutMs: number;
-  firstByteTimeoutMs: number;
-}
 
 function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budgetMs?: unknown; connectTimeoutMs?: unknown; firstByteTimeoutMs?: unknown }): RuntimeConfig {
   let transientRetries = TRANSIENT_RETRIES;
@@ -1542,13 +1504,7 @@ function backoffMs(attempt: number): number {
   return Math.round(base * jitter);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(r => setTimeout(r, ms));
-}
 
-function now(): string {
-  return new Date().toISOString();
-}
 
 function readBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {

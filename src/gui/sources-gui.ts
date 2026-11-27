@@ -1,0 +1,361 @@
+/**
+ * GUI：源管理与转换规则（从 service.ts 拆出，阶段⑧）。
+ *
+ * 为什么拆：service.ts 已 2100+ 行，混着「源快照 CRUD」「网关代理」
+ * 「模型组」「图片」「源管理/规则」五类职责。这段是最后加的，边界最清楚：
+ * 只依赖 src/sources/* 与 src/translate/*，不碰网关转发与模型组逻辑。
+ *
+ * 对外契约不变：service.ts 会 re-export 这里的全部符号，
+ * 所以 main.ts / preload.ts 的 import 一行都不用改。
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { wbSwitchHome } from '../paths.js';
+import { loadProfile, saveProfile } from '../profiles.js';
+import type { ModelEntry } from '../types.js';
+import {
+  listAllSources,
+  findSource,
+  upsertSource,
+  removeSource,
+  setPreferredProtocol,
+  sourceSummary,
+  effectiveProtocols,
+  assertBaseUrlUsable,
+} from '../sources/store.js';
+import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
+import { judgeSource, judgeAll } from '../sources/select.js';
+import { bindModelToSource } from '../sources/bind.js';
+import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
+import type { WireProtocol } from '../sources/types.js';
+import { maskKeyGui } from './shared.js';
+import { getRoot } from './shared.js';
+
+
+/** 界面用的源视图（Key 已脱敏） */
+export interface SourceView {
+  id: string;
+  label: string;
+  baseUrl: string;
+  protocols: WireProtocol[];
+  /** 各协议判定：原生 / 可转换（含目标）/ 不可用 */
+  modes: Record<WireProtocol, string>;
+  maskedKey: string;
+  hasKey: boolean;
+  /** 由旧数据推导（未落盘），需「固化」才能独立管理 */
+  anonymous: boolean;
+  /** 最近嗅探时间；stale = 超过 7 天或从未嗅探 */
+  sniffedAt?: string;
+  stale: boolean;
+  preferredProtocol?: WireProtocol;
+}
+
+export interface SourcesOverview {
+  sources: SourceView[];
+  summary: {
+    total: number;
+    named: number;
+    anonymous: number;
+    byProtocol: Record<WireProtocol, number>;
+  };
+  /** 转换规则摘要（界面提示用） */
+  rules: { id: string; from: WireProtocol; to: WireProtocol; enabled: boolean; implemented: boolean; scopeText: string; note?: string }[];
+}
+
+const ALL_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
+
+/** 源列表 + 协议判定 + 规则摘要，一次拿全（界面首屏只需一次 IPC） */
+export function getSourcesOverview(): SourcesOverview {
+  const all = listAllSources();
+  const rules = readRules();
+
+  const sources: SourceView[] = all.map((s) => {
+    const protocols = effectiveProtocols(s);
+    const modes = {} as Record<WireProtocol, string>;
+    for (const need of ALL_PROTOCOLS) {
+      const v = judgeSource(s, need);
+      modes[need] =
+        v.mode === 'native'
+          ? protocols.length
+            ? '原生'
+            : '未标记（直试）'
+          : v.mode === 'convertible'
+            ? `转换→${v.upstreamProtocol}`
+            : '不可用';
+    }
+    const st = protocolStatus(s);
+    return {
+      id: s.id,
+      label: s.label,
+      baseUrl: s.baseUrl,
+      protocols,
+      modes,
+      maskedKey: s.apiKey ? maskKeyGui(s.apiKey) : '',
+      hasKey: Boolean(s.apiKey),
+      anonymous: s.anonymous,
+      ...(st.sniffedAt ? { sniffedAt: st.sniffedAt } : {}),
+      stale: st.stale,
+      ...(s.preferredProtocol ? { preferredProtocol: s.preferredProtocol } : {}),
+    };
+  });
+
+  return {
+    sources,
+    summary: sourceSummary(),
+    rules: rules.rules.map((r) => ({
+      id: r.id,
+      from: r.from,
+      to: r.to,
+      enabled: r.enabled,
+      implemented: isConversionImplemented(r.from, r.to),
+      scopeText:
+        r.scope.kind === 'global'
+          ? '全局'
+          : r.scope.kind === 'source'
+            ? `仅源 ${r.scope.sourceId}`
+            : `仅客户端 ${r.scope.clientId}`,
+      ...(r.note ? { note: r.note } : {}),
+    })),
+  };
+}
+
+export interface AddSourceInput {
+  baseUrl: string;
+  apiKey?: string;
+  label?: string;
+  /** 添加后是否立即嗅探 */
+  sniff?: boolean;
+  /** 只跑指纹不请求 */
+  fingerprintOnly?: boolean;
+}
+
+export interface SniffSummary {
+  sourceId: string;
+  reachable: boolean;
+  modelCount?: number;
+  supported: WireProtocol[];
+  probes: { protocol: WireProtocol; verdict: string; status: number; detail: string }[];
+}
+
+/** 新增源（可选立即嗅探） */
+export async function addSourceGui(input: AddSourceInput): Promise<{ source: SourceView; sniff?: SniffSummary }> {
+  assertBaseUrlUsable(input.baseUrl);
+  const src = upsertSource({
+    baseUrl: input.baseUrl,
+    ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+    ...(input.label ? { label: input.label } : {}),
+  });
+  let sniff: SniffSummary | undefined;
+  if (input.sniff !== false) {
+    const res = await sniffAndPersist(
+      { ...src, apiKey: input.apiKey ?? findSource(src.id)?.apiKey ?? '' },
+      { fingerprintOnly: input.fingerprintOnly === true },
+    );
+    sniff = toSniffSummary(res);
+  }
+  const view = getSourcesOverview().sources.find((s) => s.id === src.id);
+  return { source: view!, ...(sniff ? { sniff } : {}) };
+}
+
+/** 对已有源重新嗅探 */
+export async function sniffSourceGui(id: string, opts: { fingerprintOnly?: boolean } = {}): Promise<SniffSummary> {
+  const s = findSource(id);
+  if (!s) throw new Error(`源不存在：${id}`);
+  const res = await sniffAndPersist(s, { fingerprintOnly: opts.fingerprintOnly === true });
+  return toSniffSummary(res);
+}
+
+function toSniffSummary(res: {
+  sourceId: string;
+  reachable: boolean;
+  modelCount?: number;
+  supported: WireProtocol[];
+  probes: { protocol: WireProtocol; verdict: string; status: number; detail: string }[];
+}): SniffSummary {
+  return {
+    sourceId: res.sourceId,
+    reachable: res.reachable,
+    ...(res.modelCount !== undefined ? { modelCount: res.modelCount } : {}),
+    supported: res.supported,
+    probes: res.probes.map((p) => ({ protocol: p.protocol, verdict: p.verdict, status: p.status, detail: p.detail })),
+  };
+}
+
+/** 删除源（被引用会抛错，界面据此提示） */
+export function removeSourceGui(id: string): { label: string } {
+  const r = removeSource(id);
+  return { label: r.removed.label };
+}
+
+/** 手动强制/清除某源的协议 */
+export function setSourceProtocolGui(id: string, protocol: WireProtocol | null): SourceView {
+  setPreferredProtocol(id, protocol);
+  const v = getSourcesOverview().sources.find((s) => s.id === id);
+  if (!v) throw new Error(`源不存在：${id}`);
+  return v;
+}
+
+/** 更新源的名称/地址/Key（Key 留空表示不改） */
+export function updateSourceGui(
+  id: string,
+  patch: { label?: string; baseUrl?: string; apiKey?: string },
+): SourceView {
+  const cur = findSource(id);
+  if (!cur) throw new Error(`源不存在：${id}`);
+  if (cur.anonymous && !cur.id.startsWith('anon-') === false) {
+    // 推导源没有落盘记录，改它等于新建一个实名源
+    const created = upsertSource({
+      baseUrl: patch.baseUrl ?? cur.baseUrl,
+      ...(patch.apiKey ? { apiKey: patch.apiKey } : { apiKey: cur.apiKey }),
+      ...(patch.label ? { label: patch.label } : { label: cur.label }),
+    });
+    const v = getSourcesOverview().sources.find((s) => s.id === created.id);
+    if (!v) throw new Error('创建源失败');
+    return v;
+  }
+  upsertSource({
+    id,
+    baseUrl: patch.baseUrl ?? cur.baseUrl,
+    ...(patch.label ? { label: patch.label } : {}),
+    ...(patch.apiKey ? { apiKey: patch.apiKey } : {}),
+  });
+  const v = getSourcesOverview().sources.find((s) => s.id === id);
+  if (!v) throw new Error('更新后读取源失败');
+  return v;
+}
+
+/** 新增/更新转换规则 */
+export function upsertRuleGui(input: {
+  from: WireProtocol;
+  to: WireProtocol;
+  enabled: boolean;
+  sourceId?: string;
+  note?: string;
+}): { id: string } {
+  const r = upsertRule({
+    from: input.from,
+    to: input.to,
+    enabled: input.enabled,
+    ...(input.sourceId ? { scope: { kind: 'source', sourceId: input.sourceId } } : {}),
+    ...(input.note ? { note: input.note } : {}),
+  });
+  return { id: r.id };
+}
+
+/** 启用/禁用规则 */
+export function setRuleEnabledGui(id: string, enabled: boolean): { id: string; enabled: boolean } {
+  const r = setRuleEnabled(id, enabled);
+  return { id: r.id, enabled: r.enabled };
+}
+
+/** 删除规则 */
+export function removeRuleGui(id: string): { removed: boolean } {
+  return { removed: removeRule(id) };
+}
+
+/** 某协议下每个源的可用性（排查「某客户端为什么用不了」） */
+export function protocolDiagnostics(need: WireProtocol): {
+  need: WireProtocol;
+  rows: { label: string; id: string; mode: string; reason: string; upstream?: string }[];
+} {
+  const rows = judgeAll(need).map((v) => ({
+    label: v.source.label,
+    id: v.source.id,
+    mode: v.mode,
+    reason: v.reason,
+    ...(v.upstreamProtocol ? { upstream: v.upstreamProtocol } : {}),
+  }));
+  return { need, rows };
+}
+
+/**
+ * 给某个源快照里的模型绑定/解绑上游源。
+ *
+ * 只改源快照（不碰目标配置文件）：绑定关系属于 wb-switch 自己的数据，
+ * 下次「切换」时才会物化到客户端配置。这样用户在界面上调整绑定时
+ * 不会意外改动 WorkBuddy 正在用的模型。
+ *
+ * @param modelIds 要操作的模型 id；省略 = 全部模型
+ * @param sourceId  绑定的源；null = 解绑（保留当前 url/key 作为独立配置）
+ */
+export function bindModelsGui(
+  profileName: string,
+  modelIds: string[] | null,
+  sourceId: string | null,
+): { name: string; bound: number; unbound: number } {
+  const root = getRoot();
+  const prof = loadProfile(root, profileName);
+  const want = modelIds && modelIds.length ? new Set(modelIds) : null;
+
+  let bound = 0;
+  let unbound = 0;
+  const models = prof.models.map((m) => {
+    const id = String(m.id ?? '');
+    if (want && !want.has(id)) return m;
+    if (sourceId) {
+      bound++;
+      return bindModelToSource(m, sourceId);
+    }
+    if (m.sourceId) unbound++;
+    return bindModelToSource(m, null);
+  });
+
+  saveProfile(root, { ...prof, models });
+  return { name: profileName, bound, unbound };
+}
+
+/** 绑定总览：哪些模型绑了源、哪些绑定已失效 */
+export function getBindingsGui(): {
+  bindings: { target: string; profile: string; modelId: string; sourceId: string; sourceLabel: string; missing: boolean }[];
+  orphanCount: number;
+} {
+  const snaps = collectAllSnapshots();
+  const bindings: { target: string; profile: string; modelId: string; sourceId: string; sourceLabel: string; missing: boolean }[] = [];
+  for (const s of snaps) {
+    for (const m of s.models) {
+      const sid = typeof m.sourceId === 'string' ? m.sourceId.trim() : '';
+      if (!sid) continue;
+      const src = findSource(sid);
+      bindings.push({
+        target: s.target,
+        profile: s.profile,
+        modelId: String(m.id ?? ''),
+        sourceId: sid,
+        sourceLabel: src?.label ?? '(已删除)',
+        missing: !src,
+      });
+    }
+  }
+  return { bindings, orphanCount: bindings.filter((b) => b.missing).length };
+}
+
+/** 读所有 target 的源快照（供绑定总览） */
+function collectAllSnapshots(): { target: string; profile: string; models: ModelEntry[] }[] {
+  const out: { target: string; profile: string; models: ModelEntry[] }[] = [];
+  const root = path.join(wbSwitchHome(), 'targets');
+  let dirs: string[] = [];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const t of dirs) {
+    const pdir = path.join(root, t, 'profiles');
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8')) as { models?: ModelEntry[] };
+        if (Array.isArray(raw.models)) out.push({ target: t, profile: f.replace(/\.json$/, ''), models: raw.models });
+      } catch {
+        /* 跳过损坏快照 */
+      }
+    }
+  }
+  return out;
+}
