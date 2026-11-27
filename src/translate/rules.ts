@@ -16,6 +16,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { translateRulesFile } from '../paths.js';
 import { exists, readJson, writeFileAtomic, stringifyJson } from '../fsutil.js';
+import { hasTranslator, listTranslators } from './registry.js';
+import { planPath } from './plan.js';
+// 副作用 import：确保内置转换器在任何人问「是否实现」之前已注册
+import './install.js';
 import type { WireProtocol } from '../sources/types.js';
 
 /** 规则作用范围 */
@@ -57,28 +61,45 @@ export const BUILTIN_RULES: TranslateRule[] = [
   { id: 'builtin-chat-responses', from: 'chat', to: 'responses', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 responses 上游' },
   { id: 'builtin-chat-anthropic', from: 'chat', to: 'anthropic', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 Anthropic 源' },
   { id: 'builtin-anthropic-chat', from: 'anthropic', to: 'chat', enabled: true, scope: { kind: 'global' }, note: 'Claude 客户端打到 chat 源' },
-  // 注意：responses→anthropic **没有**内置规则。它需要两跳（responses→chat→anthropic），
-  // 网关尚未实现多跳串联；留空比留一条「看着能用实际缺转换器」的规则更诚实。
+  // 注意：responses→anthropic **没有**内置规则。它需要两跳（responses→chat→anthropic）。
+  // 规划层已支持串联，但「是否默认允许」留给用户决定：
+  // 两次转换有信息损失，默认开会让用户在不知情时踩到质量下降。
+  // 需要时用 `wb-switch translate allow responses anthropic` 显式开启。
 ];
 
 /**
- * 转换器注册表：协议对 → 是否已实现。
+ * 「有没有实现」的唯一真相来源 = 转换器注册表。
  *
- * 规则表只表达「允许不允许」，这里表达「有没有实现」。
- * 两者分开：用户可以允许一个尚未实现的转换，界面应提示「规则已启用但缺转换器」，
- * 而不是运行时才发现。
+ * 历史：这里曾维护一份 IMPLEMENTED_CONVERSIONS 常量，与 converters/ 下的
+ * 实际实现各记一遍，两边漂移就会出现「规则说能转、运行时找不到函数」。
+ * 现在统一问注册表：注册了就是实现了。
+ *
+ * 注意 install 的副作用注册由 install.ts 承担；本模块 ensure 一次，
+ * 保证任何调用点（含只 import rules 的 CLI/GUI）都能拿到完整表。
  */
-export const IMPLEMENTED_CONVERSIONS: { from: WireProtocol; to: WireProtocol; converter: string }[] = [
-  { from: 'responses', to: 'chat', converter: 'gateway/responses.responsesToChat' },
-  { from: 'chat', to: 'responses', converter: 'gateway/responses.chatToResponses' },
-  { from: 'chat', to: 'anthropic', converter: 'translate/converters/anthropic.chatToAnthropic' },
-  { from: 'anthropic', to: 'chat', converter: 'translate/converters/anthropic.anthropicToChat' },
-];
-
-/** 该转换是否已实现（未实现时应拒绝，不要运行时炸） */
+/**
+ * 该转换是否**可以做到**。
+ *
+ * 三种情况都算「可以」：
+ *   1. from === to（无需转换）
+ *   2. 有直接转换器（单跳）
+ *   3. 无直连但注册表里存在多跳路径（如 responses→chat→anthropic）
+ *
+ * 第 3 条是这次重构新增的能力：之前只认单跳，导致 responses→anthropic
+ * 被误判为「未实现」，尽管两条边都已存在。
+ *
+ * 注意：这里只回答「技术上能不能」，是否**允许**仍由规则表决定。
+ */
 export function isConversionImplemented(from: WireProtocol, to: WireProtocol): boolean {
   if (from === to) return true;
-  return IMPLEMENTED_CONVERSIONS.some((c) => c.from === from && c.to === to);
+  if (hasTranslator(from, to)) return true;
+  // 多跳可达也算可实现（编排层会串联）
+  return planPath(from, to) !== null;
+}
+
+/** 列出全部已实现转换（供界面/CLI 展示） */
+export function implementedConversions(): { from: WireProtocol; to: WireProtocol; note?: string }[] {
+  return listTranslators();
 }
 
 // ─────────────────────────── 读写 ───────────────────────────
@@ -97,17 +118,57 @@ export function readRules(): RulesFile {
     }
   }
   const byId = new Map<string, TranslateRule>();
-  for (const r of BUILTIN_RULES) byId.set(r.id, r);
+  // 深拷贝内置规则：绝不能把常量对象的引用交出去。
+  // 否则调用方就地改 enabled 会污染 BUILTIN_RULES 常量本身，
+  // 导致 writeRules 比较「默认值」时两边已被同化 → 差异消失 → 永不落盘。
+  for (const r of BUILTIN_RULES) byId.set(r.id, { ...r, scope: { ...r.scope } });
   for (const r of userRules) byId.set(r.id, r);
   return { version: 1, rules: [...byId.values()] };
 }
 
-/** 只写用户规则（内置规则不进文件，避免固化成历史包袱） */
+/**
+ * 只写用户规则（内置规则不重复存一份完整定义，但**状态覆盖要存**）。
+ *
+ * 关键修正：早前这里把所有 builtin id 的规则一律过滤掉，导致
+ * `setRuleEnabled('builtin-xxx', false)` 写不进磁盘 —— 内存里改了，
+ * 重启就还原，用户以为禁用成功实际没有。
+ *
+ * 现在的规则：
+ *   - 与内置定义**完全一致**的规则 → 不写（避免固化历史包袱）
+ *   - 与内置定义**有差异**（enabled/scope/note 变了）→ 只写差异部分
+ * 读取时用 id 覆盖内置定义，因此文件里只需要存「改了什么」。
+ */
 export function writeRules(data: RulesFile): void {
   const file = translateRulesFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const userOnly = data.rules.filter((r) => !BUILTIN_RULES.some((b) => b.id === r.id));
-  writeFileAtomic(file, stringifyJson({ version: 1, rules: userOnly }, { indent: 2, trailingNewline: true, eol: '\n' }));
+
+  const overrides = data.rules
+    .map((r) => {
+      const base = BUILTIN_RULES.find((b) => b.id === r.id);
+      if (!base) return r; // 用户自己的规则，全部落盘
+      // 内置规则：只有偏离默认值时才落盘，且只存**差异字段**
+      // （from/to/note 来自内置定义，不必重复；id 是覆盖的锚点必须留）
+      const diff: TranslateRule = {
+        id: r.id,
+        from: r.from,
+        to: r.to,
+        enabled: r.enabled,
+        scope: r.scope,
+      };
+      return diff;
+    })
+    .filter((r) => {
+      const base = BUILTIN_RULES.find((b) => b.id === r.id);
+      if (!base) return true;
+      return (
+        r.enabled !== base.enabled ||
+        r.from !== base.from ||
+        r.to !== base.to ||
+        JSON.stringify(r.scope) !== JSON.stringify(base.scope)
+      );
+    });
+
+  writeFileAtomic(file, stringifyJson({ version: 1, rules: overrides }, { indent: 2, trailingNewline: true, eol: '\n' }));
 }
 
 function isValidRule(r: unknown): r is TranslateRule {
@@ -136,6 +197,20 @@ function isValidRule(r: unknown): r is TranslateRule {
  * 注意：`enabled: false` 的规则是**显式拒绝**，会覆盖更宽范围的允许。
  * 这是刻意的——用户说「这个源不许转 anthropic」就该生效。
  */
+/**
+ * 某条**边**（单跳）是否被允许。
+ *
+ * 注意语义边界：本函数只判单跳，不做多跳串联。
+ *   - canTranslate(responses, anthropic) 在只有 responses→chat 和
+ *     chat→anthropic 两条规则时返回 **false** —— 因为不存在这条边。
+ *   - 多跳可达性由 planPath(from, to, allowed) 负责：
+ *     它用本函数判每条边，再串联。
+ *
+ * 这个区分很重要：早前把「多跳可达」塞进 isConversionImplemented，
+ * 导致 canTranslate 被绕过（规则表里没有该边也判为可转）。
+ * 现在 isConversionImplemented 仍表示「技术上能做到」，
+ * 但 canTranslate 严格只回答「这条边有没有被允许」。
+ */
 export function canTranslate(
   rules: RulesFile,
   from: WireProtocol,
@@ -144,8 +219,9 @@ export function canTranslate(
   clientId?: string,
 ): boolean {
   if (from === to) return true;
-  // 规则允许 ≠ 能做出来：转换器没实现时一律拒绝，避免运行时才炸
-  if (!isConversionImplemented(from, to)) return false;
+  // 规则允许 ≠ 能做出来：该边没有直接转换器时一律拒绝
+  // （多跳请用 planPath + 本函数作为边界条件）
+  if (!hasTranslator(from, to)) return false;
   const candidates = rules.rules.filter((r) => r.from === from && r.to === to);
   if (!candidates.length) return false;
 
@@ -197,16 +273,39 @@ export interface AddRuleInput {
   id?: string;
 }
 
-/** 添加或更新规则（同 id 覆盖；未给 id 则生成） */
+/**
+ * 添加或更新规则。
+ *
+ * 关键语义：同一 (from, to, scope) 组合**只有一条规则**。
+ * 之前用 `id ?? 生成新 id` 的做法会导致：
+ *   translate deny chat anthropic → 新增一条 enabled=false，
+ *   但内置的 enabled=true 仍在，两条同 scope，判定取「并列最优」里的第一条
+ *   （内置那条），于是 deny 静默失效。
+ * 现在改为：同 scope 已存在规则时就地改写它的 enabled，而不是并列新增。
+ */
 export function upsertRule(input: AddRuleInput): TranslateRule {
   if (input.from === input.to) {
     throw new Error('from 与 to 不能相同：同协议无需转换。');
   }
   const data = readRules();
-  const id = input.id ?? `rule-${input.from}-${input.to}-${Date.now().toString(36)}`;
   const scope: RuleScope = input.scope ?? { kind: 'global' };
 
-  const idx = data.rules.findIndex((r) => r.id === id);
+  const sameScope = (r: TranslateRule): boolean => {
+    if (r.from !== input.from || r.to !== input.to) return false;
+    if (r.scope.kind !== scope.kind) return false;
+    if (r.scope.kind === 'source' && scope.kind === 'source') return r.scope.sourceId === scope.sourceId;
+    if (r.scope.kind === 'client' && scope.kind === 'client') return r.scope.clientId === scope.clientId;
+    return r.scope.kind === 'global';
+  };
+
+  // 1) 指定了 id → 按 id 更新
+  // 2) 未指定 id 但同 scope 已有规则 → 就地更新（deny 才能真正覆盖内置 allow）
+  const idx = input.id
+    ? data.rules.findIndex((r) => r.id === input.id)
+    : data.rules.findIndex(sameScope);
+
+  const id = idx >= 0 ? data.rules[idx]!.id : `rule-${input.from}-${input.to}-${Date.now().toString(36)}`;
+
   const next: TranslateRule = {
     id,
     from: input.from,

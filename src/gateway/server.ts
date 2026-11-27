@@ -24,6 +24,9 @@ import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
 import { readRules as readRuleTable, canTranslate } from '../translate/rules.js';
+import { decide, ruleAllows } from '../translate/decide.js';
+import { planPath, type ConversionPath } from '../translate/plan.js';
+import { getTranslator } from '../translate/registry.js';
 import { anthropicRequestToChat, chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
@@ -81,40 +84,106 @@ type FailureClass =
   | { kind: 'client'; status: number; detail: string };
 
 /**
- * 按源管理层的协议标记协商（最精确的一档）。
+ * 源未标记协议时的决策：回落到 egress 档案（按 host）+ 模型显式声明。
  *
- * 返回 protocol = null 表示**不可用**（源不支持 desired，且转换规则不允许），
- * 调用方应把该后端当失败处理，走既有 fallback —— 不新增派发逻辑。
- *
- * 裁决分两步，边界清晰：
- *   1. 协议层：desired 在不在 supported 里（本函数）
- *   2. 规则层：允许不允许 from→to（translate/rules.canTranslate）
- * 两步都不通过才判不可用。
+ * 为什么必须保留这条回落：
+ *   egress-registry 里可能已经「观测/嗅探」到该 host 只支持 chat。
+ *   如果源没标记就一律直试，就把这套既有能力丢掉了 ——
+ *   responses 客户端打到只支持 chat 的中转会直接 404。
+ *   这条路径保证「加入源管理层之前的行为」逐字不变。
  */
-function negotiateBySourceMark(
-  supported: WireProtocol[],
-  desired: WireProtocol,
-  sourceId?: string,
-): { protocol: WireProtocol | null; supported: WireProtocol[]; reason: string } {
-  if (supported.includes(desired)) {
-    return { protocol: desired, supported, reason: `源标记支持 ${desired}` };
+function decideByEgress(
+  clientProtocol: WireProtocol,
+  backendUrl: string,
+  decl: WireProtocol | 'auto' | undefined,
+  registry: ReturnType<typeof readRegistry>,
+): ReturnType<typeof decide> {
+  const neg = negotiateProtocol(backendUrl, decl, registry, clientProtocol);
+  if (neg.protocol === clientProtocol) {
+    return { kind: 'passthrough', reason: `${neg.reason}（egress 档案）` };
   }
-  // 候选转换目标：优先 chat（最通用）
-  const candidates = supported.includes('chat') ? ['chat' as WireProtocol, ...supported.filter((p) => p !== 'chat')] : supported;
-  const rules = readRuleTable();
-  for (const to of candidates) {
-    if (to === desired) continue;
-    if (canTranslate(rules, desired, to, sourceId)) {
-      return { protocol: to, supported, reason: `源标记不含 ${desired}，按规则转为 ${to}` };
-    }
+  // egress 认为上游用别的协议 → 按单跳转换处理
+  const path = planPath(clientProtocol, neg.protocol);
+  if (!path) {
+    return {
+      kind: 'blocked',
+      reason: `egress 判定上游为 ${neg.protocol}，但没有 ${clientProtocol}→${neg.protocol} 的转换器`,
+    };
   }
-  return {
-    protocol: null,
-    supported,
-    reason: supported.length
-      ? `源不支持 ${desired}（支持 ${supported.join('/')}），且无可用的 ${desired}→* 转换规则`
-      : `源未标记协议`,
-  };
+  return { kind: 'convert', path, reason: `${neg.reason}（egress 档案）` };
+}
+
+/**
+ * 由 chat 端点 URL 推导出某协议的真实端点。
+ *
+ * backend.url 统一是 `<base>/chat/completions`（路由表里存的形态）。
+ * 上游实际要说话的是 anthropic/responses 时，端点必须换成对应的：
+ *   chat      → <base>/chat/completions
+ *   responses → <base>/responses
+ *   anthropic → <base>/messages
+ *   gemini    → <base>/models/<model>:generateContent（需 model，由调用方处理）
+ *
+ * 只替换路径尾部的端点，保留 base 路径（如 /v1）。
+ */
+function deriveProtocolUrl(chatUrl: string, protocol: WireProtocol): string {
+  const u = chatUrl.replace(/\/+$/, '');
+  const base = u
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/completions$/, '');
+  switch (protocol) {
+    case 'responses':
+      return `${base}/responses`;
+    case 'anthropic':
+      return `${base}/messages`;
+    case 'gemini':
+      // gemini 端点依赖模型名，无法在纯 URL 推导里确定；
+      // 留在 chat 路径上由上游报错，比猜一个错误地址更诚实
+      return `${base}/chat/completions`;
+    default:
+      return `${base}/chat/completions`;
+  }
+}
+
+/**
+ * 按转换路径逐跳转换请求 body。
+ *
+ * 单跳：直接调一次转换器。
+ * 多跳：链式调用 —— A→B 的输出作为 B→C 的输入。
+ *   例：responses body → (responses→chat) → chat body → (chat→anthropic) → anthropic body
+ *
+ * 返回 null 表示 body 不是合法 JSON（调用方据此返回 400）。
+ * 任何一跳缺转换器时也返回 null —— 规划阶段已经保证路径上的边都存在，
+ * 这里再兜一次底（防御注册表被运行时改动）。
+ */
+function convertRequestOnce(
+  raw: Buffer,
+  path: ConversionPath,
+  model: string,
+): { body: Buffer; stream: boolean; headers: Record<string, string> } | null {
+  if (path.length === 0) return { body: raw, stream: false, headers: {} };
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  let stream = false;
+  const headers: Record<string, string> = {};
+
+  for (let i = 0; i < path.hops.length - 1; i++) {
+    const from = path.hops[i]!;
+    const to = path.hops[i + 1]!;
+    const t = getTranslator(from, to);
+    if (!t) return null; // 理论上不会发生（规划已校验）
+    const conv = t.convertRequest(payload, model);
+    payload = conv.payload;
+    stream = conv.stream;
+    if (conv.headers) Object.assign(headers, conv.headers);
+  }
+
+  return { body: Buffer.from(JSON.stringify(payload), 'utf8'), stream, headers };
 }
 
 /**
@@ -297,18 +366,44 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         return;
       }
 
-      // ── 协议协商（原生优先）──
-      // 客户端协议 = 请求路径决定；上游协议 = 按 L1 显式配置 / L2 指纹 / L3 观测
-      // 判定。只有两者不相交时才转换——上游原生支持 responses 时透传，
-      // 少一次有损转换（OpenAI 官方、部分中转站都属于这种情况）。
+      // ── 统一协议协商（所有非 chat 入口共用同一条逻辑）──
+      // 客户端协议 = 请求路径决定；上游协议 = 源标记 / L1 声明 / L2 指纹 / L3 观测。
+      // 只有两者不相交时才转换——上游原生支持时透传，少一次有损转换。
+      //
+      // 历史问题：responses 和 anthropic 各写一套「查源标记 → 判透传/转换」，
+      // 逻辑重复且无法表达多跳（responses→chat→anthropic 做不到）。
+      // 现在统一走 translate/decide.ts 的纯函数决策，本处只负责：
+      //   1. 问决策       2. 按决策准备 body       3. 记下响应侧要用的上下文
+      //
+      // 决策对「首后端」做一次（用于准备初始 body）；逐后端会再判一次
+      // （见主循环），因为组合成员协议可能不同。
       const clientProtocol: WireProtocol = isResponses ? 'responses' : isAnthropic ? 'anthropic' : 'chat';
+      const egressRegistry = readRegistry();
+      /** 首后端 url（egress 档案按 host 查询要用；组合成员可能不同，故取第一个） */
+      const firstBackendUrl = (() => {
+        try {
+          return resolveBackends(root, route.backends)[0]?.url ?? '';
+        } catch {
+          return '';
+        }
+      })();
 
-      // ── anthropic 入口的协议处理 ──
-      // 上游原生 anthropic → 原样透传；上游只有 chat → 转成 chat 再转发，
-      // 响应侧再转回 anthropic（见 forwardOnce 的 anthropicCtx）。
+      /** 响应侧需要转回客户端协议时非空 */
+      let responsesCtx: { model: string; stream: boolean } | null = null;
       let anthropicCtx: { model: string; stream: boolean } | null = null;
-      let passthroughAnthropic = false;
-      if (isAnthropic) {
+      /** 是否走透传（响应原样回给客户端，不做格式转换） */
+      let passthroughResponses = false;
+      /**
+       * 透传失败后的降级副本：上游「看起来」支持该协议，实际返回 404/405
+       * 或「unknown field」时改走转换重发。两份 body 都预先算好。
+       */
+      let convertFallback: { body: Buffer; ctx: { model: string; stream: boolean }; target: WireProtocol } | null = null;
+      /** 客户端原始 body（per-backend 重新协商时的起点） */
+      let originalClientBody: Buffer | null = null;
+      /** 客户端协议（供主循环逐后端复判） */
+      const needProtocol = clientProtocol;
+
+      if (isResponses || isAnthropic) {
         const fb = (() => {
           try {
             return resolveBackends(root, route.backends)[0] ?? null;
@@ -317,108 +412,56 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           }
         })();
         const srcProtocols = fb?.sourceProtocols ?? [];
-        const canNative = srcProtocols.length === 0 || srcProtocols.includes('anthropic');
-        if (canNative) {
-          passthroughAnthropic = srcProtocols.includes('anthropic');
-        }
-        // 无论透传还是转换，都准备一份 chat 版 body 作为降级/转换用
-        let chatPayload: Buffer | null = null;
-        let stream = false;
-        try {
-          const parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
-          stream = parsed.stream === true;
-          const conv = anthropicRequestToChat(parsed, model);
-          chatPayload = Buffer.from(JSON.stringify(conv.payload), 'utf8');
-        } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'body 不是合法 JSON' } }));
-          return;
-        }
-        if (passthroughAnthropic) {
-          anthropicCtx = null; // 透传：响应原样回给客户端
-          console.log(`[wb-gateway] ${rid} 协议协商：透传 anthropic（源原生支持）`);
-        } else {
-          body = chatPayload!;
-          anthropicCtx = { model, stream };
-          console.log(`[wb-gateway] ${rid} 协议协商：anthropic→chat 转换`);
-        }
-      }
-      const egressRegistry = readRegistry();
-      // 组合各成员的声明可能不同；这里取第一个后端的声明做判断，
-      // 逐后端精确协商在 forwardOnce 内按 backend 再做一次（见下）。
-      const firstBackend = (() => {
-        try {
-          return resolveBackends(root, route.backends)[0] ?? null;
-        } catch {
-          return null;
-        }
-      })();
-      const firstBackendUrl = firstBackend?.url ?? '';
-
-      // responses 客户端：先看上游能不能直接吃 responses
-      let responsesCtx: { model: string; stream: boolean } | null = null;
-      let passthroughResponses = false;
-      /**
-       * 透传失败后的降级副本：上游虽然「看起来」支持 responses，实际返回
-       * 404/405 或「unknown field」时，改走转换重发。两份 body 都预先算好，
-       * 避免失败路径上再做一次解析。
-       */
-      let convertFallback: { body: Buffer; responsesCtx: { model: string; stream: boolean } } | null = null;
-      /** 客户端原始 responses body（per-backend 重新协商的起点） */
-      let originalResponsesBody: Buffer | null = null;
-      if (isResponses) {
-        const decl = firstDeclarationOf(route, root);
         /**
-         * 协商优先级：源管理层标记（最精确，按源而非按 host）
-         *   > 模型条目 wireProtocol 声明 > egress 档案（host 级）。
+         * 协商优先级：源标记（最精确，按源）> egress 档案（按 host）。
          *
-         * 源标记为空表示「未知」（旧数据）→ 回落到 egress 按 host 判定，
-         * 与加入源管理层之前的行为完全一致。
+         * 源标记为空 = 未标记（旧数据）→ **必须回落到 egress 判定**，
+         * 而不是简单「直试」。因为 egress-registry 里可能已经观测/嗅探到
+         * 该 host 只支持 chat —— 那正需要转换。若这里直接透传，
+         * 就是丢掉了既有能力（egress 测试会立刻发现）。
          */
-        const srcProtocols = firstBackend?.sourceProtocols ?? [];
-        const neg = srcProtocols.length
-          ? negotiateBySourceMark(srcProtocols, 'responses', firstBackend?.sourceId)
-          : negotiateProtocol(firstBackendUrl, decl, egressRegistry, 'responses');
+        const decl = firstDeclarationOf(route, root);
+        const decision =
+          srcProtocols.length > 0
+            ? decide({
+                clientProtocol,
+                upstreamProtocols: srcProtocols,
+                ...(fb?.sourceId ? { sourceId: fb.sourceId } : {}),
+                rules: readRuleTable().rules,
+              })
+            : decideByEgress(clientProtocol, firstBackendUrl, decl, egressRegistry);
 
-        /**
-         * 首后端协议不可用 ≠ 整个路由不可用。
-         * 组合/多后端场景里，后面很可能有原生支持 responses 的源。
-         * 这里不打 502，而是记下原因，让主循环逐后端判定
-         * （blocked 的后端按「失败」跳过，走既有 fallback）。
-         */
-        if (neg.protocol === null) {
-          console.log(`[wb-gateway] ${rid} 协议协商：首后端不可用（${neg.reason}），交由 fallback 逐后端判定`);
-        }
-        const originalBody = body;
-        // 转换版总是先准备好（既用于直接判定，也用于透传失败时降级）
-        let convPayload: Buffer | null = null;
-        let convCtx: { model: string; stream: boolean } | null = null;
-        try {
-          const parsed = JSON.parse(originalBody.toString('utf8')) as Record<string, unknown>;
-          const conv = responsesToChat(parsed);
-          convPayload = Buffer.from(JSON.stringify(conv.payload), 'utf8');
-          convCtx = { model, stream: conv.stream };
-        } catch {
-          if (neg.protocol !== 'responses') {
+        originalClientBody = body;
+
+        if (decision.kind === 'passthrough') {
+          // 直连：body 原样，响应原样
+          if (isResponses) passthroughResponses = true;
+          // 提前准备一份转换版，用于透传失败后降级（仅当有可用路径时）
+          const fbPath = planPath(clientProtocol, srcProtocols.includes('chat') ? 'chat' : 'chat', (a, b) =>
+            ruleAllows(readRuleTable().rules, a, b, fb?.sourceId),
+          );
+          if (fbPath) {
+            const conv = convertRequestOnce(originalClientBody, fbPath, model);
+            if (conv) convertFallback = { body: conv.body, ctx: { model, stream: conv.stream }, target: 'chat' };
+          }
+          console.log(`[wb-gateway] ${rid} 协议协商：透传 ${clientProtocol}（${decision.reason}）`);
+        } else if (decision.kind === 'convert') {
+          const conv = convertRequestOnce(originalClientBody, decision.path, model);
+          if (!conv) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: { message: 'body 不是合法 JSON' } }));
             return;
           }
-          // 透传时 body 解析失败也无妨：上游自己会报错，原样发过去更符合「透传」语义
-        }
-
-        if (neg.protocol === 'responses') {
-          // 透传：原样转发 responses 请求，网关不改 body 也不换格式
-          passthroughResponses = true;
-          if (convPayload && convCtx) convertFallback = { body: convPayload, responsesCtx: convCtx };
-          console.log(`[wb-gateway] ${rid} 协议协商：透传 responses（${neg.reason}）`);
+          body = conv.body;
+          if (isResponses) responsesCtx = { model, stream: conv.stream };
+          else anthropicCtx = { model, stream: conv.stream };
+          console.log(`[wb-gateway] ${rid} 协议协商：${decision.reason}`);
         } else {
-          body = convPayload!;
-          responsesCtx = convCtx;
-          console.log(`[wb-gateway] ${rid} 协议协商：responses→chat 转换（${neg.reason}）`);
+          // 首后端不可用 ≠ 整个路由不可用（后面可能有原生支持的源），
+          // 交给主循环逐后端判定。
+          console.log(`[wb-gateway] ${rid} 协议协商：首后端不可用（${decision.reason}），交由 fallback 逐后端判定`);
+          if (isResponses) passthroughResponses = true;
         }
-        // 记住原始 responses body：per-backend 重新协商时要能回到起点
-        originalResponsesBody = originalBody;
       }
 
       // ── 图片模型的 chat 适配：把 chat 请求翻译成 images 请求 ──
@@ -566,27 +609,58 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
         /**
          * ── 逐后端协议判定 ──
-         * 组合里各成员的协议能力可能不同：第一个只支持 chat、第二个原生 responses。
+         * 组合里各成员的协议能力可能不同：第一个只支持 chat、第二个原生 anthropic。
          * 不能拿首后端的结论套到所有后端上，否则会漏掉原生路径或误报不可用。
          *
-         * 判定为 blocked（源不支持且规则不允许）时，视同该后端失败，
-         * 记录后 continue —— 复用既有 fallback，不新增派发逻辑。
+         * 每个后端都重新走一次统一决策（同一个 decide），并按**该后端**的路径
+         * 重新准备 body —— 不同后端可能要转到不同协议。
+         * blocked 视同该后端失败，continue 走既有 fallback。
          */
         let backendBody = forwardBody;
-        let backendRespCtx = responsesCtx;
-        if (isResponses) {
+        let backendRespCtx = isResponses ? responsesCtx : null;
+        let backendAnthCtx = isAnthropic ? anthropicCtx : null;
+        /**
+         * 该后端实际要打的上游协议（决定请求打到 /chat/completions 还是 /messages）。
+         * 未标记协议/透传时是 chat（backend.url 的默认形态）；
+         * 转换后则是路径终点协议。
+         */
+        let backendTargetProtocol: WireProtocol = 'chat';
+
+        if ((isResponses || isAnthropic) && originalClientBody) {
           const bProtocols = backend.sourceProtocols ?? [];
           if (bProtocols.length) {
-            const bNeg = negotiateBySourceMark(bProtocols, 'responses', backend.sourceId);
-            if (bNeg.protocol === null) {
+            const bDec = decide({
+              clientProtocol: needProtocol,
+              upstreamProtocols: bProtocols,
+              ...(backend.sourceId ? { sourceId: backend.sourceId } : {}),
+              rules: readRuleTable().rules,
+            });
+
+            if (bDec.kind === 'blocked') {
               attemptsLog.push(`${bKey}:protocol-blocked`);
-              lastFailure = `protocol-blocked: ${bNeg.reason}`;
+              lastFailure = `protocol-blocked: ${bDec.reason}`;
               continue;
             }
-            // 该后端能原生吃 responses，但整体 body 已被转成 chat → 换回原始 responses body
-            if (bNeg.protocol === 'responses' && originalResponsesBody) {
-              backendBody = originalResponsesBody;
+
+            if (bDec.kind === 'passthrough') {
+              // 该后端原生支持客户端协议：原始 body，响应不做格式转换
+              backendBody = originalClientBody;
               backendRespCtx = null;
+              backendAnthCtx = null;
+              // 透传到非 chat 入口时，端点也要跟着换（如 anthropic 客户端打 anthropic 源）
+              backendTargetProtocol = needProtocol === 'chat' ? 'chat' : needProtocol;
+            } else {
+              const conv = convertRequestOnce(originalClientBody, bDec.path, model);
+              if (!conv) {
+                attemptsLog.push(`${bKey}:convert-failed`);
+                lastFailure = 'convert-failed: body 不是合法 JSON';
+                continue;
+              }
+              backendBody = conv.body;
+              backendRespCtx = isResponses ? { model, stream: conv.stream } : null;
+              backendAnthCtx = isAnthropic ? { model, stream: conv.stream } : null;
+              // 端点按路径终点协议推导（多跳时终点可能不是 chat）
+              backendTargetProtocol = bDec.path.hops[bDec.path.hops.length - 1]!;
             }
           }
         }
@@ -620,7 +694,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, usedCtx, flow, maxAttempts, anthropicCtx);
+            }, usedCtx, flow, maxAttempts, backendAnthCtx, backendTargetProtocol);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
@@ -642,7 +716,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               if (protocolish && !flow.opened) {
                 canFallbackToConvert = false;
                 usedBody = convertFallback!.body;
-                usedCtx = convertFallback!.responsesCtx;
+                usedCtx = convertFallback!.ctx;
                 attemptsLog.push(`${bKey}:passthrough-failed→convert`);
                 // 记录协议不可用（达到阈值后进负缓存，下次直接转换）
                 recordOutcome(hostKeyOf(backend.url), 'responses', 'protocol-unsupported');
@@ -748,12 +822,21 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       maxAttempts = 1,
       /** anthropic 客户端：上游返回 chat 时要转回 anthropic 格式 */
       anthropicCtx?: { model: string; stream: boolean } | null,
+      /**
+       * 上游实际使用的协议（转换后的目标协议）。
+       * 单跳/多跳转换后可能是 anthropic —— 此时请求要打到 /messages，
+       * 而不是 backend.url 里默认的 /chat/completions。
+       */
+      upstreamProtocol?: WireProtocol,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
       const isTls = target.protocol === 'https:';
       if (imagesCtx?.imagesMode) {
         target = new URL(deriveImagesUrl(backend.url, imagesCtx.imagesMode));
+      } else if (upstreamProtocol && upstreamProtocol !== 'chat') {
+        // 非 chat 上游：把 /chat/completions 换成该协议的真实端点
+        target = new URL(deriveProtocolUrl(backend.url, upstreamProtocol));
       }
       const backendLabel = `${backend.profile}/${backend.model}`;
       const bKey = backendLabel;

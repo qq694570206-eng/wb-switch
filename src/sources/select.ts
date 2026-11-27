@@ -15,6 +15,7 @@
 
 import { listAllSources, effectiveProtocols, findSource, type ResolvedSource } from './store.js';
 import { readRules, canTranslate } from '../translate/rules.js';
+import { planPath } from '../translate/plan.js';
 import type { Source } from './types.js';
 import type { WireProtocol } from './types.js';
 
@@ -84,17 +85,25 @@ export function judgeSource(
     };
   }
 
-  // 尝试找转换路径：优先选「离 need 最近」的目标协议
+  // 尝试找转换路径：**支持多跳**（responses→chat→anthropic）
+  // 规划层负责串联；每条**边**是否允许由单跳规则决定
+  // （多跳本身不需要单独一条 responses→anthropic 规则 ——
+  //  两条边都允许就足够了，这正是规划的语义）。
   const rules = readRules();
+  const allowed = (a: WireProtocol, b: WireProtocol) => canTranslate(rules, a, b, source.id);
   for (const candidate of preferOrder(supported)) {
-    if (canTranslate(rules, need, candidate, source.id)) {
+    const path = planPath(need, candidate, allowed);
+    if (path) {
       return {
         source,
         need,
         mode: 'convertible',
         upstreamProtocol: candidate,
         supported,
-        reason: `${need} → ${candidate}（按转换规则）`,
+        reason:
+          path.length === 1
+            ? `${need} → ${candidate}（按转换规则）`
+            : `${path.hops.join(' → ')}（${path.length} 跳转换）`,
       };
     }
   }
