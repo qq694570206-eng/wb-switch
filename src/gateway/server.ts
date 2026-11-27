@@ -23,6 +23,7 @@ import { loadProfile, loadProfileInTarget } from '../profiles.js';
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
+import { readRules as readRuleTable, canTranslate } from '../translate/rules.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
@@ -77,6 +78,43 @@ type FailureClass =
   | { kind: 'quota'; detail: string }
   | { kind: 'auth'; detail: string }
   | { kind: 'client'; status: number; detail: string };
+
+/**
+ * 按源管理层的协议标记协商（最精确的一档）。
+ *
+ * 返回 protocol = null 表示**不可用**（源不支持 desired，且转换规则不允许），
+ * 调用方应把该后端当失败处理，走既有 fallback —— 不新增派发逻辑。
+ *
+ * 裁决分两步，边界清晰：
+ *   1. 协议层：desired 在不在 supported 里（本函数）
+ *   2. 规则层：允许不允许 from→to（translate/rules.canTranslate）
+ * 两步都不通过才判不可用。
+ */
+function negotiateBySourceMark(
+  supported: WireProtocol[],
+  desired: WireProtocol,
+  sourceId?: string,
+): { protocol: WireProtocol | null; supported: WireProtocol[]; reason: string } {
+  if (supported.includes(desired)) {
+    return { protocol: desired, supported, reason: `源标记支持 ${desired}` };
+  }
+  // 候选转换目标：优先 chat（最通用）
+  const candidates = supported.includes('chat') ? ['chat' as WireProtocol, ...supported.filter((p) => p !== 'chat')] : supported;
+  const rules = readRuleTable();
+  for (const to of candidates) {
+    if (to === desired) continue;
+    if (canTranslate(rules, desired, to, sourceId)) {
+      return { protocol: to, supported, reason: `源标记不含 ${desired}，按规则转为 ${to}` };
+    }
+  }
+  return {
+    protocol: null,
+    supported,
+    reason: supported.length
+      ? `源不支持 ${desired}（支持 ${supported.join('/')}），且无可用的 ${desired}→* 转换规则`
+      : `源未标记协议`,
+  };
+}
 
 /**
  * 取一条路由「第一个后端的源」声明的 wireProtocol（L1 显式配置）。
@@ -261,13 +299,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const egressRegistry = readRegistry();
       // 组合各成员的声明可能不同；这里取第一个后端的声明做判断，
       // 逐后端精确协商在 forwardOnce 内按 backend 再做一次（见下）。
-      const firstBackendUrl = (() => {
+      const firstBackend = (() => {
         try {
-          return resolveBackends(root, route.backends)[0]?.url ?? '';
+          return resolveBackends(root, route.backends)[0] ?? null;
         } catch {
-          return '';
+          return null;
         }
       })();
+      const firstBackendUrl = firstBackend?.url ?? '';
 
       // responses 客户端：先看上游能不能直接吃 responses
       let responsesCtx: { model: string; stream: boolean } | null = null;
@@ -278,9 +317,31 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
        * 避免失败路径上再做一次解析。
        */
       let convertFallback: { body: Buffer; responsesCtx: { model: string; stream: boolean } } | null = null;
+      /** 客户端原始 responses body（per-backend 重新协商的起点） */
+      let originalResponsesBody: Buffer | null = null;
       if (isResponses) {
         const decl = firstDeclarationOf(route, root);
-        const neg = negotiateProtocol(firstBackendUrl, decl, egressRegistry, 'responses');
+        /**
+         * 协商优先级：源管理层标记（最精确，按源而非按 host）
+         *   > 模型条目 wireProtocol 声明 > egress 档案（host 级）。
+         *
+         * 源标记为空表示「未知」（旧数据）→ 回落到 egress 按 host 判定，
+         * 与加入源管理层之前的行为完全一致。
+         */
+        const srcProtocols = firstBackend?.sourceProtocols ?? [];
+        const neg = srcProtocols.length
+          ? negotiateBySourceMark(srcProtocols, 'responses', firstBackend?.sourceId)
+          : negotiateProtocol(firstBackendUrl, decl, egressRegistry, 'responses');
+
+        /**
+         * 首后端协议不可用 ≠ 整个路由不可用。
+         * 组合/多后端场景里，后面很可能有原生支持 responses 的源。
+         * 这里不打 502，而是记下原因，让主循环逐后端判定
+         * （blocked 的后端按「失败」跳过，走既有 fallback）。
+         */
+        if (neg.protocol === null) {
+          console.log(`[wb-gateway] ${rid} 协议协商：首后端不可用（${neg.reason}），交由 fallback 逐后端判定`);
+        }
         const originalBody = body;
         // 转换版总是先准备好（既用于直接判定，也用于透传失败时降级）
         let convPayload: Buffer | null = null;
@@ -309,6 +370,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           responsesCtx = convCtx;
           console.log(`[wb-gateway] ${rid} 协议协商：responses→chat 转换（${neg.reason}）`);
         }
+        // 记住原始 responses body：per-backend 重新协商时要能回到起点
+        originalResponsesBody = originalBody;
       }
 
       // ── 图片模型的 chat 适配：把 chat 请求翻译成 images 请求 ──
@@ -454,6 +517,33 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         const bKey = `${backend.profile}/${backend.model}`;
         const isLast = i === ordered.length - 1;
 
+        /**
+         * ── 逐后端协议判定 ──
+         * 组合里各成员的协议能力可能不同：第一个只支持 chat、第二个原生 responses。
+         * 不能拿首后端的结论套到所有后端上，否则会漏掉原生路径或误报不可用。
+         *
+         * 判定为 blocked（源不支持且规则不允许）时，视同该后端失败，
+         * 记录后 continue —— 复用既有 fallback，不新增派发逻辑。
+         */
+        let backendBody = forwardBody;
+        let backendRespCtx = responsesCtx;
+        if (isResponses) {
+          const bProtocols = backend.sourceProtocols ?? [];
+          if (bProtocols.length) {
+            const bNeg = negotiateBySourceMark(bProtocols, 'responses', backend.sourceId);
+            if (bNeg.protocol === null) {
+              attemptsLog.push(`${bKey}:protocol-blocked`);
+              lastFailure = `protocol-blocked: ${bNeg.reason}`;
+              continue;
+            }
+            // 该后端能原生吃 responses，但整体 body 已被转成 chat → 换回原始 responses body
+            if (bNeg.protocol === 'responses' && originalResponsesBody) {
+              backendBody = originalResponsesBody;
+              backendRespCtx = null;
+            }
+          }
+        }
+
         health.tryEnterHalfOpen(bKey);
         if (!health.acquireProbeSlot(bKey)) {
           attemptsLog.push(`${bKey}:probing`);
@@ -472,8 +562,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           let attemptFailure = '';
           /** 本次后端是否还有「透传 → 转换」的降级机会 */
           let canFallbackToConvert = passthroughResponses && convertFallback !== null;
-          let usedBody = forwardBody;
-          let usedCtx = responsesCtx;
+          let usedBody = backendBody;
+          let usedCtx = backendRespCtx;
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             if (clientGone) break;

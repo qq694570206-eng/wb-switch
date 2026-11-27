@@ -156,18 +156,25 @@ function deriveModelsUrl(chatUrl: string): string {
   return u + '/models';
 }
 
-interface RawResponse {
+export interface RawResponse {
   status: number;
   body: string;
 }
 
-function fetchRaw(url: string, apiKey: string, timeoutMs: number, init?: { method?: string; body?: string }): Promise<RawResponse> {
+/**
+ * 裸 HTTP 请求（带 Bearer 鉴权、硬超时）。
+ *
+ * 导出给 sources/sniff.ts 复用：协议嗅探同样是「打一个哑请求看状态码」，
+ * 没必要再写一份 http/https 分支与超时处理。
+ */
+export function fetchRaw(url: string, apiKey: string, timeoutMs: number, init?: { method?: string; body?: string; headers?: Record<string, string> }): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const isTls = target.protocol === 'https:';
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       'content-length': String(init?.body?.length ?? 0),
+      ...init?.headers,
     };
     if (apiKey) headers['authorization'] = `Bearer ${apiKey}`;
 

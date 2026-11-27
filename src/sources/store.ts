@@ -1,0 +1,474 @@
+/**
+ * 源（Source）存储 + 旧数据兼容推导。
+ *
+ * 两条并存的读路径：
+ *   1. 实名源（sources.json）—— 用户显式创建/嗅探过的接入点
+ *   2. 匿名源（从 models.json 的 url/apiKey 推导）—— 旧数据，不落盘、只读
+ *
+ * 归并策略：**按 baseUrl + apiKey 归并**。
+ *   同一个上游地址 + 同一份凭据 = 同一个接入源，这是确定性规则，
+ *   不做「看起来像同一个」的启发式猜测（猜错会导致 Key 串到别人的源上）。
+ *   不同 Key 指向同一地址 → 两个独立源（用户可能有意用不同 Key 分流）。
+ */
+
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { credentialsFile, sourcesFile, wbSwitchHome } from '../paths.js';
+import { exists, readJson, writeFileAtomic, stringifyJson } from '../fsutil.js';
+import { ConfigError, ProfileError } from '../errors.js';
+import type { ModelEntry } from '../types.js';
+import type { CredentialsFile, Source, SourcesFile, WireProtocol } from './types.js';
+
+// ─────────────────────────── 落盘 ───────────────────────────
+
+/** 读源清单；不存在返回空表 */
+export function readSources(): SourcesFile {
+  const file = sourcesFile();
+  if (!exists(file)) return { version: 1, sources: [] };
+  try {
+    const raw = readJson<Partial<SourcesFile>>(file);
+    const list = Array.isArray(raw.sources) ? raw.sources : [];
+    return {
+      version: 1,
+      sources: list
+        .filter((s): s is Source => Boolean(s) && typeof s.id === 'string' && typeof s.baseUrl === 'string')
+        .map(normalizeSource),
+    };
+  } catch {
+    // 损坏时返回空表而不是抛错：源清单坏了不该让整个工具打不开
+    return { version: 1, sources: [] };
+  }
+}
+
+/** 写源清单（原子写） */
+export function writeSources(data: SourcesFile): void {
+  fs.mkdirSync(path.dirname(sourcesFile()), { recursive: true });
+  writeFileAtomic(sourcesFile(), stringifyJson(data, { indent: 2, trailingNewline: true, eol: '\n' }));
+}
+
+/** 读凭据库 */
+export function readCredentials(): CredentialsFile {
+  const file = credentialsFile();
+  if (!exists(file)) return { keys: {} };
+  try {
+    const raw = readJson<Partial<CredentialsFile>>(file);
+    return { keys: raw && typeof raw.keys === 'object' && raw.keys ? raw.keys : {} };
+  } catch {
+    return { keys: {} };
+  }
+}
+
+/** 写凭据库（权限收紧到 0600，避免同机其他用户读走 Key） */
+export function writeCredentials(data: CredentialsFile): void {
+  const file = credentialsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeFileAtomic(file, stringifyJson(data, { indent: 2, trailingNewline: true, eol: '\n' }));
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* Windows 上 chmod 无意义，忽略 */
+  }
+}
+
+function normalizeSource(s: Source): Source {
+  const support = Array.isArray(s.protocolSupport) ? s.protocolSupport : [];
+  return {
+    id: String(s.id),
+    label: typeof s.label === 'string' && s.label ? s.label : String(s.id),
+    baseUrl: normalizeBaseUrl(String(s.baseUrl)),
+    ...(s.apiKeyRef ? { apiKeyRef: s.apiKeyRef } : {}),
+    ...(s.apiKeyInline ? { apiKeyInline: s.apiKeyInline } : {}),
+    protocolSupport: support.filter(
+      (m) => m && VALID_PROTOCOLS.includes(m.protocol as WireProtocol),
+    ),
+    ...(s.sniffedAt ? { sniffedAt: s.sniffedAt } : {}),
+    ...(s.preferredProtocol && VALID_PROTOCOLS.includes(s.preferredProtocol)
+      ? { preferredProtocol: s.preferredProtocol }
+      : {}),
+    ...(s.derived ? { derived: true } : {}),
+    ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+  };
+}
+
+const VALID_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
+
+// ─────────────────────── url 归一化与推导 ───────────────────────
+
+/** 端点后缀 → 应被剥掉的尾巴（归一到 /v1 为止） */
+const ENDPOINT_SUFFIXES = [
+  '/chat/completions',
+  '/completions',
+  '/responses',
+  '/messages',
+  '/models',
+  '/embeddings',
+];
+
+/**
+ * 把「可能带端点的 url」归一成 baseUrl（到 /v1 为止）。
+ *
+ * 例：
+ *   https://api.x.com/v1/chat/completions → https://api.x.com/v1
+ *   https://api.x.com/v1                  → https://api.x.com/v1
+ *   https://api.x.com                     → https://api.x.com
+ */
+export function normalizeBaseUrl(url: string): string {
+  let u = String(url ?? '').trim().replace(/\/+$/, '');
+  for (const suffix of ENDPOINT_SUFFIXES) {
+    if (u.toLowerCase().endsWith(suffix)) {
+      u = u.slice(0, -suffix.length);
+      break;
+    }
+  }
+  return u.replace(/\/+$/, '');
+}
+
+/** 由 baseUrl + apiKey 生成稳定的匿名源 id（同一组合永远得到同一 id） */
+export function anonSourceId(baseUrl: string, apiKey: string): string {
+  const h = crypto.createHash('sha1').update(`${normalizeBaseUrl(baseUrl)}\u0000${apiKey}`).digest('hex');
+  return `anon-${h.slice(0, 10)}`;
+}
+
+/**
+ * 从模型条目推导匿名源（旧数据兼容路径）。
+ *
+ * 返回 null 表示该条目没有可用 url——这种条目无法归入任何源。
+ */
+export function deriveSourceFromModel(m: ModelEntry): Source | null {
+  const url = typeof m.url === 'string' ? m.url.trim() : '';
+  if (!url) return null;
+  const baseUrl = normalizeBaseUrl(url);
+  const key = typeof m.apiKey === 'string' ? m.apiKey : '';
+  const id = anonSourceId(baseUrl, key);
+  let host = baseUrl;
+  try {
+    host = new URL(baseUrl).host;
+  } catch {
+    /* 非标准 url 直接用原串作标签 */
+  }
+  return {
+    id,
+    label: `${host}${key ? '' : '（无 Key）'}`,
+    baseUrl,
+    ...(key ? { apiKeyInline: key } : {}),
+    // 旧数据没有任何协议信息：标记为空，交由指纹/嗅探/观测补全
+    protocolSupport: [],
+    derived: true,
+  };
+}
+
+// ─────────────────────── 统一解析：实名源 + 匿名源 ───────────────────────
+
+export interface ResolvedSource extends Source {
+  /** 实际可用的 Key（已从凭据库解出，或内联值） */
+  apiKey: string;
+  /** chat 端点完整 url（转发用） */
+  chatUrl: string;
+  /** 是否为推导出的匿名源（未落盘） */
+  anonymous: boolean;
+}
+
+/**
+ * 取某个源的实际凭据与 chat 端点。
+ */
+export function materialize(source: Source, creds?: CredentialsFile): ResolvedSource {
+  const keys = creds ?? readCredentials();
+  const apiKey = source.apiKeyRef
+    ? String(keys.keys[source.apiKeyRef] ?? '')
+    : String(source.apiKeyInline ?? '');
+  return {
+    ...source,
+    apiKey,
+    chatUrl: `${normalizeBaseUrl(source.baseUrl)}/chat/completions`,
+    anonymous: source.derived === true,
+  };
+}
+
+/**
+ * 列出全部源：实名源在前，匿名源（未落盘的）在后。
+ *
+ * 匿名源只包含「实名源里不存在的 baseUrl+apiKey 组合」——
+ * 已固化成实名源的那部分不再重复出现。
+ */
+export function listAllSources(): ResolvedSource[] {
+  const file = readSources();
+  const creds = readCredentials();
+  const named = file.sources.map((s) => materialize(s, creds));
+
+  // 实名源的 (baseUrl, key) 指纹集合，用于去重
+  const known = new Set(named.map((s) => `${s.baseUrl}\u0000${s.apiKey}`));
+  const anon: ResolvedSource[] = [];
+  for (const m of collectModelsFromAllTargets()) {
+    const s = deriveSourceFromModel(m);
+    if (!s) continue;
+    const fp = `${s.baseUrl}\u0000${s.apiKeyInline ?? ''}`;
+    if (known.has(fp)) continue;
+    known.add(fp);
+    anon.push(materialize(s, creds));
+  }
+  // 匿名源按 id 排序，保证界面顺序稳定
+  anon.sort((a, b) => a.id.localeCompare(b.id));
+  return [...named, ...anon];
+}
+
+/** 按 id 找源（含匿名源） */
+export function findSource(id: string): ResolvedSource | null {
+  return listAllSources().find((s) => s.id === id) ?? null;
+}
+
+/**
+ * 收集所有 target 的 profiles 里的模型条目（供匿名源推导）。
+ *
+ * 这里刻意读**磁盘上的 profile 文件**而不是某个 target 的当前配置：
+ * 匿名源要覆盖用户所有已配置的上游，而不只是当前生效的那个。
+ */
+function collectModelsFromAllTargets(): ModelEntry[] {
+  const out: ModelEntry[] = [];
+  const root = path.join(wbSwitchHome(), 'targets');
+  if (!exists(root)) return out;
+  let dirs: fs.Dirent[];
+  try {
+    dirs = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue;
+    const pdir = path.join(root, d.name, 'profiles');
+    let files: string[];
+    try {
+      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const prof = readJson<{ models?: ModelEntry[] }>(path.join(pdir, f));
+        if (Array.isArray(prof.models)) out.push(...prof.models);
+      } catch {
+        /* 跳过损坏的源文件 */
+      }
+    }
+  }
+  return out;
+}
+
+// ─────────────────────────── 增删改 ───────────────────────────
+
+export interface UpsertSourceInput {
+  /** 指定 id（新建时可省略，自动生成） */
+  id?: string;
+  label?: string;
+  baseUrl: string;
+  /** 明文 Key；给了就写入凭据库 */
+  apiKey?: string;
+  preferredProtocol?: WireProtocol;
+}
+
+/**
+ * 新建或更新实名源。
+ *
+ * 用 baseUrl+key 判重：同一组合若已存在（哪怕 id 不同）直接复用，避免重复建。
+ */
+export function upsertSource(input: UpsertSourceInput): Source {
+  const baseUrl = normalizeBaseUrl(input.baseUrl);
+  if (!baseUrl) throw new ProfileError('源地址不能为空。');
+  const data = readSources();
+  const creds = readCredentials();
+  const apiKey = input.apiKey ?? '';
+
+  // 1) 指定了 id → 按 id 更新
+  if (input.id) {
+    const idx = data.sources.findIndex((s) => s.id === input.id);
+    if (idx < 0) throw new ProfileError(`源不存在：${input.id}`);
+    const prev = data.sources[idx]!;
+    const next: Source = {
+      ...prev,
+      baseUrl,
+      label: input.label?.trim() || prev.label,
+      ...(input.preferredProtocol ? { preferredProtocol: input.preferredProtocol } : {}),
+    };
+    if (apiKey) {
+      const ref = prev.apiKeyRef ?? `src-${prev.id}`;
+      creds.keys[ref] = apiKey;
+      next.apiKeyRef = ref;
+      delete next.apiKeyInline;
+    }
+    data.sources[idx] = next;
+    writeCredentials(creds);
+    writeSources(data);
+    return next;
+  }
+
+  // 2) 未指定 id → 按 baseUrl+key 判重，命中则复用
+  const dup = data.sources.find((s) => {
+    const solved = materialize(s, creds);
+    return solved.baseUrl === baseUrl && solved.apiKey === apiKey;
+  });
+  if (dup) {
+    if (input.label?.trim() && input.label.trim() !== dup.label) {
+      dup.label = input.label.trim();
+      writeSources(data);
+    }
+    return dup;
+  }
+
+  // 3) 新建
+  const id = makeSourceId(baseUrl, data.sources.map((s) => s.id));
+  const ref = `src-${id}`;
+  const next: Source = {
+    id,
+    label: input.label?.trim() || defaultLabel(baseUrl),
+    baseUrl,
+    protocolSupport: [],
+    createdAt: new Date().toISOString(),
+    ...(apiKey ? { apiKeyRef: ref } : {}),
+    ...(input.preferredProtocol ? { preferredProtocol: input.preferredProtocol } : {}),
+  };
+  if (apiKey) creds.keys[ref] = apiKey;
+  data.sources.push(next);
+  writeCredentials(creds);
+  writeSources(data);
+  return next;
+}
+
+/**
+ * 删除实名源。
+ *
+ * 若还有模型条目引用它（通过 sourceId），拒绝删除并指出引用数——
+ * 直接删会让那些模型变成无源可依，比报错糟糕得多。
+ */
+export function removeSource(id: string): { removed: Source; unlinked: number } {
+  const data = readSources();
+  const idx = data.sources.findIndex((s) => s.id === id);
+  if (idx < 0) throw new ProfileError(`源不存在：${id}`);
+  const target = data.sources[idx]!;
+
+  const refs = countModelRefs(id);
+  if (refs > 0) {
+    throw new ProfileError(
+      `源「${target.label}」还有 ${refs} 个模型在引用，无法删除。`,
+      '请先把这些模型改到其它源（或删除模型），再删这个源。',
+    );
+  }
+
+  data.sources.splice(idx, 1);
+  writeSources(data);
+  // 凭据随之清理，避免残留明文
+  if (target.apiKeyRef) {
+    const creds = readCredentials();
+    delete creds.keys[target.apiKeyRef];
+    writeCredentials(creds);
+  }
+  return { removed: target, unlinked: 0 };
+}
+
+/** 统计有多少模型条目通过 sourceId 引用该源 */
+function countModelRefs(sourceId: string): number {
+  return collectModelsFromAllTargets().filter((m) => m.sourceId === sourceId).length;
+}
+
+/** 设置/清除用户强制协议 */
+export function setPreferredProtocol(id: string, protocol: WireProtocol | null): Source {
+  const data = readSources();
+  const s = data.sources.find((x) => x.id === id);
+  if (!s) throw new ProfileError(`源不存在：${id}`);
+  if (protocol) s.preferredProtocol = protocol;
+  else delete s.preferredProtocol;
+  writeSources(data);
+  return s;
+}
+
+/** 生成一个未占用的稳定 id（从 host 推导，撞名加数字后缀） */
+function makeSourceId(baseUrl: string, taken: string[]): string {
+  let host = '';
+  try {
+    host = new URL(baseUrl).host;
+  } catch {
+    host = 'source';
+  }
+  const base = host
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'source';
+  if (!taken.includes(base)) return base;
+  for (let i = 2; i < 1000; i++) {
+    const cand = `${base}-${i}`;
+    if (!taken.includes(cand)) return cand;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+function defaultLabel(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return baseUrl;
+  }
+}
+
+/** 概览统计（界面顶部展示用） */
+export function sourceSummary(): {
+  total: number;
+  named: number;
+  anonymous: number;
+  /** 每个协议支持多少个源 */
+  byProtocol: Record<WireProtocol, number>;
+} {
+  const all = listAllSources();
+  const byProtocol: Record<WireProtocol, number> = { chat: 0, responses: 0, anthropic: 0, gemini: 0 };
+  for (const s of all) {
+    const protocols = effectiveProtocols(s);
+    for (const p of protocols) byProtocol[p]++;
+  }
+  return {
+    total: all.length,
+    named: all.filter((s) => !s.anonymous).length,
+    anonymous: all.filter((s) => s.anonymous).length,
+    byProtocol,
+  };
+}
+
+/**
+ * 某个源「有效支持的协议」——供上层选用。
+ *
+ * 优先级：preferredProtocol（用户强制）> observed/declared 标记 > sniffed 标记。
+ * 未标记任何协议时返回空数组（调用方据此判定「未知」，可触发嗅探或按 chat 兜底）。
+ */
+export function effectiveProtocols(s: Source): WireProtocol[] {
+  if (s.preferredProtocol) return [s.preferredProtocol];
+  const marks = Array.isArray(s.protocolSupport) ? s.protocolSupport : [];
+  if (!marks.length) return [];
+  // observed / declared 优先于 sniffed
+  const strong = marks.filter((m) => m.source !== 'sniffed');
+  const pool = strong.length ? strong : marks;
+  // 按标记里出现顺序去重（协议偏好序）
+  const out: WireProtocol[] = [];
+  for (const m of pool) {
+    if (!out.includes(m.protocol)) out.push(m.protocol);
+  }
+  return out;
+}
+
+/** 该源是否支持某协议（含「未知」语义：无任何标记时返回 undefined） */
+export function supportsProtocol(s: Source, p: WireProtocol): boolean | undefined {
+  const eff = effectiveProtocols(s);
+  if (!eff.length) return undefined;
+  return eff.includes(p);
+}
+
+/** 兜底导入时用：确保凭据库存在且可写（初始化检查） */
+export function ensureSourcesDir(): void {
+  fs.mkdirSync(path.dirname(sourcesFile()), { recursive: true });
+}
+
+/** 校验 baseUrl 是否像样（给 CLI 用） */
+export function assertBaseUrlUsable(url: string): void {
+  const u = normalizeBaseUrl(url);
+  if (!u) throw new ConfigError('源地址不能为空。');
+  if (!/^https?:\/\//i.test(u)) {
+    throw new ConfigError(`源地址必须以 http:// 或 https:// 开头：${url}`);
+  }
+}

@@ -111,6 +111,31 @@ export function gatewayDataDir(): string {
   return path.join(wbSwitchHome(), 'gateway');
 }
 
+/**
+ * 源管理层数据目录（跨 target 共享）。
+ *
+ * 为什么跨 target：接入源（地址 + Key）与客户端无关，Codex 和 WorkBuddy
+ * 可以引用同一个上游，没必要各存一份 Key。
+ */
+export function sourcesDataDir(): string {
+  return path.join(wbSwitchHome(), 'sources');
+}
+
+/** 源清单文件 */
+export function sourcesFile(): string {
+  return path.join(sourcesDataDir(), 'sources.json');
+}
+
+/** 凭据库文件（与源清单分离，便于单独加密/迁移） */
+export function credentialsFile(): string {
+  return path.join(sourcesDataDir(), 'credentials.json');
+}
+
+/** 转换规则表文件（跨 target 共享，规则与客户端无关） */
+export function translateRulesFile(): string {
+  return path.join(wbSwitchHome(), 'translate', 'rules.json');
+}
+
 /** 源快照目录 */
 export function profilesDir(root = resolveConfigRoot()): string {
   return path.join(dataDir(root), 'profiles');

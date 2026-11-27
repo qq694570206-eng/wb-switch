@@ -1,0 +1,214 @@
+/**
+ * 分层边界测试（源管理层 + 转换层）。
+ *
+ * 这不是「行为测试」，而是**架构约束测试**：把几个不能破坏的边界写成断言，
+ * 防止后续改动悄悄把层次搅在一起。比写在文档里可靠得多。
+ *
+ * 钉死的边界：
+ *   1. 转换层（translate/）不得 import 模型组（combo/routes/appender/sequence）
+ *   2. 源管理层（sources/store、sources/types）不得 import 模型组与网关
+ *   3. 模型组层不得 import 转换层（它不该感知协议）
+ *   4. 旧数据（无协议标记）必须判为 native 放行 —— 零行为变更的命门
+ *   5. 有协议的源 + 不匹配 + 无规则 → blocked（而不是静默直试）
+ *   6. 规则 scope 的优先级与显式禁用
+ *
+ * 用法：node tests/layers.mjs
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.join(HERE, '..', 'src');
+
+let pass = 0;
+const fails = [];
+function ok(label, cond, detail = '') {
+  if (cond) {
+    pass++;
+    return;
+  }
+  fails.push(detail ? `${label}\n    ${detail}` : label);
+}
+
+// ─────────── 1. 静态依赖检查（读源码，不执行）───────────
+function importsOf(relPath) {
+  const text = fs.readFileSync(path.join(SRC, relPath), 'utf8');
+  const out = [];
+  const re = /(?:import|export)[\s\S]*?from\s+['"]([^'"]+)['"]/g;
+  let m;
+  while ((m = re.exec(text))) out.push(m[1]);
+  return out;
+}
+
+const MODEL_GROUP = ['combo.js', 'appender.js', 'gateway/routes.js', 'gateway/sequence.js', 'switcher.js'];
+
+for (const f of ['translate/rules.ts']) {
+  const imps = importsOf(f);
+  const bad = imps.filter((i) => MODEL_GROUP.some((g) => i.endsWith(g)));
+  ok(`转换层 ${f} 不 import 模型组`, bad.length === 0, `违规：${bad.join(', ')}`);
+}
+
+for (const f of ['sources/store.ts', 'sources/types.ts']) {
+  const imps = importsOf(f);
+  const bad = imps.filter((i) => MODEL_GROUP.some((g) => i.endsWith(g)) || i.includes('gateway/server'));
+  ok(`源管理层 ${f} 不 import 模型组/网关服务`, bad.length === 0, `违规：${bad.join(', ')}`);
+}
+
+for (const f of ['combo.ts', 'appender.ts', 'gateway/routes.ts']) {
+  const imps = importsOf(f);
+  const bad = imps.filter((i) => i.includes('translate/') || i.includes('sources/select') || i.includes('sources/sniff'));
+  ok(`模型组 ${f} 不 import 转换层/选源（不该感知协议）`, bad.length === 0, `违规：${bad.join(', ')}`);
+}
+
+// 模型组允许 import sources/store（只做数据解析），但不许 import 决策模块
+{
+  const imps = importsOf('gateway/routes.ts');
+  const usesStore = imps.some((i) => i.includes('sources/store'));
+  ok('模型组只通过 sources/store 取数据（不做协议决策）', usesStore, '未使用 store');
+}
+
+// ─────────── 2. 运行时行为 ───────────
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-layers-'));
+const HOME = path.join(TMP, 'home');
+const WB = path.join(TMP, 'wb');
+process.env.WB_SWITCH_HOME = HOME;
+process.env.WB_CONFIG_DIR = WB;
+fs.mkdirSync(WB, { recursive: true });
+fs.mkdirSync(path.join(HOME, 'targets', 'workbuddy', 'profiles'), { recursive: true });
+fs.writeFileSync(path.join(WB, 'models.json'), '[]\n');
+
+const store = await import(path.join(HERE, '..', 'dist', 'sources', 'store.js'));
+const select = await import(path.join(HERE, '..', 'dist', 'sources', 'select.js'));
+const rules = await import(path.join(HERE, '..', 'dist', 'translate', 'rules.js'));
+
+try {
+  // ── 3. 旧数据兼容：无任何协议标记 → native 放行 ──
+  {
+    // 造一个老式 profile（只有 url/apiKey，没有 sourceId、没有任何协议标记）
+    fs.writeFileSync(
+      path.join(HOME, 'targets', 'workbuddy', 'profiles', 'legacy.json'),
+      JSON.stringify({
+        name: 'legacy',
+        models: [
+          { id: 'old-model', url: 'https://legacy.example.com/v1/chat/completions', apiKey: 'sk-old' },
+          { id: 'old-model-2', url: 'https://legacy.example.com/v1/chat/completions', apiKey: 'sk-old' },
+        ],
+      }),
+    );
+    const all = store.listAllSources();
+    const legacy = all.find((s) => s.baseUrl === 'https://legacy.example.com/v1');
+    ok('旧数据能推导出匿名源', Boolean(legacy), JSON.stringify(all.map((s) => s.baseUrl)));
+    ok('同一 url+key 的多个模型归并成一个源', all.filter((s) => s.baseUrl === 'https://legacy.example.com/v1').length === 1);
+    ok('匿名源标记 derived', legacy?.anonymous === true);
+
+    const v = select.judgeSource(legacy, 'responses');
+    ok('旧源（无标记）+ responses → native 放行（零行为变更命门）', v.mode === 'native', JSON.stringify(v));
+    ok('旧源判定理由是「未标记协议」', v.reason.includes('未标记'), v.reason);
+  }
+
+  // ── 4. 有标记且不匹配、无规则 → blocked ──
+  {
+    const src = store.upsertSource({
+      id: undefined,
+      baseUrl: 'https://chatonly.example.com/v1',
+      apiKey: 'sk-c',
+      label: 'chat-only',
+    });
+    // 手动写一个只有 chat 的标记
+    const data = store.readSources();
+    const rec = data.sources.find((s) => s.id === src.id);
+    rec.protocolSupport = [{ protocol: 'chat', source: 'sniffed', at: new Date().toISOString() }];
+    store.writeSources(data);
+
+    const s = store.findSource(src.id);
+    // responses→chat 是内置规则，所以应为 convertible
+    const v1 = select.judgeSource(s, 'responses');
+    ok('chat-only 源 + responses → convertible（内置规则）', v1.mode === 'convertible', JSON.stringify(v1));
+    ok('convertible 时 upstreamProtocol 是 chat', v1.upstreamProtocol === 'chat', JSON.stringify(v1));
+
+    // anthropic 没有内置规则 → blocked
+    const v2 = select.judgeSource(s, 'anthropic');
+    ok('chat-only 源 + anthropic → blocked（无规则）', v2.mode === 'blocked', JSON.stringify(v2));
+
+    // strict 模式：即使有内置规则也不许转
+    const v3 = select.judgeSource(s, 'responses', { strict: true });
+    ok('strict 模式下 convertible 变 blocked', v3.mode === 'blocked', JSON.stringify(v3));
+  }
+
+  // ── 5. 规则：来源优先级与显式禁用 ──
+  {
+    const style = rules.readRules();
+    ok('内置规则可读', style.rules.some((r) => r.id === 'builtin-responses-chat'));
+
+    const src = store.upsertSource({ baseUrl: 'https://r1.example.com/v1', apiKey: 'k1' });
+    const data = store.readSources();
+    const rec = data.sources.find((s) => s.id === src.id);
+    rec.protocolSupport = [{ protocol: 'chat', source: 'sniffed', at: new Date().toISOString() }];
+    store.writeSources(data);
+
+    // 全局允许 chat→anthropic
+    rules.upsertRule({ id: 'g-chat-anth', from: 'chat', to: 'anthropic', scope: { kind: 'global' }, enabled: true });
+    const r1 = rules.readRules();
+    ok('全局规则生效', rules.canTranslate(r1, 'chat', 'anthropic') === true);
+
+    // 该源显式禁用
+    rules.upsertRule({ id: 's-deny', from: 'chat', to: 'anthropic', scope: { kind: 'source', sourceId: src.id }, enabled: false });
+    const r2 = rules.readRules();
+    ok('源级禁用覆盖全局允许', rules.canTranslate(r2, 'chat', 'anthropic', src.id) === false);
+    ok('其它源仍受全局规则允许', rules.canTranslate(r2, 'chat', 'anthropic', 'other-id') === true);
+
+    // 内置规则不能删，但能禁用
+    let threw = false;
+    try {
+      rules.removeRule('builtin-responses-chat');
+    } catch {
+      threw = true;
+    }
+    ok('内置规则禁止删除', threw);
+    rules.setRuleEnabled('builtin-responses-chat', false);
+    const r3 = rules.readRules();
+    ok('内置规则可禁用', rules.canTranslate(r3, 'responses', 'chat') === false);
+    rules.setRuleEnabled('builtin-responses-chat', true);
+  }
+
+  // ── 6. 凭据分离：源实体不存明文 ──
+  {
+    const src = store.upsertSource({ baseUrl: 'https://secret.example.com/v1', apiKey: 'sk-super-secret' });
+    const file = JSON.parse(fs.readFileSync(path.join(HOME, 'sources', 'sources.json'), 'utf8'));
+    const rec = file.sources.find((s) => s.id === src.id);
+    ok('sources.json 里不出现明文 Key', !JSON.stringify(file).includes('sk-super-secret'), '明文泄露');
+    ok('源实体用 apiKeyRef 指向凭据库', typeof rec.apiKeyRef === 'string' && rec.apiKeyRef.length > 0);
+    const solved = store.materialize(rec);
+    ok('凭据库能解出正确 Key', solved.apiKey === 'sk-super-secret', solved.apiKey);
+  }
+
+  // ── 7. 有引用的源拒绝删除 ──
+  {
+    const src = store.upsertSource({ baseUrl: 'https://used.example.com/v1', apiKey: 'k2' });
+    fs.writeFileSync(
+      path.join(HOME, 'targets', 'workbuddy', 'profiles', 'uses-src.json'),
+      JSON.stringify({
+        name: 'uses-src',
+        models: [{ id: 'm1', sourceId: src.id, url: 'https://used.example.com/v1/chat/completions', apiKey: 'k2' }],
+      }),
+    );
+    let msg = '';
+    try {
+      store.removeSource(src.id);
+    } catch (err) {
+      msg = err.message;
+    }
+    ok('被引用的源拒绝删除', msg.includes('引用'), msg);
+  }
+} finally {
+  fs.rmSync(TMP, { recursive: true, force: true });
+}
+
+if (fails.length) {
+  console.error(fails.map((f) => `✗ ${f}`).join('\n'));
+  process.exitCode = 1;
+}
+console.log(`layers: ${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);

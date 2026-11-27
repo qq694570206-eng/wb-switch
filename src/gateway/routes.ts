@@ -29,6 +29,8 @@ import { ConfigError, UsageError } from '../errors.js';
 import { exists, readJson, stringifyJson, writeFileAtomic, ensureDir } from '../fsutil.js';
 import { dataDir, gatewayDataDir, getActiveTargetId, targetsDataRoot } from '../paths.js';
 import { loadProfile, loadProfileInTarget, listProfileNames, findProfileEverywhere } from '../profiles.js';
+import { findSource, effectiveProtocols } from '../sources/store.js';
+import type { WireProtocol } from '../sources/types.js';
 import { maskKey, hostOf } from '../config.js';
 import { gatewayEntry } from './link.js';
 
@@ -58,6 +60,13 @@ export interface RouteBackend {
    * 带上 target 后网关可精确解析。
    */
   target?: string;
+  /**
+   * 引用源管理层的源 id（**新版引用方式**）。
+   *
+   * 给了它就用源管理层解析地址与凭据，profile/model 退化为展示标签。
+   * 没给则沿用旧的 profile/model 引用 —— 旧数据零改动即可运行。
+   */
+  sourceId?: string;
   /** 引用的源（profile）名称 */
   profile: string;
   /** 该源内的模型 id */
@@ -314,19 +323,47 @@ export interface ResolvedBackend {
   model: string;
   url: string;
   apiKey: string;
-  /** 解析失败原因（url/密钥缺失等） */
+  /** 解析失败原因（url/密钥缺失、协议不可用等） */
   error?: string;
+  /**
+   * 该后端引用源的协议能力清单。
+   * 空数组 = 未标记（旧数据），转发时按客户端协议直试（零行为变更）。
+   * 非空 = 已标记，由转发路径据此判断能否直连/转换。
+   */
+  sourceProtocols?: WireProtocol[];
+  /** 命中的源 id（有 sourceId 时才有） */
+  sourceId?: string;
 }
 
 export function resolveBackends(
   root: string,
   backends: RouteBackend[],
-  _options: { kind?: 'chat' | 'image' } = {},
+  _options: { kind?: 'chat' | 'image'; /** 客户端所需协议（用于选源判定） */ need?: WireProtocol } = {},
 ): ResolvedBackend[] {
   // 注意：这里始终返回源里保存的 chat url；图片端点推导统一由
   // server.forwardOnce 按 imagesMode 处理（避免双重推导）。
   return backends.map(b => {
     try {
+      // ── 优先走源管理层：backend 带 sourceId 时，通过 sourceId 取地址与凭据 ──
+      // 注意：这里只做**数据解析**（拿到 url/key + 该源的协议能力清单），
+      // 协议**决策**（是否可用、要不要转换）留给转发路径，由 translate 层裁决。
+      // 这样模型组层仍然不感知协议语义，只多带了一个 supported 清单。
+      if (b.sourceId) {
+        const src = findSource(b.sourceId);
+        if (!src) {
+          return { profile: b.profile, model: b.model, url: '', apiKey: '', sourceId: b.sourceId, error: `源 ${b.sourceId} 不存在` };
+        }
+        return {
+          profile: b.profile || src.label,
+          model: b.model,
+          url: src.chatUrl,
+          apiKey: src.apiKey,
+          sourceId: b.sourceId,
+          sourceProtocols: effectiveProtocols(src),
+        };
+      }
+
+      // ── 兼容路径：沿用 profile/model 引用（旧数据，行为不变） ──
       // backend.target 存在 → 精确解析该 target 的源，不跨 target 兜底。
       // 两个 target 都有同名源时，这才能明确取到正确那一份。
       const profile = b.target
