@@ -72,6 +72,7 @@ import {
 } from '../combo.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { applyProfileToTarget } from '../targets/apply.js';
+import { gatewayBase, gatewayChatUrl } from '../gateway/link.js';
 import { readCurrentModelsFor, isProfileInSync, findProfileBySelectedModel } from '../targets/sync.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
 import { addRoute, readRoutes, removeRoute, validateAlias, writeRoutes, ensureRoutesForModels, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
@@ -1012,7 +1013,7 @@ export async function startProtocolProxy(proxyUrl?: string): Promise<{
 
   return {
     port,
-    proxyBaseUrl: `http://127.0.0.1:${port}/v1/chat/completions`,
+    proxyBaseUrl: gatewayChatUrl(port),
     needsProxy,
   };
 }
@@ -1372,7 +1373,7 @@ async function fetchSeqStats(port: number): Promise<RawSeqStats | null> {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1200);
-    const res = await fetch(`http://127.0.0.1:${port}/wb-gateway/stats`, { signal: ctrl.signal });
+    const res = await fetch(`${gatewayBase(port)}/wb-gateway/stats`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!res.ok) return null;
     const body = (await res.json()) as { sequence?: RawSeqStats };
@@ -1558,7 +1559,7 @@ export async function resetSequenceState(): Promise<{ via: 'gateway' | 'file' | 
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 1500);
-      const res = await fetch(`http://127.0.0.1:${port}/wb-gateway/sequence/reset`, {
+      const res = await fetch(`${gatewayBase(port)}/wb-gateway/sequence/reset`, {
         method: 'POST',
         signal: ctrl.signal,
       });
@@ -1763,7 +1764,7 @@ function resolveImageInputPath(input: string): string {
 }
 
 async function callImageEndpoint(port: number, endpoint: string, payload: Record<string, unknown>): Promise<ImageGenResult> {
-  const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+  const res = await fetch(`${gatewayBase(port)}${endpoint}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),

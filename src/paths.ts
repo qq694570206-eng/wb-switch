@@ -59,7 +59,12 @@ export function resolveConfigRoot(): string {
   return path.join(os.homedir(), '.workbuddy');
 }
 
-/** 展开路径中的 ~ 与 %VAR% */
+/**
+ * 展开路径中的 ~ 与 %VAR% / ${VAR}
+ *
+ * 历史上有两份实现：paths.expandHome 只支持 %VAR%，targets/types.expandPath
+ * 额外支持 ${VAR}。同一路径在两侧可能解析出不同结果——合并到这里，两个都支持。
+ */
 export function expandHome(input: string): string {
   let p = input;
   if (p === '~') return os.homedir();
@@ -68,7 +73,19 @@ export function expandHome(input: string): string {
   }
   // Windows 的 %USERPROFILE% 形式（bash 下不会被展开，这里补上）
   p = p.replace(/%([^%]+)%/g, (_m, name: string) => process.env[name] ?? `%${name}%`);
+  // POSIX 的 ${VAR} 形式
+  p = p.replace(/\$\{([^}]+)\}/g, (_m, name: string) => process.env[name] ?? '');
   return p;
+}
+
+/**
+ * 从命令行 --config-dir 参数解析配置根。
+ *
+ * 全库 14 处都写着同一行 `args.configDir ? path.resolve(args.configDir) : resolveConfigRoot()`，
+ * 抽出来集中，未来改优先级只改一处。
+ */
+export function resolveRootArg(configDir?: string): string {
+  return configDir ? path.resolve(configDir) : resolveConfigRoot();
 }
 
 /** 受管的模型配置文件（WorkBuddy 的 models.json；其它 target 见各自适配器） */

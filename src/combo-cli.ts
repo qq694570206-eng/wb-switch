@@ -30,7 +30,7 @@ import { appendProfile, useCombo, type ConflictPolicy } from './appender.js';
 import { probeModel, updateHealth } from './gateway/probe.js';
 import { loadProfile } from './profiles.js';
 import type { Args } from './gateway/cli-bridge.js';
-import { resolveConfigRoot } from './paths.js';
+import { resolveRootArg } from './paths.js';
 
 const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
 const str = (a: Args, k: string): string | undefined => {
@@ -68,7 +68,7 @@ export function parseMembersFromArgs(args: Args, comboName?: string): ComboMembe
 
 export function cmdCombo(args: Args): number | Promise<number> {
   const sub = args.positional[1];
-  const root = args.configDir ? path.resolve(args.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(args.configDir);
 
   switch (sub) {
     case 'create':
@@ -359,7 +359,7 @@ export function cmdAppend(args: Args): number {
     fail('用法：wb-switch append <源名...> [--on-conflict error|skip|suffix]');
     return 2;
   }
-  const root = args.configDir ? path.resolve(args.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(args.configDir);
   const policyRaw = str(args, 'on-conflict') ?? str(args, 'conflict');
   const policy: ConflictPolicy = policyRaw === 'skip' || policyRaw === 'suffix' ? policyRaw : 'error';
   if (policyRaw && !['error', 'skip', 'suffix'].includes(policyRaw)) {

@@ -6,22 +6,23 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { ModelEntry } from '../types.js';
 import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
-import { expandPath, writeFileAtomicSafe } from './types.js';
 import { assertDirReady } from './ready.js';
 import { modelsEqual } from '../config.js';
+import { writeFileAtomic } from '../fsutil.js';
+import { resolveConfigRoot } from '../paths.js';
 
-/** WorkBuddy 配置根目录（可用环境变量覆盖，兼容旧行为） */
+/**
+ * WorkBuddy 配置根目录。
+ *
+ * 直接复用 paths.resolveConfigRoot：两者环境变量优先级（WB_CONFIG_DIR >
+ * WORKBUDDY_HOME > WORKBUDDY_CONFIG_DIR > ~/.workbuddy）逐字相同，
+ * 历史上这里是第二份同义实现，容易一处改了另一处没改。
+ */
 export function workbuddyRoot(): string {
-  const fromEnv =
-    process.env.WB_CONFIG_DIR?.trim() ||
-    process.env.WORKBUDDY_HOME?.trim() ||
-    process.env.WORKBUDDY_CONFIG_DIR?.trim();
-  if (fromEnv) return path.resolve(expandPath(fromEnv));
-  return path.join(os.homedir(), '.workbuddy');
+  return resolveConfigRoot();
 }
 
 export class WorkBuddyTarget implements TargetAdapter {
@@ -108,7 +109,7 @@ export class WorkBuddyTarget implements TargetAdapter {
       notes.push(`追加 ${added} 个模型（共 ${out.length} 个）`);
     }
 
-    writeFileAtomicSafe(file, JSON.stringify(out, null, 2) + '\n');
+    writeFileAtomic(file, JSON.stringify(out, null, 2) + '\n');
     return { file, modelCount: out.length, notes };
   }
 

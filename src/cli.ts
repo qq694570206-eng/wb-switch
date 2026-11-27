@@ -20,7 +20,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { ConfigError, ExitCode, ProfileError, UsageError, WbError, describeError } from './errors.js';
 import type { ModelEntry, Profile } from './types.js';
-import { backupsDir, dataDir, modelsFile, profilesDir, resolveConfigRoot, setActiveTarget, getActiveTargetId, wbSwitchHome } from './paths.js';
+import { backupsDir, dataDir, modelsFile, profilesDir, resolveConfigRoot, resolveRootArg, setActiveTarget, getActiveTargetId, wbSwitchHome } from './paths.js';
 import { ensureMigration } from './migration.js';
 import {
   createTargets,
@@ -348,7 +348,7 @@ function printVersion(): void {
 // ─────────────────────────── 公共辅助 ───────────────────────────
 
 function root(a: Args): string {
-  return a.configDir ? path.resolve(a.configDir) : resolveConfigRoot();
+  return resolveRootArg(a.configDir);
 }
 
 function requireRoot(a: Args): string {
@@ -386,7 +386,7 @@ function initTarget(a: Args): string {
   // 迁移旧数据（只对 workbuddy 有意义；其它 target 无旧数据）
   if (id === 'workbuddy') {
     try {
-      const rep = ensureMigration(a.configDir ? path.resolve(a.configDir) : resolveConfigRoot());
+      const rep = ensureMigration(resolveRootArg(a.configDir));
       if (rep.migrated && !has(a, 'json')) {
         process.stderr.write(
           `  ${c.gray('已迁移旧数据到')} ${rep.to}${c.gray('：')}${rep.items.join('、')}\n`,
@@ -1854,7 +1854,7 @@ function cmdImportCcSwitch(a: Args): number {
 }
 
 function cmdDoctor(a: Args): number {
-  const r = a.configDir ? path.resolve(a.configDir) : resolveConfigRoot();
+  const r = resolveRootArg(a.configDir);
   const checks: DoctorCheck[] = [];
   const push = (name: string, level: CheckLevel, detail: string) =>
     checks.push({ name, level, detail });
@@ -2140,7 +2140,7 @@ async function main(argv: string[]): Promise<number> {
 }
 
 function a2root(a: Args): string {
-  return a.configDir ? path.resolve(a.configDir) : resolveConfigRoot();
+  return resolveRootArg(a.configDir);
 }
 
 function handleError(err: unknown, verbose: boolean): number {

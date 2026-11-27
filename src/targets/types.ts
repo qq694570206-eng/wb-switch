@@ -13,9 +13,6 @@
  * 不关心目标工具的具体格式（JSON 数组 / TOML / env 变量…）。
  */
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import type { ModelEntry } from '../types.js';
 export type { ModelEntry };
 
@@ -28,9 +25,9 @@ export interface TargetInfo {
   /** 配置文件路径 */
   configPath: string;
   /** 配置文件格式 */
-  format: 'json-array' | 'toml' | 'json-env';
+  format: 'json-array' | 'toml';
   /** 该工具使用的协议 */
-  protocol: 'chat' | 'responses';
+  protocol: 'chat' | 'responses' | 'anthropic';
   /** 是否检测到已安装 */
   installed: boolean;
   /** 简短说明 */
@@ -110,35 +107,4 @@ export interface TargetAdapter {
 
   /** 补充信息（界面展示用） */
   describe(): TargetInfo;
-}
-
-/** 展开 ~ 与环境变量 */
-export function expandPath(input: string): string {
-  let p = input;
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/') || p.startsWith('~\\')) p = path.join(os.homedir(), p.slice(2));
-  p = p.replace(/%([^%]+)%/g, (_m, name: string) => process.env[name] ?? `%${name}%`);
-  p = p.replace(/\$\{([^}]+)\}/g, (_m, name: string) => process.env[name] ?? '');
-  return p;
-}
-
-/** 读取 JSON 文件（容错） */
-export function readJsonFile<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
-  try {
-    const text = fs.readFileSync(file, 'utf8').trim();
-    if (!text) return null;
-    return JSON.parse(text) as T;
-  } catch {
-    return null;
-  }
-}
-
-/** 原子写文件 */
-export function writeFileAtomicSafe(file: string, content: string): void {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, file);
 }

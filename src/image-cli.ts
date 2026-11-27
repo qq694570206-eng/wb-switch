@@ -21,11 +21,12 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { c, fail, heading, ok, warn } from './ui.js';
 import { addRoute, readRoutes, removeRoute, routesFile, validateAlias, type RouteBackend } from './gateway/routes.js';
+import { gatewayBase } from './gateway/link.js';
 import { getDaemonStatus, startDaemon, pingGateway } from './gateway/daemon.js';
 import { loadProfile, listProfileNames, saveProfile } from './profiles.js';
 import { probeModel, updateHealth } from './gateway/probe.js';
 import type { Args } from './gateway/cli-bridge.js';
-import { resolveConfigRoot } from './paths.js';
+import { resolveRootArg } from './paths.js';
 
 const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
 const str = (a: Args, k: string): string | undefined => {
@@ -47,7 +48,7 @@ function jsonOut(value: unknown): void {
 
 export async function cmdImage(args: Args): Promise<number> {
   const sub = args.positional[1];
-  const root = args.configDir ? path.resolve(args.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(args.configDir);
 
   switch (sub) {
     case 'list':
@@ -310,7 +311,7 @@ async function callImages(
   const port = await ensureGateway(root);
   if (!port) return { error: '网关无法启动（wb-switch gateway status 排查）' };
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
+    const res = await fetch(`${gatewayBase(port)}/v1/images/generations`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: alias, ...payload }),
@@ -403,7 +404,7 @@ async function cmdEdit(args: Args, root: string): Promise<number> {
     return 1;
   }
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/v1/images/edits`, {
+    const res = await fetch(`${gatewayBase(port)}/v1/images/edits`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: alias, ...payload }),

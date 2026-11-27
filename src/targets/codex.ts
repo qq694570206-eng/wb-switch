@@ -24,7 +24,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ModelEntry } from '../types.js';
 import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
-import { expandPath, writeFileAtomicSafe } from './types.js';
+import { writeFileAtomic } from '../fsutil.js';
+import { expandHome } from '../paths.js';
 import { assertDirReady } from './ready.js';
 import { gatewayBaseV1 } from '../gateway/link.js';
 import { readTopLevel, setTopLevel, setTable } from '../toml.js';
@@ -32,7 +33,7 @@ import { readTopLevel, setTopLevel, setTable } from '../toml.js';
 /** Codex 配置根（$CODEX_HOME 优先） */
 export function codexHome(): string {
   const fromEnv = process.env.CODEX_HOME?.trim();
-  if (fromEnv) return path.resolve(expandPath(fromEnv));
+  if (fromEnv) return path.resolve(expandHome(fromEnv));
   return path.join(os.homedir(), '.codex');
 }
 
@@ -151,7 +152,7 @@ export class CodexTarget implements TargetAdapter {
     text = setTopLevel(text, 'model_catalog_json', catalog);
     notes.push(`模型目录 ${models.length} 个`);
 
-    writeFileAtomicSafe(file, text);
+    writeFileAtomic(file, text);
     notes.push(`默认模型 ${primary.id}`);
 
     // 3) 为每个模型生成 profile（多模型切换）
@@ -170,7 +171,7 @@ export class CodexTarget implements TargetAdapter {
         `experimental_bearer_token = "wb-switch-local"`,
         '',
       ].join('\n');
-      writeFileAtomicSafe(pFile, pBody);
+      writeFileAtomic(pFile, pBody);
       written.push(path.basename(pFile, '.config.toml'));
     }
     if (written.length > 1) {
@@ -193,7 +194,7 @@ export class CodexTarget implements TargetAdapter {
   private writeCatalog(models: ModelEntry[]): string {
     const file = this.catalogPath();
     const body = { models: models.map((m) => buildCatalogEntry(m)) };
-    writeFileAtomicSafe(file, `${JSON.stringify(body, null, 2)}\n`);
+    writeFileAtomic(file, `${JSON.stringify(body, null, 2)}\n`);
     return file;
   }
 
@@ -229,7 +230,13 @@ function extractProviderValue(text: string, providerId: string, key: string): st
   return '';
 }
 
-/** Codex profile 文件名安全化（不能带路径分隔符） */
+/**
+ * Codex profile 文件名安全化（不能带路径分隔符）。
+ *
+ * **故意不并入 paths.safeFileName**：这个名字必须与 `codex --profile <名称>`
+ * 严格对应，且空格转 `-` 而非 `_`。更关键的是文件名已经落盘——改规则会让
+ * 用户已有的 `xxx.config.toml` 对不上，`codex --profile` 直接找不到。
+ */
 function safeProfileName(id: string): string {
   return id.replace(/[/\\:*?"<>|]/g, '_').replace(/\s+/g, '-');
 }

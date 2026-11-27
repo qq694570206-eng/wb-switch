@@ -22,7 +22,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getDaemonStatus, startDaemon, pingGateway } from './gateway/daemon.js';
 import { readRoutes } from './gateway/routes.js';
-import { dataDir, resolveConfigRoot } from './paths.js';
+import { gatewayBase } from './gateway/link.js';
+import { dataDir, resolveRootArg } from './paths.js';
 import { VERSION } from './version.js';
 
 interface JsonRpcRequest {
@@ -67,7 +68,7 @@ async function callImages(
   const port = await ensureGateway(root);
   if (!port) return { ok: false, error: '网关无法启动（wbs gateway status 排查）' };
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/v1/images/${endpoint}`, {
+    const res = await fetch(`${gatewayBase(port)}/v1/images/${endpoint}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
@@ -251,7 +252,7 @@ function handleList(root: string): unknown {
 // ─────────────────────────── 主循环 ───────────────────────────
 
 export async function runMcpServer(options: { configDir?: string } = {}): Promise<void> {
-  const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(options.configDir);
 
   const input = process.stdin;
   let buffer = '';

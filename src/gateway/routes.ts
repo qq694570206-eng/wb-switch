@@ -7,7 +7,8 @@
  *   - 每条路由是一个 alias + 有序后端列表；后端引用现有 profiles 里的
  *     模型条目（profile 名 + 模型 id），按顺序尝试，失败自动落到下一个。
  *
- * 布局：<configRoot>/wb-switch/routes.json
+ * 布局：~/.wb-switch/gateway/routes.json（跨 target 共享；旧位置
+ *       <configRoot>/wb-switch/routes.json 仍会被读，用于平滑迁移）
  * {
  *   "port": 7533,
  *   "routes": [
@@ -28,7 +29,7 @@ import { ConfigError, UsageError } from '../errors.js';
 import { exists, readJson, stringifyJson, writeFileAtomic, ensureDir } from '../fsutil.js';
 import { dataDir, gatewayDataDir, getActiveTargetId, targetsDataRoot } from '../paths.js';
 import { loadProfile, loadProfileInTarget, listProfileNames, findProfileEverywhere } from '../profiles.js';
-import { maskKey } from '../config.js';
+import { maskKey, hostOf } from '../config.js';
 import { gatewayEntry } from './link.js';
 
 /** 默认监听端口（避开 GUI 常用的 7532） */
@@ -183,10 +184,15 @@ export function deriveImagesUrl(chatUrl: string, kind: 'generations' | 'edits'):
   return `${u}/images/${kind}`;
 }
 
-/** 校验 alias 合法性 */
-export function validateAlias(alias: string): string {
+/**
+ * 校验 alias 合法性。
+ *
+ * @param label 报错时用的名称（默认「别名（alias）」）。
+ *   组合成员别名复用同一套规则，只是文案要说「组合成员别名」。
+ */
+export function validateAlias(alias: string, label = '别名（alias）'): string {
   const a = alias.trim();
-  if (!a) throw new UsageError('别名（alias）不能为空。');
+  if (!a) throw new UsageError(`${label}不能为空。`);
   if (/\s/.test(a)) throw new UsageError(`别名不能包含空白字符："${a}"。`);
   if (a.length > 96) throw new UsageError('别名过长（最多 96 字符）。');
   return a;
@@ -430,12 +436,4 @@ export function buildGatewayModels(file: RoutesFile, port: number): import('../t
 export function describeBackend(b: ResolvedBackend): string {
   const where = b.error ? b.error : `${b.profile}/${b.model}`;
   return `${where} ${b.url ? `· ${hostOf(b.url)}` : ''} ${b.apiKey ? `· key ${maskKey(b.apiKey)}` : ''}`.trim();
-}
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
 }

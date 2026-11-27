@@ -15,16 +15,18 @@
 import { ConfigError, ProfileError, UsageError } from './errors.js';
 import type { ComboMember, ModelEntry, Profile } from './types.js';
 import { loadProfile, listProfileNames, profileExists, saveProfile, validateProfileName } from './profiles.js';
-import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes } from './gateway/routes.js';
+import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes, validateAlias } from './gateway/routes.js';
 import { gatewayEntry } from './gateway/link.js';
 
-/** 组合内别名的合法性（与网关 alias 规则一致） */
+/**
+ * 组合内别名的合法性。
+ *
+ * 规则与网关 alias 完全一致（不能为空、无空白、≤96 字符），只是报错文案
+ * 要说「组合成员别名」。历史上有两份逐字重复的校验函数，合并到
+ * gateway/routes.validateAlias 的 label 参数。
+ */
 export function validateComboAlias(alias: string): string {
-  const a = alias.trim();
-  if (!a) throw new UsageError('组合成员别名不能为空。');
-  if (/\s/.test(a)) throw new UsageError(`别名不能包含空白字符："${a}"。`);
-  if (a.length > 96) throw new UsageError('别名过长（最多 96 字符）。');
-  return a;
+  return validateAlias(alias, '组合成员别名');
 }
 
 /**

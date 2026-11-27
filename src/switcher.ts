@@ -29,7 +29,7 @@ import {
   detectFormat,
   stringifyJson,
 } from './fsutil.js';
-import { backupsDir, dataDir, modelsFile, resolveConfigRoot, rollbackDir } from './paths.js';
+import { backupsDir, dataDir, modelsFile, resolveConfigRoot, resolveRootArg, rollbackDir } from './paths.js';
 import { loadModels, modelsEqual, saveModels, validateModels } from './config.js';
 import { findMatchingProfile, loadProfile, resolveProfileName, listProfileNames } from './profiles.js';
 import { readSettings } from './settings.js';
@@ -107,7 +107,7 @@ export function readCurrentModels(root: string): ModelEntry[] | null {
 
 /** 执行切换 */
 export function switchTo(nameOrQuery: string, options: SwitchOptions = {}): SwitchResult {
-  const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(options.configDir);
   prepareRoot(root);
 
   const names = listProfileNames(root);
@@ -220,6 +220,13 @@ export function switchTo(nameOrQuery: string, options: SwitchOptions = {}): Swit
   };
 }
 
+/**
+ * 备份文件名的标签安全化。
+ *
+ * **故意不并入 paths.safeFileName**：这里是白名单（保留 \w、中文、`.`、`-`），
+ * 且截断到 32 字符；safeFileName 是黑名单替换。两者规则方向相反，统一会改变
+ * 备份文件名形态（例如失去截断）。收益只有几行，不值得引入文件名变化。
+ */
 function safeLabel(name: string): string {
   return name.replace(/[^\w\u4e00-\u9fa5.-]+/g, '_').slice(0, 32);
 }

@@ -17,7 +17,7 @@ import path from 'node:path';
 import { ConfigError, EnvError, ProfileError } from './errors.js';
 import type { ModelEntry, Profile } from './types.js';
 import { assertWritable, exists, isDir } from './fsutil.js';
-import { dataDir, modelsFile, resolveConfigRoot } from './paths.js';
+import { dataDir, modelsFile, resolveRootArg } from './paths.js';
 import { loadModels, saveModels } from './config.js';
 import { loadProfile } from './profiles.js';
 import { appendToState, readState, removeFromAppended } from './state.js';
@@ -84,7 +84,7 @@ export function isWorkBuddyTarget(target: TargetAdapter): boolean {
  * 不覆盖、不删除任何其他现有条目。
  */
 export function useCombo(name: string, options: AppendOptions = {}): AppendResult {
-  const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(options.configDir);
   prepareAppendRoot(root);
 
   const profile = loadProfile(root, name);
@@ -176,7 +176,7 @@ export function useCombo(name: string, options: AppendOptions = {}): AppendResul
  * 与 use <名>（整体替换）并存：append 是纯增量。
  */
 export function appendProfile(name: string, options: AppendOptions = {}): AppendResult {
-  const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(options.configDir);
   prepareAppendRoot(root);
 
   const profile = loadProfile(root, name);
@@ -313,7 +313,7 @@ export interface UndoAppendResult {
  * 磁盘上当前生效的 active 源不受影响。
  */
 export function undoAppend(name: string, options: AppendOptions = {}): UndoAppendResult {
-  const root = options.configDir ? path.resolve(options.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(options.configDir);
   prepareAppendRoot(root);
 
   const profile = loadProfile(root, name);

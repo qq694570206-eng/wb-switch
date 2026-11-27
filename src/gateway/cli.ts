@@ -34,6 +34,7 @@ import {
   DEFAULT_FIRST_BYTE_TIMEOUT_MS,
   type RouteBackend,
 } from './routes.js';
+import { gatewayBase, gatewayChatUrl } from './link.js';
 import {
   getDaemonStatus,
   startDaemon,
@@ -49,7 +50,7 @@ import { setActive, readState } from '../state.js';
 import { switchTo } from '../switcher.js';
 import { probeModel, updateHealth } from './probe.js';
 import type { Args } from './cli-bridge.js';
-import { resolveConfigRoot } from '../paths.js';
+import { resolveRootArg } from '../paths.js';
 
 const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
 const str = (a: Args, k: string): string | undefined => {
@@ -63,7 +64,7 @@ function jsonOut(value: unknown): void {
 
 export async function cmdGateway(args: Args): Promise<number> {
   const sub = args.positional[1];
-  const root = args.configDir ? path.resolve(args.configDir) : resolveConfigRoot();
+  const root = resolveRootArg(args.configDir);
 
   switch (sub) {
     case undefined:
@@ -111,7 +112,7 @@ async function cmdStatus(args: Args, root: string): Promise<number> {
   let stats: StatsView | null = null;
   if (alive && status.port) {
     try {
-      const res = await fetch(`http://127.0.0.1:${status.port}/wb-gateway/stats`, { signal: AbortSignal.timeout(2000) });
+      const res = await fetch(`${gatewayBase(status.port)}/wb-gateway/stats`, { signal: AbortSignal.timeout(2000) });
       stats = (await res.json()) as StatsView;
     } catch { /* ignore */ }
   }
@@ -184,7 +185,7 @@ function cmdStart(args: Args, root: string): number {
       return 0;
     }
     ok(`网关已启动（pid ${pid}，端口 ${usedPort}）。`);
-    process.stdout.write(`  ${c.gray('WorkBuddy 侧地址')} http://127.0.0.1:${usedPort}/v1/chat/completions\n`);
+    process.stdout.write(`  ${c.gray('WorkBuddy 侧地址')} ${gatewayChatUrl(usedPort)}\n`);
     process.stdout.write(`  ${c.gray('查看路由')} wb-switch gateway routes\n`);
     return 0;
   } catch (err) {
@@ -404,7 +405,7 @@ async function cmdBind(args: Args, root: string): Promise<number> {
       jsonOut({ bound: name, models: models.length, active: result.platform.active });
       return 0;
     }
-    ok(`已生成并切换到网关源「${name}」（${models.length} 个别名 → http://127.0.0.1:${file.port}）。`);
+    ok(`已生成并切换到网关源「${name}」（${models.length} 个别名 → ${gatewayBase(file.port)}）。`);
     process.stdout.write(`  ${c.gray('提示')} WorkBuddy 会缓存模型配置，重新打开对话或重启后生效。\n`);
     return 0;
   }

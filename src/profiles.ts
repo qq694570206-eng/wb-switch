@@ -1,10 +1,13 @@
 /**
  * 源（profile）存储管理。
  *
- * 布局：
- *   <configRoot>/wb-switch/profiles/<safeName>.json   —— 每个源一份快照
- *   <configRoot>/wb-switch/state.json                  —— 当前激活源指针
- *   <configRoot>/wb-switch/backups/                    —— 切换前备份 & 删除的源
+ * 布局（多目标工具版，每个 target 一份，互不影响）：
+ *   ~/.wb-switch/targets/<targetId>/profiles/<safeName>.json  —— 该工具的源快照
+ *   ~/.wb-switch/targets/<targetId>/state.json                —— 该工具的激活源指针
+ *   ~/.wb-switch/targets/<targetId>/backups/                  —— 该工具的备份 & 删除的源
+ *
+ * 读写路径必须分开（见 profileReadPath / profileWritePath）：
+ *   读允许跨 target 兜底（网关按全局源名解析），写绝不跨 target。
  *
  * 每个源文件内容：
  * { "name": "...", "description": "...", "origin": {...}, "models": [ ... ] }

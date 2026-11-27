@@ -15,6 +15,7 @@ import path from 'node:path';
 import { exists, removeQuietly, writeFileAtomic, ensureDir } from '../fsutil.js';
 import { dataDir, gatewayDataDir } from '../paths.js';
 import { readRoutes } from './routes.js';
+import { gatewayBase } from './link.js';
 
 export interface DaemonStatus {
   running: boolean;
@@ -54,7 +55,7 @@ export function isAlive(pid: number): boolean {
 /** 对本地端口做一次 HTTP 探活 */
 export function pingGateway(port: number, timeoutMs = 1500): Promise<boolean> {
   return new Promise(resolve => {
-    const req = fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(timeoutMs) })
+    const req = fetch(`${gatewayBase(port)}/healthz`, { signal: AbortSignal.timeout(timeoutMs) })
       .then(r => resolve(r.ok))
       .catch(() => resolve(false));
     return req;
