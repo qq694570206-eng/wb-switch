@@ -2730,8 +2730,92 @@
     });
   }
 
-  async function doRemoveSource(src) {
-    if (!confirm(`删除源「${src.label}」？\n若还有模型引用它，会被拒绝。`)) return;
+  /**
+   * 补全模型协议（按 URL 端点推断）。
+   *
+   * 先预览再落盘：推断依据只是 URL 字面量，用户应当先看一眼结论。
+   * 只补「协议未知」的模型，已有声明的绝不覆盖（后端 applyProtocolFill
+   * 落盘前会再确认一次）。
+   */
+  async function openProtocolFillModal() {
+    await guarded(async () => {
+      const preview = await call(api.protocolFill(false));
+      const cands = preview?.candidates ?? [];
+      const skips = preview?.skipped ?? [];
+
+      if (!cands.length) {
+        toast(
+          'info',
+          skips.length ? '没有可自动补全的模型' : '所有模型都已有协议声明',
+          skips.length
+            ? `另有 ${skips.length} 个模型的 URL 看不出用哪个端点，需要在模型编辑里手动选「协议」。`
+            : '',
+        );
+        return;
+      }
+
+      // 按目标分组：同一目标下的模型往往一起切换，分组看起来更清楚
+      const groups = new Map();
+      for (const c of cands) {
+        const list = groups.get(c.targetId);
+        if (list) list.push(c);
+        else groups.set(c.targetId, [c]);
+      }
+      const rows = [...groups.entries()]
+        .map(([targetId, list]) => {
+          const lines = list
+            .map(
+              (c) =>
+                `<div class="proto-line"><code>${esc(c.modelId)}</code>` +
+                `<span class="proto-arrow">→</span><b>${esc(c.protocol)}</b>` +
+                `<span class="proto-src">${esc(c.profileName)}</span></div>`,
+            )
+            .join('');
+          return `<div class="proto-group"><div class="proto-group-head">${esc(targetId)} · ${list.length} 个</div>${lines}</div>`;
+        })
+        .join('');
+
+      const box = document.createElement('div');
+      box.innerHTML =
+        `<p class="hint-text">依据模型 URL 的端点路径推断（如 <code>/chat/completions</code> → chat、` +
+        `<code>/responses</code> → responses）。只补协议未知的模型，已有声明的不会被改动；写前自动备份。</p>` +
+        `<div class="proto-list">${rows}</div>` +
+        (skips.length
+          ? `<p class="hint-text">另有 ${skips.length} 个模型的 URL 只有 base 地址，看不出端点，不会被改动 —— 需在模型编辑里手动选协议。</p>`
+          : '');
+
+      openModal({
+        title: `补全模型协议（${cands.length} 个）`,
+        body: box,
+        wide: true,
+        footer: [
+          { label: '取消', className: 'btn btn-quiet', onClick: closeModal },
+          {
+            label: `写入 ${cands.length} 个`,
+            className: 'btn btn-primary',
+            onClick: () => {
+              void (async () => {
+                await guarded(async () => {
+                  const r = await call(api.protocolFill(true));
+                  closeModal();
+                  const n = r?.result?.models ?? 0;
+                  const files = r?.result?.files ?? 0;
+                  if (n) {
+                    toast('ok', `已补全 ${n} 个模型的协议`, `${files} 个源文件已备份到 backups/protocol-fill`);
+                  } else {
+                    toast('info', '没有写入任何文件', '可能已被其它操作修改，请刷新后重试。');
+                  }
+                  await loadSources();
+                });
+              })();
+            },
+          },
+        ],
+      });
+    });
+  }
+
+  async function doRemoveSource(src) {    if (!confirm(`删除源「${src.label}」？\n若还有模型引用它，会被拒绝。`)) return;
     await guarded(async () => {
       await call(api.sourceRemove(src.id));
       toast('ok', `已删除源「${src.label}」`);
@@ -3051,6 +3135,7 @@
     // 上游源
     $('#btnSourceRefresh').onclick = () => void loadSources();
     $('#btnSourceAdd').onclick = () => openSourceEditModal(null);
+    $('#btnProtocolFill').onclick = () => void openProtocolFillModal();
     $('#btnSourceSniffAll').onclick = () => {
       void guarded(async () => {
         const list = state.sources?.sources ?? [];

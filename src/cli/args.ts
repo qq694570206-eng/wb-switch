@@ -42,6 +42,8 @@ export const BOOLEAN_FLAGS = new Set([
   'pause',
   'no-pause',
   'about',
+  // 协议补全：预览是默认，--apply 才落盘
+  'apply',
 ]);
 
 /**
@@ -84,6 +86,7 @@ export const STRING_FLAGS = new Set([
   'after',
   'on-conflict',
   'conflict',
+  'set',
 ]);
 
 /** 短参数 → 长参数映射（仅这三个短参数取值） */

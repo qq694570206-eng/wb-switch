@@ -113,6 +113,17 @@ function sourceProtocolsOf(model: ModelEntry): WireProtocol[] {
 /** 合法的 wireProtocol 取值（'auto' 已在调用处排除，它等同未声明） */
 const VALID_WIRE_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
 
+/**
+ * 对外暴露「这个模型当前能确定哪些协议」。
+ *
+ * 协议补全工具（sources/protocol-fill）要用它判断哪些模型还需要补——
+ * 两边必须用同一套判定，否则会出现「补全工具认为已经补了、写入层仍判未知」
+ * 这种自相矛盾的状态。
+ */
+export function protocolsOfModel(model: ModelEntry): WireProtocol[] {
+  return sourceProtocolsOf(model);
+}
+
 
 /**
  * 规划整份源里每个模型的走向。
@@ -152,7 +163,8 @@ export function planRouting(
         sourceProtocols: protocols,
       });
       warnings.push(
-        `模型 ${id}：所在源未标记协议，无法判断该直连还是走网关（请先在源管理里标记协议）`,
+        `模型 ${id}：所在源未标记协议，无法判断该直连还是走网关` +
+          `（在「接入源」标源协议，或给模型加 wireProtocol；旧数据可跑 wb-switch protocol-fill）`,
       );
       continue;
     }

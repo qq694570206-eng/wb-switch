@@ -73,7 +73,7 @@ import { readSettings, writeSettings } from './settings.js';
 import { cmdGateway } from './gateway/cli.js';
 import { cmdCombo, cmdAppend } from './combo-cli.js';
 import { cmdImage } from './image-cli.js';
-import { cmdSources, cmdTranslate } from './sources-cli.js';
+import { cmdSources, cmdTranslate, cmdProtocolFill } from './sources-cli.js';
 import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
@@ -1825,6 +1825,9 @@ async function main(argv: string[]): Promise<number> {
       case 'translate':
       case 'tr':
         return cmdTranslate(args);
+      case 'protocol-fill':
+      case 'fix-protocol':
+        return cmdProtocolFill(args);
       case 'mcp':
         await runMcpServer({ configDir: args.configDir });
         return ExitCode.OK;

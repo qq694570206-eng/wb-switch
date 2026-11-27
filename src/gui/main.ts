@@ -88,6 +88,7 @@ import {
   sniffSourceGui,
   removeSourceGui,
   setSourceProtocolGui,
+  fillProtocolsGui,
   updateSourceGui,
   upsertRuleGui,
   setRuleEnabledGui,
@@ -649,6 +650,8 @@ function registerIpc(): void {
   ipcMain.handle('wb:sourceProtocol', (_e, id: string, protocol: string | null) =>
     handle(() => setSourceProtocolGui(id, protocol as never)),
   );
+  // 按 URL 端点推断补全模型协议（切换被「协议未知」挡下时的解锁入口）
+  ipcMain.handle('wb:protocolFill', (_e, apply?: boolean) => handle(() => fillProtocolsGui(apply === true)));
 
   // ── 转换规则 ──
   ipcMain.handle('wb:ruleUpsert', (_e, input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>

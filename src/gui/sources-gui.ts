@@ -28,6 +28,7 @@ import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
 import { bindModelToSource } from '../sources/bind.js';
 import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
+import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKeyGui } from './shared.js';
 import { getRoot } from './shared.js';
@@ -194,6 +195,30 @@ export function setSourceProtocolGui(id: string, protocol: WireProtocol | null):
   const v = getSourcesOverview().sources.find((s) => s.id === id);
   if (!v) throw new Error(`源不存在：${id}`);
   return v;
+}
+
+/**
+ * 补全模型的协议声明（GUI）。
+ *
+ * `apply=false` 只返回计划（界面先给用户看要改哪些），
+ * `apply=true` 才落盘，并且**写前自动备份**。
+ *
+ * 为什么界面需要这个入口：写入层对协议未知的模型拒绝写入，而没绑源的
+ * 旧模型在源管理里根本没有可标记的对象。只有「模型编辑 → 协议」一条小路，
+ * 模型一多就没法用了。
+ */
+export function fillProtocolsGui(apply: boolean): {
+  applied: boolean;
+  candidates: ReturnType<typeof planProtocolFill>['candidates'];
+  skipped: ReturnType<typeof planProtocolFill>['skipped'];
+  result: ReturnType<typeof applyProtocolFill> | null;
+} {
+  const plan = planProtocolFill();
+  if (!apply) {
+    return { applied: false, candidates: plan.candidates, skipped: plan.skipped, result: null };
+  }
+  const result = applyProtocolFill(plan);
+  return { applied: true, candidates: plan.candidates, skipped: plan.skipped, result };
 }
 
 /** 更新源的名称/地址/Key（Key 留空表示不改） */

@@ -104,6 +104,7 @@ const api = {
   sourceUpdate: (id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
     ipcRenderer.invoke('wb:sourceUpdate', id, patch),
   sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),
+  protocolFill: (apply?: boolean) => ipcRenderer.invoke('wb:protocolFill', apply === true),
 
   // ── 转换规则 ──
   ruleUpsert: (input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>

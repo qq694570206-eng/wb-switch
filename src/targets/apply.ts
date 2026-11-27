@@ -205,10 +205,26 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
 
       const parts: string[] = [];
       if (unknownRoutes.length) {
+        // 区分「绑了源」和「没绑源」：两者的修法不一样。
+        // 绑了源 → 源上有协议标记入口；没绑源（旧数据）→ 只能标模型自己，
+        // 而匿名源没有任何标记入口，只提示「去源管理标记」会让人找不到地方。
+        const noSourceCount = unknownRoutes.filter((r) => {
+          const m = profile.models.find((x) => String(x?.id ?? '').trim() === r.modelId);
+          return !(typeof m?.sourceId === 'string' && m.sourceId.trim());
+        }).length;
+        const hasSourceCount = unknownRoutes.length - noSourceCount;
+
+        const hints: string[] = [];
+        if (hasSourceCount) hints.push('已绑定源的：在「接入源」里给对应源标记协议');
+        if (noSourceCount) {
+          hints.push(
+            '未绑定源的：运行 wb-switch protocol-fill --apply 按 URL 自动补全，或在模型编辑里选「协议」',
+          );
+        }
         parts.push(
           `${unknownRoutes.length} 个模型的源未标记协议（无法判断直连还是转换）：\n` +
             unknownRoutes.map((r) => `  · ${r.modelId}`).join('\n') +
-            `\n  请在「接入源」里给对应源标记协议后重试。`,
+            `\n  ${hints.join('\n  ')}`,
         );
       }
       if (blockedRoutes.length) {

@@ -269,6 +269,19 @@ function modeClass(m) {
   ok('跟随源的模型不误标缺失', /else if \(m\.sourceId\)/.test(src), '绑定了源就不该报缺失');
 }
 
+// ── 19. 协议补全入口：源管理页要能一步解开「协议未知」的死锁 ──
+{
+  const html = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html'), 'utf8');
+  ok('源管理页有「补全模型协议」按钮', /id="btnProtocolFill"/.test(html), '没有按钮，没绑源的旧模型只能逐个手改');
+  ok('按钮已绑定事件', /#btnProtocolFill'\)\.onclick/.test(src) || /\$\('#btnProtocolFill'\)/.test(src));
+  ok('先预览再落盘', /api\.protocolFill\(false\)/.test(src) && /api\.protocolFill\(true\)/.test(src), '推断依据只是 URL，应当先让用户确认');
+  ok('预览阶段不写盘（先 false 后 true 的顺序）', src.indexOf('api.protocolFill(false)') < src.indexOf('api.protocolFill(true)'));
+  ok('无候选时不弹空窗', /if \(!cands\.length\)/.test(src));
+  ok('列出跳过项并说明要手动标', /看不出用哪个端点|看不出端点/.test(src), '否则用户以为工具漏了');
+  ok('结果区分「写了几个」与「备份」', /result\?\.models/.test(src) && /backups/.test(src));
+  ok('落盘后刷新源列表', /await loadSources\(\)/.test(src));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

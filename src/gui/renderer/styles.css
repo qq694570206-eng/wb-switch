@@ -2600,3 +2600,41 @@ body.is-busy .btn:not(.icon-btn) {
   padding: 3px 9px;
   font-size: 11.5px;
 }
+
+/* 协议补全弹窗：模型 → 推断结果 的清单 */
+.proto-list {
+  max-height: 46vh;
+  overflow: auto;
+  margin-top: 4px;
+}
+.proto-group {
+  margin-bottom: 14px;
+}
+.proto-group-head {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+.proto-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.proto-line code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.proto-arrow {
+  color: var(--ink-3);
+}
+.proto-src {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}

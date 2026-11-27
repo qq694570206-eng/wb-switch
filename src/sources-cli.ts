@@ -24,6 +24,7 @@ import { sniffAndPersist } from './sources/sniff.js';
 import { judgeAll, supportMatrix } from './sources/select.js';
 import { readRules, upsertRule, removeRule, isConversionImplemented } from './translate/rules.js';
 import { bindModelToSource, sourceUsage, findOrphanBindings } from './sources/bind.js';
+import { planProtocolFill, applyProtocolFill, fillProfilesWithProtocol } from './sources/protocol-fill.js';
 import { loadProfile, saveProfile } from './profiles.js';
 import { resolveRootArg, wbSwitchHome } from './paths.js';
 import type { WireProtocol } from './sources/types.js';
@@ -302,6 +303,126 @@ export function cmdTranslate(a: Args): number {
 
     default:
       throw new UsageError(`未知子命令：translate ${sub}。可用：list / allow / deny / rm / check`);
+  }
+}
+
+/**
+ * `wb-switch protocol-fill [--apply]`
+ *
+ * 给「协议未知」的模型按 URL 端点证据补 wireProtocol。
+ *
+ * 默认只预览：补协议是**改用户数据**，而推断依据是 URL 字面量，
+ * 用户应当先看一眼结论再决定落盘。加 --apply 才写。
+ */
+export function cmdProtocolFill(a: Args): number {
+  // 显式批量声明：--profile <源名> --set <协议>
+  // URL 里没有端点证据时（如 Codex 的 base_url 只有域名）唯一的办法
+  const setProto = str(a, 'set');
+  if (setProto) {
+    assertProtocol(setProto);
+    const selectors = (str(a, 'profile') ?? '')
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!selectors.length) {
+      throw new UsageError(
+        '用法：wb-switch protocol-fill --profile <源名> [--profile <源名2>] --set <chat|responses|anthropic|gemini>',
+        '如需自动推断（只补 URL 有端点证据的），直接用 wb-switch protocol-fill。',
+      );
+    }
+    const r = fillProfilesWithProtocol(selectors, setProto as WireProtocol);
+    if (has(a, 'json')) {
+      jsonOut(r);
+      return ExitCode.OK;
+    }
+    if (r.unmatched.length) {
+      warn(`找不到这些源：${r.unmatched.join('、')}`);
+    }
+    if (r.models) {
+      ok(`已按你的指定给 ${r.models} 个模型声明协议 ${setProto}（${r.files} 个源文件）`);
+      if (r.backups.length) {
+        process.stdout.write(`  ${c.gray(`改前已备份到 ${path.dirname(r.backups[0]!)}`)}\n`);
+      }
+    } else if (!r.unmatched.length) {
+      warn('这些源的模型都已有协议声明，无需改动。');
+    }
+    return ExitCode.OK;
+  }
+
+  const plan = planProtocolFill();
+  const apply = has(a, 'apply');
+
+  if (has(a, 'json')) {
+    const applied = apply ? applyProtocolFill(plan) : null;
+    jsonOut({ mode: apply ? 'apply' : 'preview', candidates: plan.candidates, skipped: plan.skipped, applied });
+    return ExitCode.OK;
+  }
+
+  if (!plan.candidates.length && !plan.skipped.length) {
+    ok('所有模型都已有明确的协议声明，无需补全。');
+    return ExitCode.OK;
+  }
+
+  heading(`协议补全（${apply ? '已写回' : '预览，未改动任何文件'}）`);
+
+  if (plan.candidates.length) {
+    process.stdout.write(`  ${c.bold(`将补全 ${plan.candidates.length} 个模型`)}${c.gray('（依据 URL 的端点路径）')}\n`);
+    // 按 target 分组：同一 target 下的模型往往会一起切换
+    const byTarget = new Map<string, typeof plan.candidates>();
+    for (const item of plan.candidates) {
+      const list = byTarget.get(item.targetId);
+      if (list) list.push(item);
+      else byTarget.set(item.targetId, [item]);
+    }
+    for (const [targetId, list] of byTarget) {
+      process.stdout.write(`    ${c.gray(`[${targetId}]`)}\n`);
+      for (const item of list) {
+        process.stdout.write(
+          `      ${c.bold(item.modelId)} → ${c.gray(item.protocol)}  ${c.gray(`${item.profileName} · ${pathOf(item.url)}`)}\n`,
+        );
+      }
+    }
+  } else {
+    process.stdout.write(`  ${c.gray('没有可自动补全的模型。')}\n`);
+  }
+
+  if (plan.skipped.length) {
+    process.stdout.write(`\n  ${c.bold(`跳过 ${plan.skipped.length} 个`)}${c.gray('（URL 没有端点证据，不猜）')}\n`);
+    for (const item of plan.skipped) {
+      process.stdout.write(
+        `      ${c.bold(item.modelId)}  ${c.gray(`${item.profileName} · ${item.url || '(无 url)'}`)}\n`,
+      );
+      process.stdout.write(`        ${c.gray(item.reason)}\n`);
+    }
+    process.stdout.write(
+      `\n  ${c.gray('确认这些源支持什么协议后，可用 --profile <源名> --set <协议> 显式声明；')}\n` +
+        `  ${c.gray('地址本身残缺（只有域名或为空）的，要先在源管理里补全地址。')}\n`,
+    );
+  }
+
+  if (apply) {
+    const r = applyProtocolFill(plan);
+    if (r.models) {
+      ok(`已写回 ${r.models} 个模型（${r.files} 个源文件）`);
+      if (r.backups.length) {
+        process.stdout.write(`  ${c.gray(`改前已备份 ${r.backups.length} 个文件到 ${path.dirname(r.backups[0]!)}`)}\n`);
+      }
+    } else {
+      warn('没有写入任何文件（可能已被其它进程修改）。');
+    }
+  } else if (plan.candidates.length) {
+    process.stdout.write(`\n  ${c.gray('预览模式：加 --apply 才会写回（写前会自动备份）。')}\n`);
+  }
+
+  return ExitCode.OK;
+}
+
+/** 只取 URL 的路径部分用于展示（完整 URL 太长，端点路径才是判据） */
+function pathOf(url: string): string {
+  try {
+    return new URL(url).pathname || '/';
+  } catch {
+    return url;
   }
 }
 

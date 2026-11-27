@@ -1313,6 +1313,7 @@ export {
   removeSourceGui,
   updateSourceGui,
   setSourceProtocolGui,
+  fillProtocolsGui,
   upsertRuleGui,
   setRuleEnabledGui,
   removeRuleGui,
