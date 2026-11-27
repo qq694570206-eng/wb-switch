@@ -23,7 +23,7 @@ import path from 'node:path';
 import { getDaemonStatus, startDaemon, pingGateway } from './gateway/daemon.js';
 import { readRoutes } from './gateway/routes.js';
 import { gatewayBase } from './gateway/link.js';
-import { dataDir, resolveRootArg } from './paths.js';
+import { resolveRootArg, wbSwitchHome } from './paths.js';
 import { VERSION } from './version.js';
 
 interface JsonRpcRequest {
@@ -115,7 +115,7 @@ const TOOL_DEF_GENERATE = {
       watermark: { type: 'boolean', description: '是否加官方水印（默认 true）' },
       prompt_extend: { type: 'boolean', description: '提示词自动润色（默认 true）' },
       save: { type: 'boolean', description: 'true=自动下载图片到本地并返回绝对路径（默认 false，返回 24h URL）' },
-      save_dir: { type: 'string', description: 'save=true 时的保存目录（默认 ~/.workbuddy/wb-switch/images）' },
+      save_dir: { type: 'string', description: 'save=true 时的保存目录（默认 ~/.wb-switch/images，全局，不随目标切换变化）' },
     },
     required: ['model', 'prompt'],
   },
@@ -146,10 +146,12 @@ const TOOL_DEF_LIST = {
   inputSchema: { type: 'object', properties: {} },
 };
 
-function defaultSaveDir(root: string): string {
-  // 图片落盘位置跟着最新目录约定走（~/.wb-switch/...），
-  // 不要再往被管理的工具目录（<WorkBuddy根>/wb-switch）里写东西。
-  return path.join(dataDir(root), 'images');
+function defaultSaveDir(_root: string): string {
+  // 图片是**全局**能力，产物不归任何 target 所有。
+  // 旧实现用 dataDir()，而 dataDir = targets/<activeTargetId>，MCP 进程的
+  // activeTargetId 恒为默认值 workbuddy → 图永远落在 targets/workbuddy/images，
+  // 这等于把全局产物绑在一个目标上（切目标就"换了相册"）。改成 <home>/images。
+  return path.join(wbSwitchHome(), 'images');
 }
 
 function resolveImageInput(input: string): string {

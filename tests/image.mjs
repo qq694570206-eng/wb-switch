@@ -67,6 +67,15 @@ function run(args, expectFail = false) {
 // ── mock 图片上游 ──
 let lastImagesReq = null; // 记录最近一次图片请求 { model, prompt, hasImages, endpoint }
 const upImg = http.createServer((req, res) => {
+  // save=true 时 MCP 会把返回的 URL 下载落盘，这里就地充当 CDN（1x1 png）
+  if (req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'image/png' });
+    res.end(Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+      'base64',
+    ));
+    return;
+  }
   let body = '';
   req.on('data', d => body += d);
   req.on('end', () => {
@@ -85,7 +94,8 @@ const upImg = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
       created: 1788849614,
-      data: [{ url: `https://cdn.mock/img-${Date.now()}.png` }],
+      // 路径里保留 cdn.mock 片段：既有断言按它识别 URL，同时又能被本机下载
+      data: [{ url: `http://127.0.0.1:${upImg.address().port}/cdn.mock/img-${Date.now()}.png` }],
       output_format: 'png',
       size: '1024x1024',
       usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
@@ -332,6 +342,17 @@ run(['init', '183']);
   const ed = await waitResp(30000);
   const edData = JSON.parse(ed.result?.content?.[0]?.text ?? '{}');
   check('MCP edit_image 返回', edData.images?.length >= 1, JSON.stringify(edData).slice(0, 200));
+
+  // generate_image + save=true：落盘必须是**全局** <home>/images，
+  // 不能是 targets/<活动目标>/images（旧实现用 dataDir()，而 MCP 的 activeTargetId 恒为 workbuddy）
+  send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'generate_image', arguments: { model: 'u1.5-lite', prompt: '白色海豹', save: true } } });
+  const genSave = await waitResp(30000);
+  const genSaveData = JSON.parse(genSave.result?.content?.[0]?.text ?? '{}');
+  const savedPath = genSaveData.images?.[0]?.path ?? '';
+  check('save=true 落盘到全局 images 目录',
+    savedPath !== '' && path.dirname(savedPath) === path.join(ROOT, 'images') && fs.existsSync(savedPath),
+    savedPath);
+  check('save=true 不落到 targets/<目标>/images', !savedPath.includes(path.join('targets', 'workbuddy')), savedPath);
 
   mcp.kill();
 

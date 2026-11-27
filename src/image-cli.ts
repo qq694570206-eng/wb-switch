@@ -25,7 +25,7 @@ import { getDaemonStatus, startDaemon, pingGateway } from './gateway/daemon.js';
 import { loadProfile, listProfileNames, saveProfile } from './profiles.js';
 import { probeModel, updateHealth } from './gateway/probe.js';
 import type { Args } from './gateway/cli-bridge.js';
-import { resolveRootArg, getActiveTargetId } from './paths.js';
+import { resolveRootArg } from './paths.js';
 
 const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
 const str = (a: Args, k: string): string | undefined => {
@@ -44,6 +44,16 @@ const many = (a: Args, k: string): string[] => {
 function jsonOut(value: unknown): void {
   process.stdout.write(JSON.stringify(value, null, 2) + '\n');
 }
+
+/**
+ * 图片探活的健康键：固定 `image/` 命名空间，**不随目标切换变化**。
+ *
+ * 图片是全局能力（路由在 gateway/routes.json、网关全局单例），把目标 id 掺进
+ * 键里会让同一个端点在每个目标下各记一份健康，切目标即"丢失"。用 `image/`
+ * 前缀同时也避开 chat 探活的 `<target>/<源>/<模型>` 键，两者端点不同不该共用。
+ */
+const imageHealthKey = (b: { profile: string; model: string }): string =>
+  `image/${b.profile}/${b.model}`;
 
 export async function cmdImage(args: Args): Promise<number> {
   const sub = args.positional[1];
@@ -148,10 +158,10 @@ async function cmdRouteAdd(args: Args, root: string): Promise<number> {
         // 400（prompt 校验失败）说明端点存在且鉴权通过
         if (r.status === 'fail' && r.code === 400) {
           process.stdout.write(`    ${c.green('✓')} 端点可达（鉴权通过）\n`);
-          updateHealth(root, `${getActiveTargetId()}/${b.profile}/${b.model}`, { ...r, status: 'pass', reason: '图片端点可达' });
+          updateHealth(root, imageHealthKey(b), { ...r, status: 'pass', reason: '图片端点可达' });
           continue;
         }
-        updateHealth(root, `${getActiveTargetId()}/${b.profile}/${b.model}`, r);
+        updateHealth(root, imageHealthKey(b), r);
         if (r.status === 'pass') process.stdout.write(`    ${c.green('✓')} ${r.reason}\n`);
         else if (r.status === 'degraded') process.stdout.write(`    ${c.yellow('△')} ${r.reason}\n`);
         else {

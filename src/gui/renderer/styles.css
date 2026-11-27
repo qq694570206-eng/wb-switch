@@ -519,6 +519,14 @@ button {
   background: var(--panel-soft);
   color: var(--ink);
 }
+/* 全局区 / 目标区分隔：左边两项（上游源、图片）不随目标切换变化 */
+.nav-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 10px 9px;
+  background: var(--line);
+  flex: 0 0 auto;
+}
 .tab-btn.is-active {
   background: var(--accent-soft);
   color: var(--accent);

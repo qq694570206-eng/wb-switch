@@ -83,18 +83,19 @@
 
       <!-- ───────────── 主区域 ───────────── -->
       <main class="main">
-        <!-- 顶部页签：六个功能页的入口（原在侧栏底部，移到内容区顶部更符合操作习惯） -->
+        <!-- 顶部页签：全局区（不随目标变化）在前，目标区在后，中间用竖线分隔 -->
         <nav class="top-nav" id="topNav" aria-label="页面切换">
-          <button class="tab-btn is-active" data-view="sources">源</button>
-          <button class="tab-btn" data-view="backups">
+          <button class="tab-btn" data-view="upstream" title="全局：接入源与目标工具无关，不随目标切换变化">上游源</button>
+          <button class="tab-btn" data-view="image" title="全局：图片路由与生图走网关，不随目标切换变化">图片</button>
+          <span class="nav-divider" role="separator" aria-hidden="true"></span>
+          <button class="tab-btn is-active" data-view="sources" title="当前目标：一份完整的配置快照，切换单位">源</button>
+          <button class="tab-btn" data-view="backups" title="当前目标">
             备份<span class="pill" id="backupBadge">0</span>
           </button>
-          <button class="tab-btn" data-view="combos">模型组</button>
-          <button class="tab-btn" data-view="upstream">上游源</button>
-          <button class="tab-btn" data-view="rules">转换规则</button>
-          <button class="tab-btn" data-view="image">图片</button>
-          <button class="tab-btn" data-view="doctor">自检</button>
-          <button class="tab-btn" data-view="import">导入</button>
+          <button class="tab-btn" data-view="combos" title="当前目标">模型组</button>
+          <button class="tab-btn" data-view="rules" title="当前目标">转换规则</button>
+          <button class="tab-btn" data-view="doctor" title="当前目标">自检</button>
+          <button class="tab-btn" data-view="import" title="当前目标">导入</button>
         </nav>
 
         <section class="view" id="view-sources">
@@ -276,7 +277,7 @@
           <header class="page-head">
             <div>
               <h1>图片模型</h1>
-              <p class="page-sub">SenseNova U1.5 等 · 标记图片模型 → 配路由（多源 fallback）→ 生图（走网关）</p>
+              <p class="page-sub">全局能力：路由与生图走本地网关，不随目标切换变化 · 标记列表目前取自当前目标的配置快照</p>
             </div>
             <div class="detail-actions">
               <button class="btn btn-quiet" id="btnImageRefresh">刷新</button>

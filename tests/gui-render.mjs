@@ -56,6 +56,32 @@ const src = fs.readFileSync(APP_JS, 'utf8');
   }
 }
 
+// ── 1.5 页签作用域（图片是全局能力，不能摆进目标区）──
+{
+  const INDEX = path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html');
+  const html = fs.readFileSync(INDEX, 'utf8');
+  const navStart = html.indexOf('<nav class="top-nav"');
+  const nav = navStart >= 0 ? html.slice(navStart, html.indexOf('</nav>', navStart)) : '';
+  const divider = nav.indexOf('nav-divider');
+
+  ok('找到顶部页签容器', nav.length > 0);
+  ok('页签有全局/目标区分隔线', divider > 0);
+
+  // 全局区 = 分隔线之前的部分；图片与上游源都在里面（图片走网关，与目标无关）
+  const beforeDivider = divider > 0 ? nav.slice(0, divider) : '';
+  ok('「图片」在全局区（分隔线之前）', beforeDivider.includes('data-view="image"'), '图片被摆进了目标区');
+  ok('「上游源」在全局区（分隔线之前）', beforeDivider.includes('data-view="upstream"'));
+  ok('「图片」页签只有一个（没有同时出现在两区）',
+    (nav.match(/data-view="image"/g) ?? []).length === 1);
+  ok('目标区不含图片页签', !(divider > 0 && nav.slice(divider).includes('data-view="image"')));
+
+  // 每个视图都必须有且只有一个入口，漏一个就点不到
+  const views = ['sources', 'backups', 'combos', 'upstream', 'rules', 'image', 'doctor', 'import'];
+  for (const v of views) {
+    ok(`页签 ${v} 有唯一入口`, (nav.match(new RegExp(`data-view="${v}"`, 'g')) ?? []).length === 1);
+  }
+}
+
 // ── 2. 渲染逻辑等价实现（与 app.js 内保持一致的关键分支）──
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
