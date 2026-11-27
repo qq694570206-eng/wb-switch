@@ -33,6 +33,7 @@ import { findSource, effectiveProtocols } from '../sources/store.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKey, hostOf } from '../config.js';
 import { gatewayEntry } from './link.js';
+import { evidenceProtocolsOf } from '../targets/routing.js';
 
 /** 默认监听端口（避开 GUI 常用的 7532） */
 export const DEFAULT_GATEWAY_PORT = 7533;
@@ -428,12 +429,22 @@ export function resolveBackends(
       if (!entry.url) {
         return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: `模型 ${b.model} 未配置 url` };
       }
+      /**
+       * URL 端点证据顺带告诉网关「该把什么协议转成什么协议」。
+       *
+       * 只传 evidence==='url' 的情况（声明由 egress 的 L1 直接读，不必重复传）：
+       * 写入层正是拿这个证据决定「这个模型该走网关」，若网关拿不到同一结论，
+       * 它只能按 egress 指纹或「按客户端协议直试」去猜——对只支持 chat 的上游，
+       * 猜错就是 404，等于写入层的判断白做了。
+       */
+      const ev = evidenceProtocolsOf(entry);
       return {
         profile: b.profile,
         model: b.model,
         url: entry.url,
         apiKey: String(entry.apiKey ?? ''),
         ...(b.target ? { target: b.target } : {}),
+        ...(ev.evidence === 'url' ? { sourceProtocols: ev.protocols } : {}),
       };
     } catch (err) {
       return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: (err as Error).message };

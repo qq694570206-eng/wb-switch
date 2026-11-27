@@ -89,10 +89,11 @@ export function modelToProfileMap(profile: Profile): Map<string, { profile: stri
  * directEndpointOf 用**物化后**的条目取 url/apiKey：此时 sourceId 已解析成
  * 真实凭据，直连拿到的就是可用的上游地址。
  *
- * 端点按**目标协议**投影：源里存的多半是 chat 端点（`/chat/completions`），
- * 但「直连」意味着双方说同一个协议——一个 responses-only 的源被直连写进
- * Codex 时，端点必须是 `/responses`。不投影的话写进去的就是一个必然 404
- * 的地址，而且是静默的。
+ * 端点只在**知道协议**时才按目标协议投影：源里存的多半是 chat 端点
+ * （`/chat/completions`），而「直连」意味着双方说同一个协议——一个
+ * responses-only 的源被直连写进 Codex 时，端点必须是 `/responses`。
+ * 协议未知（既无声明也无 URL 证据）时**不投影**：此时把它改成
+ * `…/responses` 等于凭空造一个上游未必存在的端点，保持原样更诚实。
  */
 function buildRoutingDirective(
   plan: RoutingPlan | null,
@@ -104,6 +105,7 @@ function buildRoutingDirective(
   // 没有任何模型走网关时也要传：适配器需要知道哪些是直连
   if (!plan.directModelIds.length && !plan.gatewayModelIds.length) return {};
   const byId = new Map(profile.models.map((m) => [String(m?.id ?? ''), m]));
+  const evidenceOf = new Map(plan.routes.map((r) => [r.modelId, r.evidence]));
   return {
     routing: {
       gatewayModelIds: plan.gatewayModelIds,
@@ -114,7 +116,7 @@ function buildRoutingDirective(
         const url = typeof m.url === 'string' ? m.url : '';
         if (!url) return null;
         return {
-          url: projectEndpoint(url, targetProtocol),
+          url: evidenceOf.get(id) === 'unknown' ? url : projectEndpoint(url, targetProtocol),
           apiKey: typeof m.apiKey === 'string' ? m.apiKey : '',
         };
       },
@@ -183,58 +185,30 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
       for (const w of plan.warnings) console.warn(`[wb-switch] ${w}`);
     }
     /**
-     * 无法写入的模型必须**拒绝**，不能当成直连放行。
+     * 「需要转换但确实无路可转」必须**拒绝写入**，不能当成直连放行。
      *
-     * 两类原因，提示必须分开说——补救办法完全不同：
-     *   · 源未标记协议  → 去源管理里标记协议（一步就能修好）
-     *   · 协议不匹配且无路可转 → 开转换规则，或把该模型移出这个源
+     * 判 blocked 的含义是「目标协议与源协议不一致，且规则不让转」——
+     * 这种模型写成直连端点，运行时 100% 失败；写成网关别名，网关也会
+     * 在转发时判 blocked。两种写法都是把一个已知不可用的东西塞进用户配置，
+     * 而且它「看起来成功了」：写盘返回 ok、界面显示已切换、连 isInSync
+     * 都是 true。用户只有在发消息时才会撞上 404/400，且完全看不出是切换导致的。
      *
-     * 为什么不能放行：判 blocked 的含义是「这个模型在该目标下必然不可用」。
-     * 写成直连端点，运行时 100% 失败；写成网关别名，网关转发时也会判
-     * blocked。更糟的是它「看起来成功了」——写盘返回 ok、界面显示已切换、
-     * 连 isInSync 都为 true（判定用的是同一套投影）。用户只有在发消息时
-     * 才撞上 404/400，且完全看不出是切换导致的。
+     * 与 registry「缺转换器就判 blocked，不假装能转」是同一个原则。
      *
-     * 这与 registry「缺转换器就判 blocked，不假装能转」是同一个原则：
-     * 宁可在切换时诚实失败，也不要写进一个已知不可用的配置。
+     * 注意：**协议未知不在此列**。未知只是「没有证据」，按直连透传处理——
+     * 协议声明的作用是告诉网关该转什么，不是写入前的资格校验。
      */
     if (plan.blockedModelIds.length) {
-      const unknown = new Set(plan.unknownModelIds);
-      const unknownRoutes = plan.routes.filter((r) => r.mode === 'blocked' && unknown.has(r.modelId));
-      const blockedRoutes = plan.routes.filter((r) => r.mode === 'blocked' && !unknown.has(r.modelId));
-
-      const parts: string[] = [];
-      if (unknownRoutes.length) {
-        // 区分「绑了源」和「没绑源」：两者的修法不一样。
-        // 绑了源 → 源上有协议标记入口；没绑源（旧数据）→ 只能标模型自己，
-        // 而匿名源没有任何标记入口，只提示「去源管理标记」会让人找不到地方。
-        const noSourceCount = unknownRoutes.filter((r) => {
-          const m = profile.models.find((x) => String(x?.id ?? '').trim() === r.modelId);
-          return !(typeof m?.sourceId === 'string' && m.sourceId.trim());
-        }).length;
-        const hasSourceCount = unknownRoutes.length - noSourceCount;
-
-        const hints: string[] = [];
-        if (hasSourceCount) hints.push('已绑定源的：在「接入源」里给对应源标记协议');
-        if (noSourceCount) {
-          hints.push(
-            '未绑定源的：运行 wb-switch protocol-fill --apply 按 URL 自动补全，或在模型编辑里选「协议」',
-          );
-        }
-        parts.push(
-          `${unknownRoutes.length} 个模型的源未标记协议（无法判断直连还是转换）：\n` +
-            unknownRoutes.map((r) => `  · ${r.modelId}`).join('\n') +
-            `\n  ${hints.join('\n  ')}`,
-        );
-      }
-      if (blockedRoutes.length) {
-        parts.push(
-          `${blockedRoutes.length} 个模型协议不匹配且没有可用的转换路径：\n` +
-            blockedRoutes.map((r) => `  · ${r.modelId}：${r.reason}`).join('\n') +
-            `\n  可在「转换规则」里启用对应转换，或把这些模型从源「${profile.name}」中移除。`,
-        );
-      }
-      throw new Error(`无法切换到 ${target.name}：\n\n${parts.join('\n\n')}`);
+      const detail = plan.routes
+        .filter((r) => r.mode === 'blocked')
+        .map((r) => `  · ${r.modelId}：${r.reason}`)
+        .join('\n');
+      throw new Error(
+        `无法切换到 ${target.name}：\n\n` +
+          `${plan.blockedModelIds.length} 个模型的协议不匹配且没有可用的转换路径：\n` +
+          `${detail}\n\n` +
+          `可在「转换规则」里启用对应转换，或把这些模型从源「${profile.name}」中移除后再切换。`,
+      );
     }
   }
 
@@ -294,6 +268,21 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
   // 3) state 指针
   if (options.updateState !== false) {
     setActive(root, profile.name, readState(root).lastBackup ?? null);
+  }
+
+  /**
+   * 地址残缺的模型：照旧写入（协议不该成为写入资格），但要**说一句**。
+   *
+   * 这类条目在源里 url 就是空的，写进去以后发消息必然失败，而切换界面
+   * 显示成功——用户根本不会想到是地址缺了。协议未知可以靠透传兜底，
+   * 空地址没有任何兜底路径。
+   */
+  const emptyUrl = profile.models.filter((m) => !String(m?.url ?? '').trim()).map((m) => String(m?.id ?? ''));
+  if (emptyUrl.length) {
+    const head = emptyUrl.slice(0, 5).join('、');
+    res.notes.push(
+      `${emptyUrl.length} 个模型没有 url（已写入，但这些模型发消息会失败）：${head}${emptyUrl.length > 5 ? ' 等' : ''}`,
+    );
   }
 
   return {

@@ -309,7 +309,10 @@ export function cmdTranslate(a: Args): number {
 /**
  * `wb-switch protocol-fill [--apply]`
  *
- * 给「协议未知」的模型按 URL 端点证据补 wireProtocol。
+ * 给协议未声明的模型按 URL 端点证据补 `wireProtocol`。
+ *
+ * 这是**可选优化**，不是修复错误：协议声明只用于告诉网关「把什么协议
+ * 转成什么协议」，不需要转换的请求本来就是直连透传，未声明也能正常切换。
  *
  * 默认只预览：补协议是**改用户数据**，而推断依据是 URL 字面量，
  * 用户应当先看一眼结论再决定落盘。加 --apply 才写。
@@ -363,7 +366,11 @@ export function cmdProtocolFill(a: Args): number {
     return ExitCode.OK;
   }
 
-  heading(`协议补全（${apply ? '已写回' : '预览，未改动任何文件'}）`);
+  heading(`协议声明补全（${apply ? '已写回' : '预览，未改动任何文件'}）`);
+  process.stdout.write(
+    `  ${c.gray('声明只用于告诉网关「把什么协议转成什么协议」；不转换的请求本来就是直连透传，')}\n` +
+      `  ${c.gray('因此这一步是可选的——不做也能正常切换。')}\n\n`,
+  );
 
   if (plan.candidates.length) {
     process.stdout.write(`  ${c.bold(`将补全 ${plan.candidates.length} 个模型`)}${c.gray('（依据 URL 的端点路径）')}\n`);

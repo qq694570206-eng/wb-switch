@@ -5,7 +5,8 @@
  *   工具请求的协议 与 模型源原生协议 一致 → 直接调用，不经网关、不转换
  *   两者不一致 且可转换                  → 经网关转换
  *   两者不一致 且不可转换                → 拒绝写入（诚实失败）
- *   协议未知                            → 拒绝写入，要求先标记
+ *   协议未知                            → 直连透传（不需要转换就不转换）
+ *   协议未声明但 URL 有端点证据          → 按证据判（强证据，只在本次决策里用）
  *
  * 为什么单独成文件：
  *   1. 其它测试都只关心「切到某目标后文件写成什么样」，不覆盖跨目标矩阵。
@@ -133,35 +134,45 @@ try {
     eq('anthropic 源 × Claude(anthropic) → 直连', of(anthSrc.id, 'anthropic'), 'direct');
   }
 
-  // ─────────── 3. 协议未知：写入层拒绝 ───────────
+  // ─────────── 3. 协议未知：直连透传，不拒绝 ───────────
+  //
+  // 协议声明的作用只是「告诉网关该把什么协议转成什么协议」，
+  // 不是写入前的资格校验。没有声明 = 没有证据说明需要转换 → 透传。
   {
     const unknown = mkSource('unknown', []);
-    let threw = null;
     const target = new WorkBuddyTarget(process.env.WB_CONFIG_DIR);
-    try {
-      applyProfileToTarget({
-        target,
-        root: process.env.WB_CONFIG_DIR,
-        profile: { name: 'u', models: [{ id: 'u-1', sourceId: unknown.id }] },
-        mode: 'switch',
-        updateState: false,
-      });
-    } catch (e) {
-      threw = e;
-    }
-    ok('协议未知 → 拒绝写入', Boolean(threw), '竟然写成功了');
-    ok('拒绝信息指明是协议未标记', Boolean(threw && /未标记协议/.test(threw.message)), threw?.message);
-    ok('拒绝信息给出补救办法', Boolean(threw && /标记协议/.test(threw.message)));
-
-    // 模型级 wireProtocol 可解锁（旧数据没有 sourceId 时的唯一出路）
     const r = applyProfileToTarget({
+      target,
+      root: process.env.WB_CONFIG_DIR,
+      profile: { name: 'u', models: [{ id: 'u-1', sourceId: unknown.id }] },
+      mode: 'switch',
+      updateState: false,
+    });
+    ok('协议未知 → 正常写入（不拒绝）', r.modelCount === 1, JSON.stringify(r));
+    ok('未知协议不产生「待补协议」告警噪音', !r.notes.some((n) => /未标记协议/.test(n)), JSON.stringify(r.notes));
+
+    // 未知 + URL 有端点证据 → 按证据判：Codex 下 chat 端点需要转换
+    const cxHome = path.join(TMP, 'cx-unknown');
+    fs.mkdirSync(cxHome, { recursive: true });
+    const cx = new CodexTarget('http://127.0.0.1:7533/v1', cxHome);
+    const r2 = applyProfileToTarget({
+      target: cx,
+      root: process.env.WB_CONFIG_DIR,
+      profile: { name: 'u3', models: [{ id: 'u-3', url: 'https://x.example.com/v1/chat/completions', apiKey: 'k' }] },
+      mode: 'switch',
+      updateState: false,
+    });
+    ok('未声明但 URL 是 chat 端点 → Codex 下走网关转换', r2.notes.some((n) => /网关/.test(n)), JSON.stringify(r2.notes));
+
+    // 模型级 wireProtocol 依然是最高优先级证据
+    const r3 = applyProfileToTarget({
       target,
       root: process.env.WB_CONFIG_DIR,
       profile: { name: 'u2', models: [{ id: 'u-2', url: 'https://x.example.com/v1/chat/completions', apiKey: 'k', wireProtocol: 'chat' }] },
       mode: 'switch',
       updateState: false,
     });
-    ok('模型级 wireProtocol 可解锁旧数据', r.modelCount === 1, JSON.stringify(r));
+    ok('模型级 wireProtocol 可直接使用', r3.modelCount === 1, JSON.stringify(r3));
   }
 
   // ─────────── 4. 协议不匹配且无路可转 → 拒绝写入 ───────────
@@ -280,11 +291,39 @@ try {
     }
   }
 
+  // ─────────── 8. 结论要传给网关：写入层判「要转换」，网关不能还在猜 ───────────
+  //
+  // 协议声明的用途就是「告诉网关把什么协议转成什么协议」。写入层若只凭
+  // URL 证据决定走网关、却不让网关拿到同一结论，网关只能按 host 指纹
+  // 或「按客户端协议直试」去猜——对只支持 chat 的上游，猜错就是 404。
+  {
+    const { resolveBackends } = await import(D('gateway/routes.js'));
+    const { saveProfile } = await import(D('profiles.js'));
+
+    saveProfile(process.env.WB_CONFIG_DIR, {
+      name: 'evidence',
+      models: [
+        { id: 'chat-url', url: 'https://ev.example.com/v1/chat/completions', apiKey: 'k' },
+        { id: 'bare-url', url: 'https://bare.example.com/v1', apiKey: 'k' },
+      ],
+    });
+
+    const [withEvidence] = resolveBackends(process.env.WB_CONFIG_DIR, [
+      { profile: 'evidence', model: 'chat-url' },
+    ]);
+    eq('URL 端点证据被传给网关', withEvidence.sourceProtocols, ['chat']);
+
+    const [noEvidence] = resolveBackends(process.env.WB_CONFIG_DIR, [
+      { profile: 'evidence', model: 'bare-url' },
+    ]);
+    eq('base 地址不传结论（不猜）', noEvidence.sourceProtocols, undefined);
+  }
+
   // ─────────── 7. 回归钉子：规划必须在物化之前 ───────────
   //
   // 物化会剥掉 sourceId（wb-switch 私有字段，不能写给客户端）。
-  // 若先物化再规划，sourceProtocolsOf 只能退回匿名源推导，而匿名源
-  // 永远 protocolSupport=[] → 一切都判成「未标记 → 直连」，判据静默失效。
+  // 若先物化再规划，结论只能退回 URL 证据或「未知 → 直连」，
+  // 而源上声明的协议（供应商的多协议能力）彻底丢失，判据静默失效。
   {
     const resp = mkSource('order-resp', ['responses']);
     const profile = { name: 'o', models: [{ id: 'o-1', sourceId: resp.id }] };
@@ -292,25 +331,31 @@ try {
 
     const before = planRouting(profile, 'chat', rules);
     eq('物化前规划：responses 源 × chat 目标 → 网关', before.routes[0].mode, 'gateway');
+    eq('物化前结论来自声明', before.routes[0].evidence, 'declared');
 
     // 模拟「先物化再规划」的错误顺序
     const mat = materializeModels(profile.models);
     ok('物化确实剥掉了 sourceId', !('sourceId' in mat.models[0]));
     const after = planRouting({ name: 'o', models: mat.models }, 'chat', rules);
     ok(
-      '物化后规划拿不到协议（结论已变质，故必须前置）',
-      after.routes[0].sourceProtocols.length === 0,
+      '物化后已拿不到「声明」这个证据（故规划必须前置）',
+      after.routes[0].evidence !== 'declared',
       `实际 ${JSON.stringify(after.routes[0])}`,
     );
-    // 协议信息丢失后只剩两个可能结论，都不是「按协议判定」：
-    //   严格策略 → blocked（本项目的默认）
-    //   宽松策略 → direct
-    // 无论哪个，都说明物化后已无法做真正的协议判定。
     ok(
       '物化后的结论不再是 gateway（原判定已被抹平）',
       after.routes[0].mode !== 'gateway',
       `实际 ${after.routes[0].mode}`,
     );
+
+    // base 地址（无端点证据）更容易看清：没有声明也没有证据 → 未知 → 透传
+    const bareAfter = planRouting(
+      { name: 'o2', models: [{ id: 'o-2', url: 'https://bare.example.com/v1' }] },
+      'chat',
+      rules,
+    );
+    eq('无声明 + 无 URL 证据 → 未知', bareAfter.routes[0].evidence, 'unknown');
+    eq('未知按直连透传（不再拒绝写入）', bareAfter.routes[0].mode, 'direct');
   }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });

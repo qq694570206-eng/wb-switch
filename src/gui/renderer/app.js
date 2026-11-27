@@ -473,15 +473,16 @@
           )
           .join('');
         if (m.onlyReasoning) chips += '<span class="chip on">仅推理</span>';
-        // 协议声明：缺失时明确标出来。写入层会拒绝协议未知的模型，
-        // 界面上必须先让它可见，否则用户只会看到「切换失败」却不知为何。
+        // 协议声明：只用来告诉网关「该把什么协议转成什么协议」。
+        // 没声明不等于不能用（不需要转换的照样直连透传），所以这里只是
+        // 一条提示，不是错误标记——文案说清后果即可，别吓唬人。
         const proto = wireProtoOf(m);
         if (proto !== 'auto') {
           chips += `<span class="chip on">协议 ${esc(proto)}</span>`;
         } else if (m.sourceId) {
           // 跟随源：源上有标记就够，不算缺失
         } else {
-          chips += `<span class="chip chip-warn" title="写入时会因协议未知被拒绝，请在编辑里选择协议">协议未声明</span>`;
+          chips += `<span class="chip chip-warn" title="未声明协议：不需要转换时直接透传；若该源实际是其它协议，在 Codex/Claude 下可能被转错，可在编辑里声明">协议未声明</span>`;
         }
         const spec = [];
         if (m.maxInputTokens) spec.push(`上下文 ${fmtTokens(m.maxInputTokens)}`);
@@ -2736,6 +2737,10 @@
    * 先预览再落盘：推断依据只是 URL 字面量，用户应当先看一眼结论。
    * 只补「协议未知」的模型，已有声明的绝不覆盖（后端 applyProtocolFill
    * 落盘前会再确认一次）。
+   *
+   * 注意这不是「修复错误」——没声明协议的模型照样能切换（不需要转换时
+   * 就是直连透传）。补声明是为了让网关明确知道「该把什么协议转成什么协议」，
+   * 少靠 host 指纹猜。
    */
   async function openProtocolFillModal() {
     await guarded(async () => {
@@ -2777,7 +2782,9 @@
 
       const box = document.createElement('div');
       box.innerHTML =
-        `<p class="hint-text">依据模型 URL 的端点路径推断（如 <code>/chat/completions</code> → chat、` +
+        `<p class="hint-text">协议声明的用途：告诉网关「把什么协议转成什么协议」。` +
+        `不需要转换的请求本来就是直连透传，所以未声明的模型也能正常使用 —— ` +
+        `补上只是让网关少猜。<br />依据模型 URL 的端点路径推断（如 <code>/chat/completions</code> → chat、` +
         `<code>/responses</code> → responses）。只补协议未知的模型，已有声明的不会被改动；写前自动备份。</p>` +
         `<div class="proto-list">${rows}</div>` +
         (skips.length

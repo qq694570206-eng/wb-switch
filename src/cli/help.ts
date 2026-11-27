@@ -35,10 +35,10 @@ ${b('源管理')}
   wb-switch remove <名称>          ${g('删除源（默认移入 backups 以便恢复）')}
   wb-switch export [名称]          ${g('导出源为 JSON（默认输出到 stdout）')}
   wb-switch import <文件> [名称]   ${g('从 JSON 文件导入源')}
-  wb-switch protocol-fill          ${g('预览：按 URL 端点推断并补全模型协议声明')}
+  wb-switch protocol-fill          ${g('预览：按 URL 端点补协议声明（可选优化，不做也能切换）')}
   wb-switch protocol-fill --apply  ${g('写回推断出的协议（写前自动备份）')}
   wb-switch protocol-fill --profile <源名> --set chat
-                                    ${g('显式声明：给该源下协议未知的模型统一标协议')}
+                                    ${g('显式声明：给该源下协议未声明的模型统一标协议')}
 
 ${b('迁移与导入')}
   wb-switch migrate                 ${g('把旧 sources.json 批量迁移为 profiles')}

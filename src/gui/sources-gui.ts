@@ -203,9 +203,10 @@ export function setSourceProtocolGui(id: string, protocol: WireProtocol | null):
  * `apply=false` 只返回计划（界面先给用户看要改哪些），
  * `apply=true` 才落盘，并且**写前自动备份**。
  *
- * 为什么界面需要这个入口：写入层对协议未知的模型拒绝写入，而没绑源的
- * 旧模型在源管理里根本没有可标记的对象。只有「模型编辑 → 协议」一条小路，
- * 模型一多就没法用了。
+ * 这是可选优化而非修复：协议声明只用于告诉网关「把什么协议转成什么协议」，
+ * 不转换的请求本来就走直连透传，未声明的模型照样能切换。
+ * 但没绑源的旧模型在源管理里没有可标记的对象，只有「模型编辑 → 协议」
+ * 一条小路，模型一多就没法用——所以界面上需要一个批量入口。
  */
 export function fillProtocolsGui(apply: boolean): {
   applied: boolean;

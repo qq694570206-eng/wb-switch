@@ -157,18 +157,14 @@ eq('二次运行不写文件', applied2.files, 0);
   eq('写盘后仍是模型自己的 id', written?.[0]?.id, 'chat-m');
   eq('直连（chat 源 + WorkBuddy）时 url 不被替换', written?.[0]?.url, 'https://a.com/v1/chat/completions');
 
-  // 反向：把声明去掉就应该被拒
+  // 反向：去掉声明也能写 —— 协议声明不是写入资格，只是给网关的转换说明。
+  // （URL 里的 /chat/completions 本身就是证据，WorkBuddy 说 chat → 直连）
   const { wireProtocol: _drop, ...noDecl } = chatM;
-  let rejected = false;
-  let msg = '';
-  try {
-    applyProfileToTarget({ target: t, root: WB, profile: { name: 'no-decl', models: [noDecl] }, mode: 'switch', updateState: false });
-  } catch (e) {
-    msg = String(e?.message ?? '');
-    rejected = /未标记协议/.test(msg);
-  }
-  ok('未声明协议的模型仍被拒绝写入', rejected, '严格策略不能被补全工具悄悄放宽');
-  ok('拒绝时给出补全命令的指引', /protocol-fill/.test(msg), '没绑源的旧数据在源管理里找不到入口，必须指对路');
+  const r2 = applyProfileToTarget({
+    target: t, root: WB, profile: { name: 'no-decl', models: [noDecl] }, mode: 'switch', updateState: false,
+  });
+  ok('未声明协议的模型照样能写入（不需要转换就透传）', r2.modelCount === 1, JSON.stringify(r2));
+  eq('未声明时 url 保持原样', t.readModels()?.[0]?.url, 'https://a.com/v1/chat/completions');
 }
 {
   // 带 wireProtocol 才能写：证明补全结果确实被写入层认

@@ -1,28 +1,29 @@
 /**
- * 协议补全：给「协议未知」的模型补一条 wireProtocol 声明。
+ * 协议补全：给模型补一条 `wireProtocol` 声明。
  *
- * ## 为什么需要这个工具
+ * ## 协议声明的唯一用途
  *
- * 写入层对协议未知的模型是**拒绝写入**的（见 targets/routing.ts 的
- * UnknownProtocolPolicy）。理由是硬伤：不知道源说哪个协议，就无法判断
- * 该直连还是该走网关；两条路都会写下一个「切换显示成功、一发消息就 404」
- * 的配置，而用户几乎不可能把故障和切换联系起来。
+ * 它**不是写入前的资格校验**。声明的作用只有一个：告诉网关
+ * 「把什么协议转换成什么协议」（egress 的 L1 显式配置会直接认它）。
  *
- * 但拒绝写入有个前提必须成立——**用户有办法把协议标上**。旧数据（以及
- * 没走源管理导入的模型）没有 sourceId，只能落到匿名源推导，而匿名源的
- * protocolSupport 恒为空、嗅探对 derived 源也不落盘。也就是说这类模型
- * 一个可用的标记入口都没有，拒绝写入等于永久锁死。
+ * 不需要转换的请求本来就是直连透传，跟有没有声明无关：
+ *   源协议 = 目标协议（或压根判断不出差异）→ 直接调上游
+ *   源协议 ≠ 目标协议 → 才需要网关转换，此时才需要知道 from/to
  *
- * 本模块补的就是这条路：url 里如果带**明确的端点路径**，协议其实是已知的
- * （`/chat/completions` 只可能是 chat，`/responses` 只可能是 responses），
- * 那就直接把结论写进模型级 `wireProtocol`（`ModelEntry` 已有字段，
- * 网关 egress 的 L1 显式配置会直接认它，与运行时判定同源）。
+ * 写入层的判定顺序是「模型声明 → 源声明 → URL 端点证据 → 直连透传」，
+ * 也就是说没有声明的模型**照样能写、照样能用**，只是把「该不该转换」
+ * 交给 URL 证据或直接透传。
  *
- * ## 推断原则：只认明确证据，不猜
+ * ## 那这个工具用来干什么
  *
- * `https://x.com/v1` 这种 base 地址**不推断**——客户端到底往后面拼哪个
- * 端点，只有它自己知道，猜错就是把一个错误结论焊进用户配置。这类模型
- * 仍然留在「跳过」里，等用户自己标。
+ * 补声明能带来两个实际收益：
+ *   1. 让「需要转换」的判断有据可依（尤其是 URL 只有 base 的源，
+ *      客户端到底拼哪个端点看不出来）
+ *   2. 让网关不必靠 host 指纹去猜上游协议
+ *
+ * 本模块按证据强度分两层：
+ *   · URL 带明确端点路径（`/chat/completions`、`/responses`…）→ 自动推断
+ *   · URL 只有 base（Codex 的 base_url 天然如此）→ 由用户用 `--set` 显式声明
  */
 
 import fs from 'node:fs';
@@ -33,6 +34,12 @@ import { targetsDataRoot, wbSwitchHome } from '../paths.js';
 import { backupFile, readJson, stringifyJson, writeFileAtomic } from '../fsutil.js';
 import { TARGET_IDS } from '../targets/index.js';
 import { protocolsOfModel } from '../targets/routing.js';
+import { inferProtocolFromUrl } from './protocol-infer.js';
+import type { ProtocolGuess } from './protocol-infer.js';
+
+// 保持对外签名不变：调用方（CLI / GUI / 测试）一直从本模块取推断函数。
+export { inferProtocolFromUrl };
+export type { ProtocolGuess };
 
 /** 一处可补的协议声明 */
 export interface FillCandidate {
@@ -73,55 +80,7 @@ export interface FillResult {
   backups: string[];
 }
 
-/** 推断结果 */
-export interface ProtocolGuess {
-  protocol: WireProtocol;
-  basis: string;
-}
-
-/**
- * 从 url 推断协议。
- *
- * 判据只有「端点路径」和「已知的协议专用域名」，两者都是强信号：
- *   · `/chat/completions`、`/completions` —— OpenAI 兼容的 chat 端点
- *   · `/responses`                        —— OpenAI responses 端点
- *   · `/messages`、api.anthropic.com      —— Anthropic 原生
- *   · `:generateContent`、generativelanguage.googleapis.com —— Gemini 原生
- *
- * 拿不到这些证据时返回 null（例如只有 `/v1` 的 base 地址）。
- */
-export function inferProtocolFromUrl(url: string): ProtocolGuess | null {
-  const raw = typeof url === 'string' ? url.trim() : '';
-  if (!raw) return null;
-
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    // 不是合法 URL（可能是相对路径或写错的地址）：不做任何推断
-    return null;
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  const pathname = parsed.pathname.replace(/\/+$/, '').toLowerCase();
-
-  if (pathname.endsWith('/chat/completions')) return { protocol: 'chat', basis: '路径以 /chat/completions 结尾' };
-  if (pathname.endsWith('/responses')) return { protocol: 'responses', basis: '路径以 /responses 结尾' };
-  if (pathname.endsWith('/messages')) return { protocol: 'anthropic', basis: '路径以 /messages 结尾' };
-  if (pathname.includes(':generatecontent')) {
-    return { protocol: 'gemini', basis: '路径含 :generateContent' };
-  }
-
-  // 裸 base 地址：只有域名能作为证据时才推断
-  if (host === 'api.anthropic.com') return { protocol: 'anthropic', basis: '域名 api.anthropic.com 只提供 Anthropic 原生协议' };
-  if (host === 'generativelanguage.googleapis.com') {
-    return { protocol: 'gemini', basis: '域名 generativelanguage.googleapis.com 只提供 Gemini 原生协议' };
-  }
-  // `/completions` 放在最后：它是 chat 的旧式写法，容易被 `/chat/completions` 前缀匹配走
-  if (pathname.endsWith('/completions')) return { protocol: 'chat', basis: '路径以 /completions 结尾' };
-
-  return null;
-}
+/** 推断结果（定义在 protocol-infer，这里只做转出） */
 
 /** 一个 target 的 profiles 目录 */
 function profilesDirOf(targetId: string): string {
@@ -170,7 +129,7 @@ export function scanProfiles(): ScannedProfile[] {
 }
 
 /**
- * 批量给指定源下的**所有协议未知模型**写同一条协议声明。
+ * 批量给指定源下的**所有未声明协议**的模型写同一条协议声明。
  *
  * 用于 URL 里没有端点证据的场景：Codex 的 base_url 天然只有域名
  * （`https://token.sensenova.cn`），按端点推断永远推不出来，而这类源
