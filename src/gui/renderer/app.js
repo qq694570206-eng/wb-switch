@@ -430,6 +430,13 @@
             <span class="mc-name">${esc(m.name || m.id)}</span>
             ${m.name && m.name !== m.id ? `<span class="mc-id">${esc(m.id)}</span>` : ''}
             <span class="mc-vendor">${esc(m.vendor || '未标注')}</span>
+            ${
+              m.sourceId
+                ? m.sourceMissing
+                  ? `<span class="tag tag-warn" title="源 ${esc(m.sourceId)} 已不存在">绑定失效</span>`
+                  : `<span class="tag tag-info" title="地址与 Key 由源「${esc(m.sourceLabel)}」统一提供">跟随源 ${esc(m.sourceLabel)}</span>`
+                : ''
+            }
           </div>
           <div class="mc-grid">
             <div class="field">
@@ -2517,6 +2524,7 @@
             <button class="btn btn-quiet btn-sm" data-act="sniff">嗅探</button>
             <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
             <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
+            <button class="btn btn-quiet btn-sm" data-act="usage" title="哪些模型在用这个源">引用</button>
             <button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>
           </div>
         </div>`;
@@ -2533,6 +2541,7 @@
           if (act === 'sniff') void doSniffSource(id);
           else if (act === 'edit') openSourceEditModal(src);
           else if (act === 'protocol') openProtocolModal(src);
+          else if (act === 'usage') void openSourceUsage(src);
           else if (act === 'remove') void doRemoveSource(src);
         };
       });
@@ -2647,6 +2656,35 @@
           },
         },
       ],
+    });
+  }
+
+  /** 查看哪些模型在引用这个源（也是删除前的安全检查） */
+  async function openSourceUsage(src) {
+    await guarded(async () => {
+      const b = await call(api.bindings());
+      const mine = b.bindings.filter((x) => x.sourceId === src.id);
+      const groups = new Map();
+      for (const x of mine) {
+        const k = `${x.target}/${x.profile}`;
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(x.modelId);
+      }
+      const body = mine.length
+        ? `<p class="hint-text">共 ${mine.length} 个模型绑定到「${esc(src.label)}」。修改该源的地址或 Key，这些模型会一起变化。</p>` +
+          [...groups.entries()]
+            .map(
+              ([k, ids]) =>
+                `<div class="form-row"><label>${esc(k)}</label><div class="v mono">${ids.map(esc).join(', ')}</div></div>`,
+            )
+            .join('')
+        : `<p class="hint-text">没有模型绑定到「${esc(src.label)}」。删除它不会影响任何模型。</p>`;
+
+      openModal({
+        title: `「${src.label}」的引用`,
+        body,
+        footer: [{ label: '关闭', className: 'btn btn-quiet', onClick: () => closeModal() }],
+      });
     });
   }
 

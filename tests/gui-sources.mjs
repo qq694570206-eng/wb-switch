@@ -209,6 +209,69 @@ try {
     }
     ok('非 http(s) 地址被拒绝', threw);
   }
+
+  // ── 10. 模型 ↔ 源 绑定（界面上的「跟随源」标签与引用查询）──
+  {
+    const { saveProfile, loadProfile } = await import(path.join(HERE, '..', 'dist', 'profiles.js'));
+    const srcBind = store.upsertSource({ baseUrl: 'https://bind.example.com/v1', apiKey: 'sk-bind-key', label: '绑定测试源' });
+
+    saveProfile(WB, {
+      name: 'bindprof',
+      models: [
+        { id: 'b1', name: 'b1', url: 'https://old/v1', apiKey: 'sk-old' },
+        { id: 'b2', name: 'b2', url: 'https://old2/v1', apiKey: 'sk-old2' },
+      ],
+    });
+
+    // 只绑定 b1
+    const r = svc.bindModelsGui('bindprof', ['b1'], srcBind.id);
+    ok('绑定计数正确', r.bound === 1, JSON.stringify(r));
+
+    const prof = loadProfile(WB, 'bindprof');
+    ok('b1 已带 sourceId', prof.models[0].sourceId === srcBind.id, JSON.stringify(prof.models[0].sourceId));
+    ok('b1 的 url 已物化为源地址', prof.models[0].url === 'https://bind.example.com/v1/chat/completions', prof.models[0].url);
+    ok('b1 的 Key 已物化为源 Key', prof.models[0].apiKey === 'sk-bind-key', prof.models[0].apiKey);
+    ok('b2 未受影响', !prof.models[1].sourceId && prof.models[1].apiKey === 'sk-old2', JSON.stringify(prof.models[1]));
+
+    // ModelView 要能显示「跟随源」
+    const detail = svc.getProfile('bindprof');
+    const v1 = detail.models.find((m) => m.id === 'b1');
+    ok('ModelView 带 sourceId', v1.sourceId === srcBind.id);
+    ok('ModelView 带源名（界面显示「跟随源 X」）', v1.sourceLabel === '绑定测试源', String(v1.sourceLabel));
+    ok('ModelView 未标失效', !v1.sourceMissing);
+    const v2 = detail.models.find((m) => m.id === 'b2');
+    ok('未绑定模型没有 sourceId', !v2.sourceId);
+
+    // 引用查询
+    const b = svc.getBindingsGui();
+    const mine = b.bindings.filter((x) => x.sourceId === srcBind.id);
+    ok('引用列表包含 b1', mine.some((x) => x.modelId === 'b1'), JSON.stringify(mine));
+    ok('引用列表不含 b2', !mine.some((x) => x.modelId === 'b2'));
+
+    // 解绑：sourceId 消失但 url/key 保留
+    const r2 = svc.bindModelsGui('bindprof', ['b1'], null);
+    ok('解绑计数正确', r2.unbound === 1, JSON.stringify(r2));
+    const prof2 = loadProfile(WB, 'bindprof');
+    ok('解绑后 sourceId 消失', !prof2.models[0].sourceId, JSON.stringify(prof2.models[0]));
+    ok('解绑后 Key 仍保留（不静默清空）', Boolean(prof2.models[0].apiKey), JSON.stringify(prof2.models[0]));
+
+    // 失效绑定：源删掉后 ModelView 应标出来。
+    // 注意：不能直接 removeSource —— 有引用时会被拒绝（这本身是正确行为）。
+    // 真实场景是「快照里留了旧 sourceId，但源早已被删」，这里直接构造该状态。
+    svc.bindModelsGui('bindprof', ['b1'], srcBind.id);
+    {
+      const p = loadProfile(WB, 'bindprof');
+      // 先把引用摘掉（模拟用户在某处手工清掉了引用），再删源
+      const cleared = p.models.map((m) => ({ ...m, sourceId: 'ghost-source-id' }));
+      saveProfile(WB, { ...p, models: cleared });
+      // 现在源可以删了（已无引用）
+      store.removeSource(srcBind.id);
+    }
+    const detail2 = svc.getProfile('bindprof');
+    const vv = detail2.models.find((m) => m.id === 'b1');
+    ok('源删除后 ModelView 标记失效', vv.sourceMissing === true, JSON.stringify({ id: vv.sourceId, missing: vv.sourceMissing }));
+    ok('失效绑定出现在绑定总览', svc.getBindingsGui().orphanCount >= 1, String(svc.getBindingsGui().orphanCount));
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

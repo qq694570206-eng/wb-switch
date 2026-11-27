@@ -37,6 +37,17 @@ export interface ModelEntry {
    * 字段不出现时行为与旧版完全一致——这是向后兼容的关键。
    */
   wireProtocol?: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'auto';
+  /**
+   * 绑定的上游源 id（源管理层）。
+   *
+   * 给了它：写入目标工具前会用该源的 baseUrl/apiKey 覆盖本条的 url/apiKey，
+   * 这样同一个上游的多个模型共享一份凭据，改 Key 只改一处。
+   * 不给（缺省）：本条自带 url/apiKey，行为与旧版逐字一致。
+   *
+   * 注意：这个字段不会写给被管理的客户端（它们不认识它），
+   * 只在 wb-switch 自己的源快照里存在。
+   */
+  sourceId?: string;
   /** 保留未知字段，切换时原样写回，避免丢失新版客户端的配置项 */
   [key: string]: unknown;
 }

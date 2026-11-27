@@ -93,6 +93,8 @@ import {
   setRuleEnabledGui,
   removeRuleGui,
   protocolDiagnostics,
+  bindModelsGui,
+  getBindingsGui,
   type ComboSourceView,
 } from './service.js';
 import type { SeqConfig } from '../gateway/sequence.js';
@@ -655,6 +657,12 @@ function registerIpc(): void {
   ipcMain.handle('wb:ruleEnable', (_e, id: string, enabled: boolean) => handle(() => setRuleEnabledGui(id, enabled)));
   ipcMain.handle('wb:ruleRemove', (_e, id: string) => handle(() => removeRuleGui(id)));
   ipcMain.handle('wb:protocolDiagnostics', (_e, need: string) => handle(() => protocolDiagnostics(need as never)));
+
+  // ── 模型 ↔ 源 绑定 ──
+  ipcMain.handle('wb:bindModels', (_e, profileName: string, modelIds: string[] | null, sourceId: string | null) =>
+    handle(() => bindModelsGui(profileName, modelIds, sourceId)),
+  );
+  ipcMain.handle('wb:bindings', () => handle(() => getBindingsGui()));
 }
 
 // ─────────────────────────── 生命周期 ───────────────────────────

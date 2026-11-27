@@ -161,6 +161,7 @@ const STRING_FLAGS = new Set([
   'protocol',
   'source',
   'scope',
+  'url-match',
   'model2',
   'profile2',
   'model3',

@@ -111,6 +111,11 @@ const api = {
   ruleEnable: (id: string, enabled: boolean) => ipcRenderer.invoke('wb:ruleEnable', id, enabled),
   ruleRemove: (id: string) => ipcRenderer.invoke('wb:ruleRemove', id),
   protocolDiagnostics: (need: string) => ipcRenderer.invoke('wb:protocolDiagnostics', need),
+
+  // ── 模型 ↔ 源 绑定 ──
+  bindModels: (profileName: string, modelIds: string[] | null, sourceId: string | null) =>
+    ipcRenderer.invoke('wb:bindModels', profileName, modelIds, sourceId),
+  bindings: () => ipcRenderer.invoke('wb:bindings'),
   onTraySwitched: (cb: (name: string) => void) => {
     ipcRenderer.on('wb:tray-switched', (_e, name: string) => cb(name));
   },

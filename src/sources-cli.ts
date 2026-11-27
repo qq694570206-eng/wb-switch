@@ -6,6 +6,8 @@
  * 而不是各自实现一遍。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { c, warn, heading, ok } from './ui.js';
 import { ExitCode, UsageError } from './errors.js';
 import {
@@ -21,7 +23,11 @@ import {
 import { sniffAndPersist } from './sources/sniff.js';
 import { judgeAll, supportMatrix } from './sources/select.js';
 import { readRules, upsertRule, removeRule, isConversionImplemented } from './translate/rules.js';
+import { bindModelToSource, sourceUsage, findOrphanBindings } from './sources/bind.js';
+import { loadProfile, saveProfile } from './profiles.js';
+import { resolveRootArg, wbSwitchHome } from './paths.js';
 import type { WireProtocol } from './sources/types.js';
+import type { ModelEntry } from './types.js';
 
 const PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
 
@@ -145,6 +151,59 @@ export async function cmdSources(a: Args): Promise<number> {
       return ExitCode.OK;
     }
 
+    case 'use':
+    case 'bind': {
+      // 把某源快照里的模型批量绑定到一个上游源
+      const profileName = a.positional[2];
+      if (!profileName) {
+        throw new UsageError('用法：wb-switch sources use <源快照名> --source <源 id> [--url-match <字符串>]');
+      }
+      const srcId = str(a, 'source') ?? str(a, 'id');
+      if (!srcId) throw new UsageError('需要 --source <源 id>');
+      const src = resolve(a, srcId);
+      const root = resolveRootArg(str(a, 'config-dir'));
+      const prof = loadProfile(root, profileName);
+      const match = str(a, 'url-match');
+
+      let n = 0;
+      const models = prof.models.map((m) => {
+        // url-match 只绑定匹配的模型（一个源快照里可能混了多个上游）
+        if (match && !String(m.url ?? '').includes(match)) return m;
+        n++;
+        return bindModelToSource(m, src.id);
+      });
+      if (!n) {
+        warn(`没有模型被绑定（${match ? `url 不含「${match}」` : '源为空'}）。`);
+        return ExitCode.OK;
+      }
+      saveProfile(root, { ...prof, models });
+      ok(`已把「${profileName}」里 ${n} 个模型绑定到源「${src.label}」`);
+      process.stdout.write(`  ${c.gray('写入目标时会用源地址')} ${src.baseUrl}\n`);
+      return ExitCode.OK;
+    }
+
+    case 'usage': {
+      const snaps = collectSnapshots();
+      const which = a.positional[2];
+      const targets = which ? [resolve(a, which)] : listAllSources().filter((s) => !s.anonymous);
+      heading('源被引用情况');
+      for (const s of targets) {
+        const u = sourceUsage(s.id, snaps);
+        process.stdout.write(`  ${c.bold(s.label)}  ${u.total ? `${u.total} 个模型` : c.gray('未被引用')}\n`);
+        for (const p of u.byProfile) {
+          process.stdout.write(`    ${c.gray(`${p.target}/${p.profile}`)}: ${p.models.join(', ')}\n`);
+        }
+      }
+      const orphans = findOrphanBindings(snaps);
+      if (orphans.length) {
+        warn(`发现 ${orphans.length} 个失效绑定（源的 id 已不存在）：`);
+        for (const o of orphans) {
+          process.stdout.write(`  ${c.gray(`${o.target}/${o.profile}`)} ${o.modelId} → ${o.sourceId}\n`);
+        }
+      }
+      return ExitCode.OK;
+    }
+
     case 'matrix': {
       const rows = supportMatrix();
       if (has(a, 'json')) {
@@ -170,7 +229,7 @@ export async function cmdSources(a: Args): Promise<number> {
     }
 
     default:
-      throw new UsageError(`未知子命令：sources ${sub}。可用：list / add / rm / sniff / protocol / matrix`);
+      throw new UsageError(`未知子命令：sources ${sub}。可用：list / add / rm / sniff / protocol / matrix / use / usage`);
   }
 }
 
@@ -268,6 +327,40 @@ function assertProtocol(p: string): void {
   if (!PROTOCOLS.includes(p as WireProtocol)) {
     throw new UsageError(`未知协议「${p}」。可用：${PROTOCOLS.join('、')}`);
   }
+}
+
+/**
+ * 收集所有 target 的源快照（供「源被引用情况」与失效绑定检查）。
+ *
+ * 直接读磁盘：要覆盖用户所有已配置的上游，而不只是当前 target。
+ */
+function collectSnapshots(): { target: string; profile: string; models: ModelEntry[] }[] {
+  const out: { target: string; profile: string; models: ModelEntry[] }[] = [];
+  const root = path.join(wbSwitchHome(), 'targets');
+  let dirs: string[] = [];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const t of dirs) {
+    const pdir = path.join(root, t, 'profiles');
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8')) as { models?: ModelEntry[] };
+        if (Array.isArray(raw.models)) out.push({ target: t, profile: f.replace(/\.json$/, ''), models: raw.models });
+      } catch {
+        /* 跳过损坏快照 */
+      }
+    }
+  }
+  return out;
 }
 
 function mask(key: string): string {

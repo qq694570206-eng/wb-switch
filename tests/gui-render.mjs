@@ -144,6 +144,17 @@ function modeClass(m) {
   ok('规则空状态有文案', src.includes('还没有任何转换规则'), '空状态缺失');
 }
 
+// ── 9. 模型 ↔ 源 绑定的界面呈现 ──
+{
+  ok('模型卡片显示「跟随源」', src.includes('跟随源'), '未显示绑定状态');
+  ok('失效绑定显示警示标签', src.includes('绑定失效'), '未显示失效提示');
+  ok('源卡片有「引用」入口', src.includes('data-act="usage"'), '缺少引用查询入口');
+  ok('引用查询调用了 api.bindings', src.includes('api.bindings('), '未调用 bindings');
+  ok('引用弹窗处理了无引用情况', src.includes('删除它不会影响任何模型'), '缺少无引用提示');
+  ok('源名经过 esc() 转义', /\$\{esc\(m\.sourceLabel\)\}/.test(src), 'sourceLabel 未转义');
+  ok('sourceId 在 title 里也转义', /\$\{esc\(m\.sourceId\)\}/.test(src), 'sourceId 未转义');
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

@@ -19,6 +19,7 @@ import type { ModelEntry, Profile } from '../types.js';
 import { readState, setActive } from '../state.js';
 import type { TargetAdapter } from './types.js';
 import { ensureRoutesForModels, mergeComboIntoRoutes } from '../gateway/routes.js';
+import { materializeProfile } from '../sources/bind.js';
 
 /** 应用模式 */
 export type ApplyMode =
@@ -105,7 +106,19 @@ export interface ApplyOptions {
  * 不关心目标格式、是否需要补路由、state 指针怎么写。
  */
 export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
-  const { target, root, profile, mode } = options;
+  const { target, root } = options;
+  let { profile, mode } = options;
+
+  // 0) 源绑定物化：把 sourceId 解析成真实 url/apiKey（唯一解析点）
+  //    没有 sourceId 的模型原样保留 —— 旧数据零行为变更。
+  //    必须在补路由之前做：路由要用物化后的 url 判断 host。
+  const mat = materializeProfile(profile);
+  profile = mat.profile;
+  if (mat.warnings.length) {
+    for (const w of mat.warnings) {
+      console.warn(`[wb-switch] 模型 ${w.modelId} 的源绑定失效：${w.reason}`);
+    }
+  }
 
   if (!profile.models.length) {
     throw new Error(`源「${profile.name}」是空的，切换后目标工具将没有可用模型。`);

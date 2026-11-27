@@ -36,6 +36,7 @@ import { readSettings } from './settings.js';
 import { readState, setActive } from './state.js';
 import { createTargets, readCurrentTarget } from './targets/index.js';
 import { wbSwitchHome } from './paths.js';
+import { materializeModels } from './sources/bind.js';
 
 export interface SwitchOptions {
   /** 只演算不写入 */
@@ -169,12 +170,21 @@ export function switchTo(nameOrQuery: string, options: SwitchOptions = {}): Swit
   const rescue = backup ?? rollback;
 
   // 写入目标配置
+  // 物化：把 sourceId 解析成真实 url/apiKey，并剥掉 sourceId（客户端不认识它）。
+  // 放在这里而不是 applyProfileToTarget：WorkBuddy 走 switchTo 这条独立路径，
+  // 若只在 apply 里做，WB 的 models.json 就会漏进 sourceId 这个私有字段。
+  const materialized = materializeModels(profile.models);
+  for (const w of materialized.warnings) {
+    console.warn(`[wb-switch] 模型 ${w.modelId} 的源绑定失效：${w.reason}`);
+  }
+  const writeModels = materialized.models;
+
   try {
     if (current === null) {
       // 之前没有 models.json，直接按标准格式创建
-      writeFileAtomic(target, stringifyJson(profile.models, detectFormat(target)));
+      writeFileAtomic(target, stringifyJson(writeModels, detectFormat(target)));
     } else {
-      saveModels(target, profile.models);
+      saveModels(target, writeModels);
     }
   } catch (err) {
     throw new ConfigError(
@@ -195,7 +205,9 @@ export function switchTo(nameOrQuery: string, options: SwitchOptions = {}): Swit
     );
   }
 
-  if (written === null || !modelsEqual(written, profile.models)) {
+  // 校验对象必须是**实际写入的**物化结果，而不是源快照本身
+  // （快照含 sourceId、url 为占位值，与写盘内容天然不同）
+  if (written === null || !modelsEqual(written, writeModels)) {
     if (rescue) restoreFromBackup(root, rescue, false);
     throw new ConfigError(
       `写入后内容与源不一致，已${rescue ? '自动还原' : '中止'}。`,

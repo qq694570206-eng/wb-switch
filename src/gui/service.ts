@@ -85,6 +85,7 @@ import {
 } from '../sources/store.js';
 import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
+import { bindModelToSource, findOrphanBindings } from '../sources/bind.js';
 import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
 import type { WireProtocol } from '../sources/types.js';
 import { readCurrentModelsFor, isProfileInSync, findProfileBySelectedModel } from '../targets/sync.js';
@@ -121,6 +122,15 @@ export interface ModelView {
   reasoningEfforts: string[] | null;
   /** 未知字段，编辑时原样保留 */
   extra: Record<string, unknown>;
+  /**
+   * 绑定的上游源 id（源管理层）。
+   * 有值 = 该模型的 url/key 由源统一提供，改源即改全部绑定模型。
+   */
+  sourceId?: string;
+  /** 绑定源的展示名（源已删除时为空 but sourceId 仍在，说明是失效绑定） */
+  sourceLabel?: string;
+  /** 绑定的源是否已不存在（界面应提示修复） */
+  sourceMissing?: boolean;
 }
 
 export interface ProfileDetail {
@@ -236,6 +246,9 @@ export function toModelView(m: ModelEntry): ModelView {
   const efforts = Array.isArray(m.reasoning?.supportedEfforts)
     ? m.reasoning!.supportedEfforts!.filter((x): x is string => typeof x === 'string' && !!x)
     : null;
+  // 绑定源的展示信息（源已删除时为 null → 界面标「失效绑定」）
+  const sid = typeof m.sourceId === 'string' ? m.sourceId.trim() : '';
+  const srcInfo = sid ? findSource(sid) : null;
   return {
     id: String(m.id ?? ''),
     name: String(m.name ?? m.id ?? ''),
@@ -253,6 +266,13 @@ export function toModelView(m: ModelEntry): ModelView {
     maxOutputTokens: typeof m.maxOutputTokens === 'number' && Number.isFinite(m.maxOutputTokens) ? m.maxOutputTokens : null,
     reasoningEfforts: efforts && efforts.length ? efforts : null,
     extra,
+    ...(typeof m.sourceId === 'string' && m.sourceId.trim()
+      ? {
+          sourceId: m.sourceId.trim(),
+          ...(srcInfo ? { sourceLabel: srcInfo.label } : {}),
+          ...(srcInfo ? {} : { sourceMissing: true }),
+        }
+      : {}),
   };
 }
 
@@ -2053,4 +2073,95 @@ export function protocolDiagnostics(need: WireProtocol): {
     ...(v.upstreamProtocol ? { upstream: v.upstreamProtocol } : {}),
   }));
   return { need, rows };
+}
+
+/**
+ * 给某个源快照里的模型绑定/解绑上游源。
+ *
+ * 只改源快照（不碰目标配置文件）：绑定关系属于 wb-switch 自己的数据，
+ * 下次「切换」时才会物化到客户端配置。这样用户在界面上调整绑定时
+ * 不会意外改动 WorkBuddy 正在用的模型。
+ *
+ * @param modelIds 要操作的模型 id；省略 = 全部模型
+ * @param sourceId  绑定的源；null = 解绑（保留当前 url/key 作为独立配置）
+ */
+export function bindModelsGui(
+  profileName: string,
+  modelIds: string[] | null,
+  sourceId: string | null,
+): { name: string; bound: number; unbound: number } {
+  const root = getRoot();
+  const prof = loadProfile(root, profileName);
+  const want = modelIds && modelIds.length ? new Set(modelIds) : null;
+
+  let bound = 0;
+  let unbound = 0;
+  const models = prof.models.map((m) => {
+    const id = String(m.id ?? '');
+    if (want && !want.has(id)) return m;
+    if (sourceId) {
+      bound++;
+      return bindModelToSource(m, sourceId);
+    }
+    if (m.sourceId) unbound++;
+    return bindModelToSource(m, null);
+  });
+
+  saveProfile(root, { ...prof, models });
+  return { name: profileName, bound, unbound };
+}
+
+/** 绑定总览：哪些模型绑了源、哪些绑定已失效 */
+export function getBindingsGui(): {
+  bindings: { target: string; profile: string; modelId: string; sourceId: string; sourceLabel: string; missing: boolean }[];
+  orphanCount: number;
+} {
+  const snaps = collectAllSnapshots();
+  const bindings: { target: string; profile: string; modelId: string; sourceId: string; sourceLabel: string; missing: boolean }[] = [];
+  for (const s of snaps) {
+    for (const m of s.models) {
+      const sid = typeof m.sourceId === 'string' ? m.sourceId.trim() : '';
+      if (!sid) continue;
+      const src = findSource(sid);
+      bindings.push({
+        target: s.target,
+        profile: s.profile,
+        modelId: String(m.id ?? ''),
+        sourceId: sid,
+        sourceLabel: src?.label ?? '(已删除)',
+        missing: !src,
+      });
+    }
+  }
+  return { bindings, orphanCount: bindings.filter((b) => b.missing).length };
+}
+
+/** 读所有 target 的源快照（供绑定总览） */
+function collectAllSnapshots(): { target: string; profile: string; models: ModelEntry[] }[] {
+  const out: { target: string; profile: string; models: ModelEntry[] }[] = [];
+  const root = path.join(wbSwitchHome(), 'targets');
+  let dirs: string[] = [];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const t of dirs) {
+    const pdir = path.join(root, t, 'profiles');
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8')) as { models?: ModelEntry[] };
+        if (Array.isArray(raw.models)) out.push({ target: t, profile: f.replace(/\.json$/, ''), models: raw.models });
+      } catch {
+        /* 跳过损坏快照 */
+      }
+    }
+  }
+  return out;
 }
