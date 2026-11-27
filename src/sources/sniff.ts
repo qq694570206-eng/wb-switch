@@ -202,7 +202,17 @@ async function probeProtocol(baseUrl: string, apiKey: string, protocol: WireProt
   try {
     const res = await fetchRaw(url, apiKey, SNIFF_TIMEOUT_MS, { method: 'POST', body });
     const s = res.status;
-    if (s === 200) return { protocol, verdict: 'supported', status: s, detail: '端点存在且返回 200' };
+    if (s === 200) {
+      // 200 只说明「端点接受了请求」。gemini/chat 这类可能被网关兜底路由
+      // （任意路径都回 200），需要用响应形状二次确认，否则会误判成支持。
+      const shapeOk = looksLikeProtocolResponse(res.body, protocol);
+      return {
+        protocol,
+        verdict: shapeOk ? 'supported' : 'unknown',
+        status: s,
+        detail: shapeOk ? '端点存在且返回 200' : '200 但响应形状不符（可能是兜底路由）',
+      };
+    }
     if (s === 404 || s === 405) {
       return { protocol, verdict: 'unsupported', status: s, detail: `端点不存在（${s}）` };
     }
@@ -221,6 +231,38 @@ async function probeProtocol(baseUrl: string, apiKey: string, protocol: WireProt
     return { protocol, verdict: 'unknown', status: s, detail: `HTTP ${s}` };
   } catch (err) {
     return { protocol, verdict: 'unknown', status: 0, detail: `请求失败：${(err as Error).message}` };
+  }
+}
+
+/**
+ * 200 响应的形状是否像该协议的「正常返回或正常报错」。
+ *
+ * 目的：挡住「任意路径都回 200」的兜底网关，避免误判。
+ * 判定宽松——只要求响应里有该协议的特征字段，或者是个明确的错误对象。
+ */
+function looksLikeProtocolResponse(body: string, protocol: WireProtocol): boolean {
+  const t = body.trim();
+  if (!t) return false;
+  let j: unknown;
+  try {
+    j = JSON.parse(t);
+  } catch {
+    // 非 JSON（如 HTML 落地页、纯文本 404 页）→ 不可信
+    return false;
+  }
+  if (!j || typeof j !== 'object') return false;
+  const o = j as Record<string, unknown>;
+  // 明确的错误对象：说明端点存在且做了解析（模型名 probe 不存在是正常现象）
+  if (o.error) return true;
+  switch (protocol) {
+    case 'chat':
+      return Array.isArray(o.choices) || typeof o.object === 'string';
+    case 'responses':
+      return Array.isArray(o.output) || typeof o.object === 'string';
+    case 'anthropic':
+      return Array.isArray(o.content) || typeof o.type === 'string';
+    case 'gemini':
+      return Array.isArray(o.candidates) || 'promptFeedback' in o;
   }
 }
 

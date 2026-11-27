@@ -57,7 +57,8 @@ export const BUILTIN_RULES: TranslateRule[] = [
   { id: 'builtin-chat-responses', from: 'chat', to: 'responses', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 responses 上游' },
   { id: 'builtin-chat-anthropic', from: 'chat', to: 'anthropic', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 Anthropic 源' },
   { id: 'builtin-anthropic-chat', from: 'anthropic', to: 'chat', enabled: true, scope: { kind: 'global' }, note: 'Claude 客户端打到 chat 源' },
-  { id: 'builtin-responses-anthropic', from: 'responses', to: 'anthropic', enabled: true, scope: { kind: 'global' }, note: 'responses → anthropic（经 chat 中转，两次转换）' },
+  // 注意：responses→anthropic **没有**内置规则。它需要两跳（responses→chat→anthropic），
+  // 网关尚未实现多跳串联；留空比留一条「看着能用实际缺转换器」的规则更诚实。
 ];
 
 /**

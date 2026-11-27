@@ -80,6 +80,7 @@ import { readSettings, writeSettings } from './settings.js';
 import { cmdGateway } from './gateway/cli.js';
 import { cmdCombo, cmdAppend } from './combo-cli.js';
 import { cmdImage } from './image-cli.js';
+import { cmdSources, cmdTranslate } from './sources-cli.js';
 import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
@@ -155,6 +156,11 @@ const STRING_FLAGS = new Set([
   'port',
   'lines',
   'profile',
+  // 源管理与转换规则（sources / translate）
+  'label',
+  'protocol',
+  'source',
+  'scope',
   'model2',
   'profile2',
   'model3',
@@ -2115,6 +2121,12 @@ async function main(argv: string[]): Promise<number> {
       case 'image':
       case 'img':
         return await cmdImage(args);
+      case 'sources':
+      case 'src':
+        return await cmdSources(args);
+      case 'translate':
+      case 'tr':
+        return cmdTranslate(args);
       case 'mcp':
         await runMcpServer({ configDir: args.configDir });
         return ExitCode.OK;
