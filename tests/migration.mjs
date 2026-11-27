@@ -16,6 +16,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-migrate-'));
 
@@ -145,6 +148,41 @@ ok('报告列出网关数据', rep.items.some((i) => i.includes('网关数据'))
   check('wbSwitchHome', wbSwitchHome(), HOME);
   check('dataDir 指到 target 子目录', dataDir(WB_ROOT), path.join(HOME, 'targets', 'workbuddy'));
   check('gatewayDataDir 指到共享目录', gatewayDataDir(), path.join(HOME, 'gateway'));
+}
+
+// ───────────── 8. CLI 启动时会自动触发迁移（端到端）─────────────
+//
+// 这一段是补漏：上面 7 组都只测 ensureMigration **函数本身**，
+// 没有测「CLI 会不会调它」。阶段⑧清理未使用 import 时，
+// 恰好把 initTarget 里的迁移调用整块删掉了 —— 函数还好好地被导出、
+// 单测全绿，但用户升级后旧源不会自动迁移，界面里"源全没了"。
+// 所以必须有一条断言真正跑一遍 CLI。
+{
+  const { spawnSync } = await import('node:child_process');
+  const TMP2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-mig-cli-'));
+  const home2 = path.join(TMP2, 'home');
+  const wb2 = path.join(TMP2, 'wb');
+  fs.mkdirSync(path.join(wb2, 'wb-switch', 'profiles'), { recursive: true });
+  fs.writeFileSync(
+    path.join(wb2, 'wb-switch', 'profiles', 'legacy-src.json'),
+    JSON.stringify({ name: 'legacy-src', models: [{ id: 'lm', url: 'https://legacy.example.com/v1/chat/completions', apiKey: 'k' }] }),
+  );
+  fs.writeFileSync(path.join(wb2, 'models.json'), '[]\n');
+
+  const r = spawnSync('node', [path.join(HERE, '..', 'dist', 'cli.js'), 'list'], {
+    env: { ...process.env, WB_SWITCH_HOME: home2, WB_CONFIG_DIR: wb2 },
+    encoding: 'utf8',
+  });
+
+  // 迁移后新目录里应出现旧快照
+  ok(
+    'CLI 启动会自动迁移旧数据',
+    fs.existsSync(path.join(home2, 'targets', 'workbuddy', 'profiles', 'legacy-src.json')),
+  );
+  // 迁移提示应出现（stdout/stderr 任一）
+  ok('迁移时给出提示', /已迁移旧数据/.test(`${r.stdout}${r.stderr}`));
+
+  fs.rmSync(TMP2, { recursive: true, force: true });
 }
 
 fs.rmSync(TMP, { recursive: true, force: true });

@@ -352,6 +352,16 @@ export interface ResolvedBackend {
   model: string;
   url: string;
   apiKey: string;
+  /**
+   * 该后端归属的 target（workbuddy / codex …）。
+   *
+   * 为什么必须带上：健康表与顺序调度的状态键是「后端」，
+   * 而 `profile/model` 在不同 target 下**可以重名**。
+   * 不带 target 时，WorkBuddy 的 `ds/deepseek-chat` 被限流进冷却，
+   * Codex 的同名后端会被一起判为不可用 —— 一个 target 的故障
+   * 把另一个 target 的请求全部拖死（静默 502）。
+   */
+  target?: string;
   /** 解析失败原因（url/密钥缺失、协议不可用等） */
   error?: string;
   /**
@@ -362,6 +372,17 @@ export interface ResolvedBackend {
   sourceProtocols?: WireProtocol[];
   /** 命中的源 id（有 sourceId 时才有） */
   sourceId?: string;
+}
+
+/**
+ * 后端的**状态键**：健康表 / 冷却表 / 日志都用它。
+ *
+ * 必须带 target。只写 `profile/model` 会让两个 target 的同名后端
+ * 共用一个状态槽，导致跨 target 的故障传染（见 ResolvedBackend.target 注释）。
+ * 没有 target 时退回旧格式，保证旧数据/旧日志的兼容。
+ */
+export function backendStateKey(b: { target?: string; profile: string; model: string }): string {
+  return b.target ? `${b.target}/${b.profile}/${b.model}` : `${b.profile}/${b.model}`;
 }
 
 export function resolveBackends(
@@ -380,7 +401,7 @@ export function resolveBackends(
       if (b.sourceId) {
         const src = findSource(b.sourceId);
         if (!src) {
-          return { profile: b.profile, model: b.model, url: '', apiKey: '', sourceId: b.sourceId, error: `源 ${b.sourceId} 不存在` };
+          return { profile: b.profile, model: b.model, url: '', apiKey: '', sourceId: b.sourceId, ...(b.target ? { target: b.target } : {}), error: `源 ${b.sourceId} 不存在` };
         }
         return {
           profile: b.profile || src.label,
@@ -388,6 +409,8 @@ export function resolveBackends(
           url: src.chatUrl,
           apiKey: src.apiKey,
           sourceId: b.sourceId,
+          // target 决定状态键（健康/冷却），缺失时按未指定处理而不是猜
+          ...(b.target ? { target: b.target } : {}),
           sourceProtocols: effectiveProtocols(src),
         };
       }
@@ -400,19 +423,20 @@ export function resolveBackends(
         : loadProfile(root, b.profile);
       const entry = profile.models.find(m => m.id === b.model);
       if (!entry) {
-        return { profile: b.profile, model: b.model, url: '', apiKey: '', error: `源「${b.profile}」中没有模型 ${b.model}` };
+        return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: `源「${b.profile}」中没有模型 ${b.model}` };
       }
       if (!entry.url) {
-        return { profile: b.profile, model: b.model, url: '', apiKey: '', error: `模型 ${b.model} 未配置 url` };
+        return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: `模型 ${b.model} 未配置 url` };
       }
       return {
         profile: b.profile,
         model: b.model,
         url: entry.url,
         apiKey: String(entry.apiKey ?? ''),
+        ...(b.target ? { target: b.target } : {}),
       };
     } catch (err) {
-      return { profile: b.profile, model: b.model, url: '', apiKey: '', error: (err as Error).message };
+      return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: (err as Error).message };
     }
   });
 }

@@ -14,12 +14,13 @@ import path from 'node:path';
 import { UsageError, ConfigError } from '../errors.js';
 import type { ModelEntry, Profile } from '../types.js';
 import { modelsFile, resolveRootArg, wbSwitchHome, getActiveTargetId, setActiveTarget } from '../paths.js';
-import { prepareRoot } from '../switcher.js';import { readCurrentModelsFor, isProfileInSync } from '../targets/sync.js';
+import { prepareRoot } from '../switcher.js';
+import { ensureMigration } from '../migration.js';import { readCurrentModelsFor, isProfileInSync } from '../targets/sync.js';
 import { listTargets, readCurrentTarget, writeCurrentTarget, type TargetInfo, type TargetId, TARGET_IDS } from '../targets/index.js';
 import type { TargetAdapter } from '../targets/types.js';
 import { getTarget } from '../targets/index.js';
 import { c } from '../ui.js';
-import type { Args } from './args.js';
+import { has, type Args } from './args.js';
 
 /** 解析配置目录（命令行 > 环境 > 默认） */
 export function root(a: Args): string {
@@ -42,16 +43,42 @@ export function jsonOut(value: unknown): void {
 /**
  * 初始化目标（--target 临时覆盖全局设置）。
  * 必须在任何 getTarget 调用之前执行，否则会读到旧的全局设置。
+ *
+ * 注意这里做三件事，缺一不可：
+ *   1. 确定当前 target 并 setActiveTarget —— 之后所有路径函数都依赖它
+ *   2. --target 显式指定时**持久化**，否则下次启动又回到旧值
+ *   3. workbuddy 下顺带做一次旧数据迁移（幂等、增量、失败不阻塞）
+ *
+ * 第 3 点是阶段⑧清理未使用 import 时被误删的：当时只看到 ensureMigration
+ * 在文件里"只出现在 import 行"，就判定为死代码删掉了，连带删掉了整个迁移块。
+ * 教训：import 未使用有两种可能 —— 真死代码，或**唯一调用点被一起删了**。
+ * 判断依据应该是「删除后行为是否变化」，而不是「符号出现几次」。
  */
 export function initTarget(a: Args): string {
   const r = root(a);
-  const id = a.configDir ? undefined : undefined;
-  const override = typeof a.flags.get('target') === 'string' ? (a.flags.get('target') as string) : undefined;
-  if (override) {
-    if (!TARGET_IDS.includes(override as TargetId)) {
-      throw new UsageError(`未知目标工具「${override}」。可用：${TARGET_IDS.join('、')}`);
+  const explicit = typeof a.flags.get('target') === 'string' ? (a.flags.get('target') as string) : undefined;
+  let id: string;
+  if (explicit) {
+    if (!TARGET_IDS.includes(explicit as TargetId)) {
+      throw new UsageError(`未知目标工具「${explicit}」。可用：${TARGET_IDS.join('、')}`);
     }
-    setActiveTarget(override as TargetId);
+    id = explicit;
+    writeCurrentTarget(wbSwitchHome(), id as TargetId);
+  } else {
+    id = readCurrentTarget(wbSwitchHome());
+  }
+  setActiveTarget(id);
+
+  // 迁移旧数据（只对 workbuddy 有意义；其它 target 无旧数据）
+  if (id === 'workbuddy') {
+    try {
+      const rep = ensureMigration(r);
+      if (rep.migrated && !has(a, 'json')) {
+        process.stderr.write(`  ${c.gray('已迁移旧数据到')} ${rep.to}${c.gray('：')}${rep.items.join('、')}\n`);
+      }
+    } catch {
+      /* 迁移失败不阻塞主流程 */
+    }
   }
   return r;
 }

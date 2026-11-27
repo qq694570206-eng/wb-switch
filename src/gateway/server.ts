@@ -18,12 +18,12 @@ import { request as httpsRequest } from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readRoutes, resolveBackends, deriveImagesUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteEntry, type ResolvedBackend } from './routes.js';
+import { readRoutes, resolveBackends, deriveImagesUrl, backendStateKey, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteEntry, type ResolvedBackend } from './routes.js';
 import { loadProfile, loadProfileInTarget } from '../profiles.js';
 import { gatewayDataDir } from '../paths.js';
 import { chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
-import { readRules as readRuleTable, canTranslate } from '../translate/rules.js';
+import { readRules as readRuleTable } from '../translate/rules.js';
 import { decide, ruleAllows } from '../translate/decide.js';
 import { planPath, type ConversionPath } from '../translate/plan.js';
 import { getTranslator } from '../translate/registry.js';
@@ -536,7 +536,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
       // v3：组内全部模型都在冷却期 → 快速失败，不再逐个打已知不可用的源
       if (ordered.length === 0) {
-        const remains = usable.map(b => seq.cooldownRemainMs(`${b.profile}/${b.model}`));
+        const remains = usable.map(b => seq.cooldownRemainMs(backendStateKey(b)));
         const cooling = usable.map((b, i) => `${b.profile}/${b.model}:${remains[i]}ms`).join(', ');
         const minRemain = Math.max(1000, Math.min(...remains));
         // 503 + Retry-After：让客户端知道「等多久再来」，而不是盲目重试把冷却又撑爆
@@ -573,7 +573,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         }
 
         const backend = ordered[i]!;
-        const bKey = `${backend.profile}/${backend.model}`;
+        // 状态键必须带 target：不同 target 的同名后端不能共用健康/冷却槽
+        const bKey = backendStateKey(backend);
         const isLast = i === ordered.length - 1;
 
         /**
@@ -808,7 +809,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         target = new URL(deriveProtocolUrl(backend.url, upstreamProtocol));
       }
       const backendLabel = `${backend.profile}/${backend.model}`;
-      const bKey = backendLabel;
+      // 日志用可读 label；状态键带 target（见 backendStateKey 注释）
+      const bKey = backendStateKey(backend);
       /** 客户端侧已经用 SSE 开了流：状态码已发出，失败只能用 error 事件表达 */
       const streamOpened = !!streamFlow?.opened;
 
@@ -1259,7 +1261,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       ht: BackendHealthTable,
     ): ResolvedBackend[] {
       // v3 顺序调度：严格按组内配置顺序；冷却中/限流的模型剔除，避免反复打不可用源
-      const seqOrdered = seq.order(usable, b => `${b.profile}/${b.model}`);
+      const seqOrdered = seq.order(usable, b => backendStateKey(b));
       if (seqOrdered.length === 0) return []; // 全部冷却：调用方快速失败
       if (scheduling === 'round-robin') {
         const cur = cursors.get(route.alias) ?? 0;
@@ -1271,7 +1273,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const healthy: ResolvedBackend[] = [];
       const cooling: ResolvedBackend[] = [];
       for (const b of seqOrdered) {
-        const key = `${b.profile}/${b.model}`;
+        const key = backendStateKey(b);
         ht.tryEnterHalfOpen(key);
         if (ht.isAvailable(key)) healthy.push(b);
         else cooling.push(b);

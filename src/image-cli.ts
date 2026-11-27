@@ -18,15 +18,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { c, fail, heading, ok, warn } from './ui.js';
-import { addRoute, readRoutes, removeRoute, routesFile, validateAlias, type RouteBackend } from './gateway/routes.js';
+import { addRoute, readRoutes, removeRoute, validateAlias, type RouteBackend } from './gateway/routes.js';
 import { gatewayBase } from './gateway/link.js';
 import { getDaemonStatus, startDaemon, pingGateway } from './gateway/daemon.js';
 import { loadProfile, listProfileNames, saveProfile } from './profiles.js';
 import { probeModel, updateHealth } from './gateway/probe.js';
 import type { Args } from './gateway/cli-bridge.js';
-import { resolveRootArg } from './paths.js';
+import { resolveRootArg, getActiveTargetId } from './paths.js';
 
 const has = (a: Args, k: string) => a.flags.has(k) && a.flags.get(k) !== false;
 const str = (a: Args, k: string): string | undefined => {
@@ -149,10 +148,10 @@ async function cmdRouteAdd(args: Args, root: string): Promise<number> {
         // 400（prompt 校验失败）说明端点存在且鉴权通过
         if (r.status === 'fail' && r.code === 400) {
           process.stdout.write(`    ${c.green('✓')} 端点可达（鉴权通过）\n`);
-          updateHealth(root, `${b.profile}/${b.model}`, { ...r, status: 'pass', reason: '图片端点可达' });
+          updateHealth(root, `${getActiveTargetId()}/${b.profile}/${b.model}`, { ...r, status: 'pass', reason: '图片端点可达' });
           continue;
         }
-        updateHealth(root, `${b.profile}/${b.model}`, r);
+        updateHealth(root, `${getActiveTargetId()}/${b.profile}/${b.model}`, r);
         if (r.status === 'pass') process.stdout.write(`    ${c.green('✓')} ${r.reason}\n`);
         else if (r.status === 'degraded') process.stdout.write(`    ${c.yellow('△')} ${r.reason}\n`);
         else {

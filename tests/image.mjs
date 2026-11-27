@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
+import net from 'node:net';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-img-test-'));
 const CLI = path.resolve('dist/cli.js');
@@ -33,6 +34,26 @@ function gatewayPath(...seg) {
 function check(name, cond, detail = '') {
   if (cond) { passed++; console.log(`  ok ${name}`); }
   else { failed++; console.error(`  FAIL ${name} ${detail}`); }
+}
+
+/**
+ * 向系统申请一个当前空闲的 TCP 端口。
+ *
+ * 不能用 `固定端口 + pid 取模`：取模范围小，跨运行会撞车；
+ * 撞上残留网关（配置目录已删、路由为空）时 ping 会误命中，
+ * 导致「未知模型。可用：（空）」这种极难定位的间歇失败。
+ * 让内核分配（listen 0）再立刻释放，拿到的是真实空闲端口。
+ */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
 }
 function run(args, expectFail = false) {
   try {
@@ -126,7 +147,31 @@ run(['init', '183']);
 
 // ── 4/5/6/8. 网关侧行为 ──
 {
-  const gwPort = 17536;
+  /**
+   * 用动态空闲端口，不要硬编码。
+   *
+   * 这里原本写死 17536，而 gateway2.mjs 也用 17536 ——
+   * 全量顺序跑时，image 的网关还没释放端口，gateway2 就会连到
+   * image 的网关（配置目录完全不同），导致 gateway2 里
+   * 「失败转移到 B」「model 回显」等 3 项断言莫名失败。
+   * 单独跑 gateway2 却 8/8 全过，正是端口冲突的典型特征。
+   */
+  const gwPort = await freePort();
+  /**
+   * 必须把路由表里的 port 也改成测试端口。
+   *
+   * MCP 的 ensureGateway() 是读 routes.port 来决定连哪个网关的，
+   * 而这里用 --port 覆盖了监听端口。两者不一致时 MCP 会连到默认的
+   * 7533（可能是用户真实在跑的网关），于是报「未知模型」——
+   * 这个失败是间歇性的（取决于 7533 上有没有别的网关），
+   * 表现为同样的代码有时 31 项通过、有时 29 项。
+   */
+  const routesPath = gatewayPath('routes.json');
+  {
+    const rf = JSON.parse(fs.readFileSync(routesPath, 'utf8'));
+    rf.port = gwPort;
+    fs.writeFileSync(routesPath, JSON.stringify(rf, null, 2) + '\n');
+  }
   const gw = spawn('node', [CLI, 'gateway', 'run', '--port', String(gwPort)], {
     env: { ...process.env, WB_CONFIG_DIR: ROOT, WB_SWITCH_HOME: ROOT }, stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -134,6 +179,22 @@ run(['init', '183']);
   gw.stdout.on('data', d => { if (String(d).includes('listening')) ready = true; });
   for (let i = 0; i < 50 && !ready; i++) await new Promise(r => setTimeout(r, 100));
   check('网关启动', ready);
+
+  /**
+   * 就绪**之后**才写 pid 文件，告诉 MCP「网关已在跑，直接复用」。
+   *
+   * 为什么必须这么做：`gateway run` 是**前台**模式，不写 pid 文件。
+   * MCP 的 ensureGateway() 读不到 pid → 认为网关没起 → 调 startDaemon()，
+   * 而 startDaemon 的既定行为是「端口被占就先 SIGTERM 掉占用者再拉起」。
+   * 于是它把本测试刚启动的网关杀了、自己起一个新的，然后在新网关
+   * 还没加载完路由时就发请求 → 间歇性「未知模型 u1.5-lite」
+   * （约 1/10 概率，取决于机器负载）。
+   *
+   * 顺序很关键：必须在 ready **之后**写。
+   * 提前写的话，ensureGateway 会先 ping 到「进程活着但还没 listen」的状态，
+   * pingGateway 失败后照样落进 startDaemon，问题依旧。
+   */
+  fs.writeFileSync(gatewayPath('gateway.pid'), String(gw.pid));
 
   const gwUrl = `http://127.0.0.1:${gwPort}`;
 
@@ -207,10 +268,19 @@ run(['init', '183']);
 
 // ── 7. MCP stdio ──
 {
-  // MCP 的 ensureGateway 按 routes.json 的 port 拉起网关；
-  // 固定端口会被上一轮残留的守护进程占住（配置目录已删、路由为空），
-  // ping 探活误命中 → 必须用每次运行唯一的端口
-  const mcpPort = 17600 + (process.pid % 400);
+  /**
+   * MCP 的 ensureGateway 按 routes.json 的 port 决定连哪个网关。
+   *
+   * 这里的坑（踩过，很隐蔽）：
+   *   `pid % 400` 取模的范围太小，不同运行会**撞同一端口**。
+   *   一旦撞上一个残留的旧网关（配置目录早已删除、路由表为空），
+   *   pingGateway 会命中它 → MCP 认为"网关已在跑"直接复用 →
+   *   请求打到那个空网关 → 报「未知模型。可用：（空）」。
+   *   表现为 1/4 概率失败，且报错信息里可用列表是空的，极难定位。
+   *
+   * 正解：向系统要一个**真正空闲**的端口，并记录 pid 供收尾清理。
+   */
+  const mcpPort = await freePort();
   const routesPath = gatewayPath('routes.json');
   const routesCfg = JSON.parse(fs.readFileSync(routesPath, 'utf8'));
   routesCfg.port = mcpPort;
@@ -264,10 +334,53 @@ run(['init', '183']);
   check('MCP edit_image 返回', edData.images?.length >= 1, JSON.stringify(edData).slice(0, 200));
 
   mcp.kill();
+
+  /**
+   * 杀掉 MCP 自动拉起的网关。
+   *
+   * MCP 的 ensureGateway 会用 startDaemon 起一个 **detached** 网关进程，
+   * 它不随 mcp.kill() 一起退出。不收掉的话：
+   *   - 端口长期被占，后续运行申请到同一端口就会误复用这个空网关
+   *   - 反复跑测试会在 17600+ 留下一堆僵尸进程
+   *     （实测清理前积了 127 个，正是间歇失败的根源）
+   */
+  try {
+    const pidRaw = fs.readFileSync(gatewayPath('gateway.pid'), 'utf8').trim();
+    const pid = Number.parseInt(pidRaw, 10);
+    if (Number.isFinite(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+  } catch {
+    /* 没有 pid 文件或进程已退出：忽略 */
+  }
+  // 等它真的释放端口再收尾，避免 ENOTEMPTY / 端口残留
+  for (let i = 0; i < 20; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${mcpPort}/healthz`, { signal: AbortSignal.timeout(200) });
+      if (!r.ok) break;
+      await new Promise(r2 => setTimeout(r2, 100));
+    } catch {
+      break; // 连不上 = 已退出
+    }
+  }
 }
 
 // ── 收尾 ──
 upImg.close();
-fs.rmSync(ROOT, { recursive: true, force: true });
+/**
+ * 清理临时目录。
+ *
+ * 这里要容错：网关/子进程可能还在往 ROOT 里写日志，
+ * rmSync 会撞上 ENOTEMPTY（目录刚删空又被写入）。
+ * 那属于**收尾竞态**，不是测试失败 —— 之前它会让整个测试进程
+ * 以非零码退出，在 npm test 里表现为「3 failed」，但所有断言其实都过了。
+ * 反复重试几次，仍失败就放弃（临时目录交给系统清理，不影响结论）。
+ */
+for (let i = 0; i < 5; i++) {
+  try {
+    fs.rmSync(ROOT, { recursive: true, force: true });
+    break;
+  } catch {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

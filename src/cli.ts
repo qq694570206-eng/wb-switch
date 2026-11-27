@@ -20,8 +20,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { ConfigError, ExitCode, ProfileError, UsageError, WbError, describeError } from './errors.js';
 import type { ModelEntry, Profile } from './types.js';
-import { backupsDir, dataDir, modelsFile, profilesDir, resolveRootArg, wbSwitchHome } from './paths.js';
-import { ensureMigration } from './migration.js';
+import { backupsDir, dataDir, modelsFile, profilesDir, resolveRootArg, wbSwitchHome, getActiveTargetId } from './paths.js';
 import {
   listTargets,
   readCurrentTarget,
@@ -31,7 +30,6 @@ import {
   type TargetId,
 } from './targets/index.js';
 import { applyProfileToTarget } from './targets/apply.js';
-import { isProfileInSync } from './targets/sync.js';
 import {
   deleteProfile,
   listProfileNames,
@@ -80,7 +78,6 @@ import { runMcpServer } from './mcp.js';
 import { loadProfile } from './profiles.js';
 import { useCombo, type ConflictPolicy } from './appender.js';
 import { probeProvider, probeModel, updateHealth, readHealth, type ProbeResult } from './gateway/probe.js';
-import { ensureRoutesForModels } from './gateway/routes.js'; // 仍在 combo/gateway 子命令使用
 import {
   c,
   confirm,
@@ -98,7 +95,6 @@ import {
   warn,
 } from './ui.js';
 
-import { VERSION } from './version.js';
 import { parseArgs, has, str, type Args } from './cli/args.js';
 import { printHelp, printVersion } from './cli/help.js';
 import {
@@ -875,7 +871,8 @@ async function cmdHealth(a: Args): Promise<number> {
           const entry = src.models.find(x => x.id === s.model);
           if (!entry?.url) continue;
           const res = await probeModel(entry.url, String(entry.apiKey ?? ''), s.model);
-          updateHealth(r, `${s.profile}/${s.model}`, res);
+          // 健康缓存键带 target：两个 target 的同名源不能互相污染体检结果
+          updateHealth(r, `${getActiveTargetId()}/${s.profile}/${s.model}`, res);
           const mark = res.status === 'pass' ? c.green('✓') : res.status === 'degraded' ? c.yellow('△') : c.red('✗');
           process.stdout.write(`  ${mark} ${s.profile}/${s.model} — ${res.reason}\n`);
           if (res.status === 'fail') allPass = false;

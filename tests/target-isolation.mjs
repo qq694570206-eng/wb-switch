@@ -345,6 +345,32 @@ try {
     const bProfile = loadProfile(WB, 'wb-b');
     ok('loadProfile 读兜底能拿到 workbuddy 的 wb-b', bProfile.models[0]?.id === 'WB-B-MODEL', JSON.stringify(bProfile.models));
   }
+
+  // ── 9. 网关状态键必须区分 target（否则故障跨 target 传染）──
+  //
+  // 缺陷形态：健康表与顺序调度的键是 `profile/model`。
+  // 两个 target 各有 `ds/deepseek-chat` 时共用一个状态槽 ——
+  // WorkBuddy 被限流进冷却，Codex 的同名后端被一起判为不可用，
+  // 请求全部 502，但日志上看不出原因。
+  {
+    const { backendStateKey } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
+    const { BackendHealthTable } = await import(path.join(HERE, '..', 'dist', 'gateway', 'health.js'));
+
+    const wb = { target: 'workbuddy', profile: 'ds', model: 'deepseek-chat' };
+    const cx = { target: 'codex', profile: 'ds', model: 'deepseek-chat' };
+
+    ok('同 profile/model 不同 target 的状态键不同', backendStateKey(wb) !== backendStateKey(cx), `${backendStateKey(wb)} vs ${backendStateKey(cx)}`);
+    ok('状态键包含 target', backendStateKey(wb).startsWith('workbuddy/'), backendStateKey(wb));
+
+    // 旧数据没有 target：必须保持旧格式，不能把老日志/老状态读废
+    ok('无 target 时退回旧格式', backendStateKey({ profile: 'ds', model: 'm' }) === 'ds/m', backendStateKey({ profile: 'ds', model: 'm' }));
+
+    // 核心断言：一个 target 的后端熔断，不得影响另一个 target
+    const health = new BackendHealthTable();
+    for (let i = 0; i < 5; i++) health.recordFail(backendStateKey(wb), 'quota', 'quota exceeded');
+    ok('workbuddy 后端熔断后不可用', health.isAvailable(backendStateKey(wb)) === false);
+    ok('codex 同名后端不受影响', health.isAvailable(backendStateKey(cx)) === true);
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }
