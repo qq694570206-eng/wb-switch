@@ -94,6 +94,23 @@ const api = {
   mcpInstall: () => ipcRenderer.invoke('wb:mcpInstall'),
   gatewayStart: () => ipcRenderer.invoke('wb:gatewayStart'),
   gatewayRestart: () => ipcRenderer.invoke('wb:gatewayRestart'),
+
+  // ── 源管理（地址 + Key + 协议标记）──
+  sourcesOverview: () => ipcRenderer.invoke('wb:sourcesOverview'),
+  sourceAdd: (input: { baseUrl: string; apiKey?: string; label?: string; sniff?: boolean; fingerprintOnly?: boolean }) =>
+    ipcRenderer.invoke('wb:sourceAdd', input),
+  sourceSniff: (id: string, opts?: { fingerprintOnly?: boolean }) => ipcRenderer.invoke('wb:sourceSniff', id, opts),
+  sourceRemove: (id: string) => ipcRenderer.invoke('wb:sourceRemove', id),
+  sourceUpdate: (id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
+    ipcRenderer.invoke('wb:sourceUpdate', id, patch),
+  sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),
+
+  // ── 转换规则 ──
+  ruleUpsert: (input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>
+    ipcRenderer.invoke('wb:ruleUpsert', input),
+  ruleEnable: (id: string, enabled: boolean) => ipcRenderer.invoke('wb:ruleEnable', id, enabled),
+  ruleRemove: (id: string) => ipcRenderer.invoke('wb:ruleRemove', id),
+  protocolDiagnostics: (need: string) => ipcRenderer.invoke('wb:protocolDiagnostics', need),
   onTraySwitched: (cb: (name: string) => void) => {
     ipcRenderer.on('wb:tray-switched', (_e, name: string) => cb(name));
   },

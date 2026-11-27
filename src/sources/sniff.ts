@@ -312,7 +312,13 @@ export async function sniffAndPersist(
   return result;
 }
 
-/** 读源的有效协议（给界面/CLI 展示，带嗅探过期提示） */
+/**
+ * 读源的有效协议（带「是否需重新确认」提示）。
+ *
+ * stale 的语义要分清：只有 sniffed 结论会过期（7 天）。
+ * declared（用户手标）与 observed（真实转发成功过）不会过期——
+ * 把它们算成 stale 会让界面一直挂着「协议待确认」，属于误报。
+ */
 export function protocolStatus(source: Source): {
   protocols: WireProtocol[];
   sniffedAt?: string;
@@ -320,6 +326,15 @@ export function protocolStatus(source: Source): {
 } {
   const protocols = effectiveProtocols(source);
   const sniffedAt = source.sniffedAt;
+
+  // 有恒久可信的标记 → 永不过期
+  const marks = Array.isArray(source.protocolSupport) ? source.protocolSupport : [];
+  const hasDurable = marks.some((m) => m.source === 'declared' || m.source === 'observed');
+  if (source.preferredProtocol || hasDurable) {
+    return { protocols, ...(sniffedAt ? { sniffedAt } : {}), stale: false };
+  }
+
+  // 只有嗅探结论（或什么都没有）→ 按 7 天判过期
   const stale = sniffedAt ? Date.now() - Date.parse(sniffedAt) > 7 * 24 * 60 * 60 * 1000 : true;
   return { protocols, ...(sniffedAt ? { sniffedAt } : {}), stale };
 }

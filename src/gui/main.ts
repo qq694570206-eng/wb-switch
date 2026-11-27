@@ -83,6 +83,16 @@ import {
   startGateway,
   updateComboGui,
   undoAppendGui,
+  getSourcesOverview,
+  addSourceGui,
+  sniffSourceGui,
+  removeSourceGui,
+  setSourceProtocolGui,
+  updateSourceGui,
+  upsertRuleGui,
+  setRuleEnabledGui,
+  removeRuleGui,
+  protocolDiagnostics,
   type ComboSourceView,
 } from './service.js';
 import type { SeqConfig } from '../gateway/sequence.js';
@@ -621,6 +631,30 @@ function registerIpc(): void {
   // 网关手动启动 / 重启（图片页兜底操作）
   ipcMain.handle('wb:gatewayStart', () => handle(() => startGateway()));
   ipcMain.handle('wb:gatewayRestart', () => handleAsync(() => restartGateway()));
+
+  // ── 源管理（地址 + Key + 协议标记）──
+  ipcMain.handle('wb:sourcesOverview', () => handle(() => getSourcesOverview()));
+  ipcMain.handle('wb:sourceAdd', (_e, input: { baseUrl: string; apiKey?: string; label?: string; sniff?: boolean; fingerprintOnly?: boolean }) =>
+    handleAsync(() => addSourceGui(input)),
+  );
+  ipcMain.handle('wb:sourceSniff', (_e, id: string, opts?: { fingerprintOnly?: boolean }) =>
+    handleAsync(() => sniffSourceGui(id, opts)),
+  );
+  ipcMain.handle('wb:sourceRemove', (_e, id: string) => handle(() => removeSourceGui(id)));
+  ipcMain.handle('wb:sourceUpdate', (_e, id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
+    handle(() => updateSourceGui(id, patch)),
+  );
+  ipcMain.handle('wb:sourceProtocol', (_e, id: string, protocol: string | null) =>
+    handle(() => setSourceProtocolGui(id, protocol as never)),
+  );
+
+  // ── 转换规则 ──
+  ipcMain.handle('wb:ruleUpsert', (_e, input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>
+    handle(() => upsertRuleGui(input as never)),
+  );
+  ipcMain.handle('wb:ruleEnable', (_e, id: string, enabled: boolean) => handle(() => setRuleEnabledGui(id, enabled)));
+  ipcMain.handle('wb:ruleRemove', (_e, id: string) => handle(() => removeRuleGui(id)));
+  ipcMain.handle('wb:protocolDiagnostics', (_e, need: string) => handle(() => protocolDiagnostics(need as never)));
 }
 
 // ─────────────────────────── 生命周期 ───────────────────────────

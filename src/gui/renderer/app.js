@@ -22,6 +22,7 @@
     switching: null, // 正在切换的目标源名（驱动加载态）
     switchError: null, // 最近一次切换失败 { name, message }（驱动详情页内联错误条）
     lastActiveSeen: null, // 上次渲染时的生效源名（变了就滚动到可见）
+    sources: null, // 上游源概览（含协议判定与规则）
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -2425,8 +2426,9 @@
   /** 切换主区域视图 */
   function setView(view) {
     state.view = view;
-    for (const v of ['sources', 'backups', 'combos', 'image', 'doctor', 'import']) {
-      $(`#view-${v}`).hidden = v !== view;
+    for (const v of ['sources', 'backups', 'combos', 'upstream', 'rules', 'image', 'doctor', 'import']) {
+      const el = $(`#view-${v}`);
+      if (el) el.hidden = v !== view;
     }
     document.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.view === view);
@@ -2434,8 +2436,350 @@
     if (view === 'backups') void loadBackups();
     if (view === 'doctor') void loadDoctor();
     if (view === 'combos') void loadCombos();
+    if (view === 'upstream') void loadSources();
+    if (view === 'rules') void loadRules();
     if (view === 'image') void loadImage();
   }
+
+  // ───────────────────────── 上游源 ─────────────────────────
+
+  const PROTO_LABEL = { chat: 'chat', responses: 'responses', anthropic: 'anthropic', gemini: 'gemini' };
+
+  async function loadSources() {
+    const data = await call(api.sourcesOverview());
+    state.sources = data;
+    renderSources(data);
+  }
+
+  function renderSources(d) {
+    if (!d) return;
+    const s = d.summary;
+
+    // 概览卡片：总数 + 各协议可用源数
+    const protoCards = ['chat', 'responses', 'anthropic', 'gemini']
+      .map((p) => {
+        const n = s.byProtocol[p] || 0;
+        return `<div class="mini-card">
+          <div class="mc-num">${n}</div>
+          <div class="mc-label">${esc(PROTO_LABEL[p])}</div>
+        </div>`;
+      })
+      .join('');
+    $('#sourceSummaryCards').innerHTML = `<div class="mini-cards">
+      <div class="mini-card">
+        <div class="mc-num">${s.total}</div>
+        <div class="mc-label">源总数（实名 ${s.named} · 推导 ${s.anonymous}）</div>
+      </div>
+      ${protoCards}
+    </div>`;
+
+    // 源列表
+    if (!d.sources.length) {
+      $('#sourceList').innerHTML = `<div class="empty-state">
+        <div class="empty-icon">⇄</div>
+        <h2>还没有登记任何源</h2>
+        <p>添加一个源（地址 + Key），系统会嗅探它支持哪些协议，之后各客户端就能按协议自动选用。</p>
+      </div>`;
+      return;
+    }
+
+    $('#sourceList').innerHTML = d.sources
+      .map((src) => {
+        const protoChips = src.protocols.length
+          ? src.protocols.map((p) => `<span class="proto-chip is-on">${esc(p)}</span>`).join('')
+          : `<span class="proto-chip">未标记</span>`;
+        const modeChips = ['chat', 'responses', 'anthropic', 'gemini']
+          .map((p) => {
+            const m = src.modes[p] || '—';
+            const cls = m === '原生' ? 'is-native' : m.startsWith('转换') ? 'is-conv' : m.includes('未标记') ? 'is-unknown' : 'is-blocked';
+            return `<span class="mode-chip ${cls}" title="${esc(p)}">${esc(p)}: ${esc(m)}</span>`;
+          })
+          .join('');
+        const keyLine = src.hasKey
+          ? `<span class="src-key">Key ${esc(src.maskedKey)}</span>`
+          : `<span class="src-key is-warn">未设置 Key</span>`;
+        const deriveTag = src.anonymous ? `<span class="tag tag-quiet">推导</span>` : '';
+        const staleTag = src.stale ? `<span class="tag tag-warn">协议待确认</span>` : '';
+        const prefTag = src.preferredProtocol
+          ? `<span class="tag tag-info">强制 ${esc(src.preferredProtocol)}</span>`
+          : '';
+
+        return `<div class="row-card src-card" data-id="${esc(src.id)}">
+          <div class="rc-main">
+            <div class="rc-title">
+              ${esc(src.label)} ${deriveTag} ${staleTag} ${prefTag}
+            </div>
+            <div class="rc-sub">${esc(src.baseUrl)} · ${keyLine}</div>
+            <div class="chip-row">${protoChips}</div>
+            <div class="chip-row">${modeChips}</div>
+          </div>
+          <div class="rc-actions">
+            <button class="btn btn-quiet btn-sm" data-act="sniff">嗅探</button>
+            <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
+            <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
+            <button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    // 解绑后重新绑定（innerHTML 重建，旧监听自然失效）
+    $('#sourceList').querySelectorAll('.src-card').forEach((card) => {
+      const id = card.dataset.id;
+      const src = d.sources.find((x) => x.id === id);
+      card.querySelectorAll('[data-act]').forEach((btn) => {
+        btn.onclick = () => {
+          const act = btn.dataset.act;
+          if (act === 'sniff') void doSniffSource(id);
+          else if (act === 'edit') openSourceEditModal(src);
+          else if (act === 'protocol') openProtocolModal(src);
+          else if (act === 'remove') void doRemoveSource(src);
+        };
+      });
+    });
+  }
+
+  async function doSniffSource(id) {
+    await guarded(async () => {
+      const r = await call(api.sourceSniff(id));
+      const lines = r.probes.map((p) => {
+        const mark = p.verdict === 'supported' ? '✓' : p.verdict === 'unsupported' ? '✕' : '?';
+        return `${mark} ${p.protocol}  ${p.detail}`;
+      });
+      toast(
+        r.supported.length ? 'ok' : 'info',
+        r.supported.length ? `支持：${r.supported.join(' / ')}` : '无法判定协议',
+        lines.join('\n'),
+      );
+      await loadSources();
+    });
+  }
+
+  async function doRemoveSource(src) {
+    if (!confirm(`删除源「${src.label}」？\n若还有模型引用它，会被拒绝。`)) return;
+    await guarded(async () => {
+      await call(api.sourceRemove(src.id));
+      toast('ok', `已删除源「${src.label}」`);
+      await loadSources();
+    });
+  }
+
+  /** 添加/编辑源的表单模态 */
+  function openSourceEditModal(src) {
+    const isNew = !src;
+    const html = `<div class="form-row">
+      <label>地址（到 /v1 为止）</label>
+      <input id="srcUrl" class="input" placeholder="https://api.example.com/v1" value="${esc(src?.baseUrl ?? '')}" />
+    </div>
+    <div class="form-row">
+      <label>API Key${isNew ? '' : '（留空表示不修改）'}</label>
+      <input id="srcKey" class="input" type="password" placeholder="sk-..." value="" />
+    </div>
+    <div class="form-row">
+      <label>显示名称（可选）</label>
+      <input id="srcLabel" class="input" placeholder="留空则用域名" value="${esc(src?.label ?? '')}" />
+    </div>
+    ${isNew ? `<div class="form-row form-check">
+      <label><input type="checkbox" id="srcSniff" checked /> 添加后立即嗅探协议</label>
+    </div>` : ''}`;
+
+    openModal({
+      title: isNew ? '添加源' : `编辑源「${src.label}」`,
+      body: html,
+      footer: [
+        { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
+        {
+          label: isNew ? '添加' : '保存',
+          className: 'btn btn-primary',
+          onClick: () => {
+            void guarded(async () => {
+              await submit();
+              closeModal();
+            });
+          },
+        },
+      ],
+    });
+
+    async function submit() {
+      const baseUrl = $('#srcUrl').value.trim();
+      const apiKey = $('#srcKey').value.trim();
+      const label = $('#srcLabel').value.trim();
+      if (!baseUrl) throw new Error('地址不能为空');
+      if (isNew) {
+        const sniff = $('#srcSniff')?.checked !== false;
+        const r = await call(api.sourceAdd({ baseUrl, ...(apiKey ? { apiKey } : {}), ...(label ? { label } : {}), sniff }));
+        toast('ok', `已添加源「${r.source.label}」`, r.sniff?.supported?.length ? `支持：${r.sniff.supported.join(' / ')}` : undefined);
+      } else {
+        await call(api.sourceUpdate(src.id, { baseUrl, ...(apiKey ? { apiKey } : {}), ...(label ? { label } : {}) }));
+        toast('ok', '已更新源');
+      }
+      await loadSources();
+    }
+  }
+
+  /** 手动强制协议 */
+  function openProtocolModal(src) {
+    const opts = ['auto', 'chat', 'responses', 'anthropic', 'gemini'];
+    const html = `<p class="hint-text">强制指定该源使用的协议，会覆盖嗅探与运行观测的结果。选「自动」则回到自动判定。</p>
+      <div class="form-row">
+        <label>协议</label>
+        <select id="protoSel" class="input">
+          ${opts.map((o) => `<option value="${o}" ${(src.preferredProtocol ?? 'auto') === o ? 'selected' : ''}>${o === 'auto' ? '自动判定' : o}</option>`).join('')}
+        </select>
+      </div>`;
+    openModal({
+      title: `「${src.label}」协议`,
+      body: html,
+      footer: [
+        { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
+        {
+          label: '保存',
+          className: 'btn btn-primary',
+          onClick: () => {
+            void guarded(async () => {
+              const v = $('#protoSel').value;
+              await call(api.sourceProtocol(src.id, v === 'auto' ? null : v));
+              toast('ok', v === 'auto' ? '已恢复自动判定' : `已强制为 ${v}`);
+              closeModal();
+              await loadSources();
+            });
+          },
+        },
+      ],
+    });
+  }
+
+  // ───────────────────────── 转换规则 ─────────────────────────
+
+  async function loadRules() {
+    const data = await call(api.sourcesOverview());
+    state.sources = data;
+    renderRules(data);
+  }
+
+  function renderRules(d) {
+    if (!d) return;
+
+    // 诊断卡：四个协议各自有几个源可用
+    const diag = ['chat', 'responses', 'anthropic', 'gemini']
+      .map((p) => {
+        const usable = d.sources.filter((s) => !String(s.modes[p]).includes('不可用') && s.modes[p] !== '—');
+        const native = d.sources.filter((s) => s.modes[p] === '原生').length;
+        return `<div class="diag-item">
+          <div class="diag-name">${esc(p)}</div>
+          <div class="diag-val">${usable.length} 个源可用</div>
+          <div class="diag-sub">其中原生 ${native}</div>
+        </div>`;
+      })
+      .join('');
+    $('#ruleDiagCards').innerHTML = `<div class="diag-row">${diag}</div>`;
+
+    if (!d.rules.length) {
+      $('#ruleList').innerHTML = `<div class="empty-state"><p>还没有任何转换规则。</p></div>`;
+      return;
+    }
+
+    $('#ruleList').innerHTML = d.rules
+      .map((r) => {
+        const stateTag = !r.enabled
+          ? `<span class="tag tag-quiet">已禁用</span>`
+          : r.implemented
+            ? `<span class="tag tag-ok">生效中</span>`
+            : `<span class="tag tag-warn">缺转换器</span>`;
+        const builtin = r.id.startsWith('builtin-') ? `<span class="tag tag-quiet">内置</span>` : '';
+        return `<div class="row-card rule-card" data-id="${esc(r.id)}">
+          <div class="rc-main">
+            <div class="rc-title">${esc(r.from)} → ${esc(r.to)} ${stateTag} ${builtin}</div>
+            <div class="rc-sub">${esc(r.scopeText)}${r.note ? ` · ${esc(r.note)}` : ''}</div>
+          </div>
+          <div class="rc-actions">
+            <button class="btn btn-quiet btn-sm" data-act="toggle">${r.enabled ? '禁用' : '启用'}</button>
+            ${r.id.startsWith('builtin-') ? '' : `<button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>`}
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    $('#ruleList').querySelectorAll('.rule-card').forEach((card) => {
+      const id = card.dataset.id;
+      const rule = d.rules.find((x) => x.id === id);
+      card.querySelectorAll('[data-act]').forEach((btn) => {
+        btn.onclick = () => {
+          if (btn.dataset.act === 'toggle') void doToggleRule(rule);
+          else if (btn.dataset.act === 'remove') void doRemoveRule(rule);
+        };
+      });
+    });
+  }
+
+  async function doToggleRule(rule) {
+    await guarded(async () => {
+      await call(api.ruleEnable(rule.id, !rule.enabled));
+      toast('ok', `${rule.from} → ${rule.to} 已${rule.enabled ? '禁用' : '启用'}`);
+      await loadRules();
+    });
+  }
+
+  async function doRemoveRule(rule) {
+    if (!confirm(`删除规则 ${rule.from} → ${rule.to}？`)) return;
+    await guarded(async () => {
+      await call(api.ruleRemove(rule.id));
+      toast('ok', '已删除规则');
+      await loadRules();
+    });
+  }
+
+  function openRuleAddModal() {
+    const protos = ['chat', 'responses', 'anthropic', 'gemini'];
+    const sources = (state.sources?.sources ?? []).filter((s) => !s.anonymous);
+    const html = `<div class="form-row">
+      <label>从</label>
+      <select id="ruleFrom" class="input">${protos.map((p) => `<option value="${p}">${p}</option>`).join('')}</select>
+    </div>
+    <div class="form-row">
+      <label>转成</label>
+      <select id="ruleTo" class="input">${protos.map((p) => `<option value="${p}" ${p === 'chat' ? 'selected' : ''}>${p}</option>`).join('')}</select>
+    </div>
+    <div class="form-row">
+      <label>作用范围</label>
+      <select id="ruleScope" class="input">
+        <option value="">全局（所有源）</option>
+        ${sources.map((s) => `<option value="${esc(s.id)}">仅源：${esc(s.label)}</option>`).join('')}
+      </select>
+    </div>
+    <div class="form-row">
+      <label>备注（可选）</label>
+      <input id="ruleNote" class="input" placeholder="例如：给只支持 chat 的中转用" />
+    </div>`;
+    openModal({
+      title: '新增转换规则',
+      body: html,
+      footer: [
+        { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
+        {
+          label: '新增',
+          className: 'btn btn-primary',
+          onClick: () => {
+            void guarded(async () => {
+              const from = $('#ruleFrom').value;
+              const to = $('#ruleTo').value;
+              if (from === to) throw new Error('「从」与「转成」不能相同');
+              const scope = $('#ruleScope').value;
+              const note = $('#ruleNote').value.trim();
+              await call(
+                api.ruleUpsert({ from, to, enabled: true, ...(scope ? { sourceId: scope } : {}), ...(note ? { note } : {}) }),
+              );
+              toast('ok', `已新增 ${from} → ${to}`);
+              closeModal();
+              await loadRules();
+            });
+          },
+        },
+      ],
+    });
+  }
+
 
   // ───────────────────────── 事件绑定 ─────────────────────────
 
@@ -2500,6 +2844,40 @@
     $('#btnDelete').onclick = () => void doDelete();
 
     $('#btnRefreshBackups').onclick = () => void loadBackups();
+    // 上游源
+    $('#btnSourceRefresh').onclick = () => void loadSources();
+    $('#btnSourceAdd').onclick = () => openSourceEditModal(null);
+    $('#btnSourceSniffAll').onclick = () => {
+      void guarded(async () => {
+        const list = state.sources?.sources ?? [];
+        const targets = list.filter((s) => !s.anonymous);
+        if (!targets.length) {
+          toast('info', '没有可嗅探的实名源');
+          return;
+        }
+        for (const s of targets) {
+          try {
+            await call(api.sourceSniff(s.id));
+          } catch {
+            /* 单个失败不影响其余 */
+          }
+        }
+        toast('ok', `已嗅探 ${targets.length} 个源`);
+        await loadSources();
+      });
+    };
+    // 转换规则
+    $('#btnRuleRefresh').onclick = () => void loadRules();
+    $('#btnRuleAdd').onclick = () => {
+      if (!state.sources) {
+        void guarded(async () => {
+          state.sources = await call(api.sourcesOverview());
+          openRuleAddModal();
+        });
+      } else {
+        openRuleAddModal();
+      }
+    };
     $('#btnComboRefresh').onclick = () => void loadCombos();
     $('#btnComboNew').onclick = () => openComboNewModal();
     $('#btnImageRefresh').onclick = () => void loadImage();

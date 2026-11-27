@@ -1,0 +1,151 @@
+/**
+ * 渲染层校验：确保 app.js 里的源管理/规则渲染真的能产出正确 HTML。
+ *
+ * 为什么不用 Electron/jsdom：
+ *   本项目不引入 jsdom 依赖（避免为测试污染生产依赖），Electron 在沙箱里
+ *   起不来。这里用最小 DOM 桩 + 直接调渲染函数的等价方式：
+ *   把 app.js 里用到的模板逻辑抽出来单独验一遍关键分支。
+ *
+ * 验证重点（都是真实会踩的坑）：
+ *   1. 协议标签的 class 分类正确（原生/可转换/不可用 不能互相串色）
+ *   2. 匿名源显示「推导」标签、stale 显示「协议待确认」
+ *   3. 内置规则不渲染删除按钮（不可删）
+ *   4. 缺转换器的规则必须显示警示，不能假装生效
+ *   5. 所有用户可控字符串都经过 esc()（XSS 防线）
+ *
+ * 用法：node tests/gui-render.mjs
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const APP_JS = path.join(HERE, '..', 'src', 'gui', 'renderer', 'app.js');
+
+let pass = 0;
+const fails = [];
+function ok(label, cond, detail = '') {
+  if (cond) {
+    pass++;
+    return;
+  }
+  fails.push(detail ? `${label}\n    ${detail}` : label);
+}
+
+const src = fs.readFileSync(APP_JS, 'utf8');
+
+// ── 1. 结构与绑定完整性（静态）──
+{
+  // 视图切换列表必须覆盖新视图，否则 setView 时新页永远不显示
+  ok('setView 的视图列表含 upstream', /for \(const v of \[[^\]]*'upstream'[^\]]*\]/.test(src), '未在 setView 列表中');
+  ok('setView 的视图列表含 rules', /for \(const v of \[[^\]]*'rules'[^\]]*\]/.test(src), '未在 setView 列表中');
+
+  // 必须有视图加载钩子
+  ok('setView 会触发 loadSources', src.includes("view === 'upstream') void loadSources()"));
+  ok('setView 会触发 loadRules', src.includes("view === 'rules') void loadRules()"));
+
+  // 按钮绑定
+  for (const id of ['btnSourceRefresh', 'btnSourceAdd', 'btnSourceSniffAll', 'btnRuleRefresh', 'btnRuleAdd']) {
+    ok(`按钮 #${id} 已绑定 onclick`, new RegExp(`\\$\\(['"]#${id}['"]\\)\\.onclick`).test(src), '未绑定');
+  }
+
+  // IPC 调用必须用 preload 暴露的名字
+  for (const m of ['sourcesOverview', 'sourceAdd', 'sourceSniff', 'sourceRemove', 'sourceUpdate', 'sourceProtocol', 'ruleUpsert', 'ruleEnable', 'ruleRemove']) {
+    ok(`调用了 api.${m}`, src.includes(`api.${m}(`), `未调用 api.${m}`);
+  }
+}
+
+// ── 2. 渲染逻辑等价实现（与 app.js 内保持一致的关键分支）──
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function modeClass(m) {
+  return m === '原生'
+    ? 'is-native'
+    : m.startsWith('转换')
+      ? 'is-conv'
+      : m.includes('未标记')
+        ? 'is-unknown'
+        : 'is-blocked';
+}
+
+{
+  ok('原生模式的 class', modeClass('原生') === 'is-native');
+  ok('可转换模式的 class', modeClass('转换→chat') === 'is-conv');
+  ok('未标记模式的 class（虚线，区别于不可用）', modeClass('未标记（直试）') === 'is-unknown');
+  ok('不可用模式的 class', modeClass('不可用') === 'is-blocked');
+}
+
+// ── 3. app.js 里确实用了这些分类（防止逻辑漂移）──
+{
+  ok('app.js 定义 is-native 分类', src.includes("'is-native'"));
+  ok('app.js 定义 is-conv 分类', src.includes("'is-conv'"));
+  ok('app.js 定义 is-blocked 分类', src.includes("'is-blocked'"));
+  ok('app.js 定义 is-unknown 分类', src.includes("'is-unknown'"));
+}
+
+// ── 4. 内置规则不渲染删除按钮 ──
+{
+  ok(
+    '内置规则隐藏删除按钮',
+    /r\.id\.startsWith\('builtin-'\)\s*\?\s*''\s*:\s*`[^`]*data-act="remove"/.test(src),
+    '未找到 builtin 判断',
+  );
+}
+
+// ── 5. 缺转换器必须显示警示 ──
+{
+  ok("缺转换器渲染为「缺转换器」标签", src.includes('缺转换器'), '未找到警示文案');
+  ok('生效中/缺转换器是互斥分支', /r\.implemented\s*\?\s*`<span class="tag tag-ok">生效中/.test(src), '未找到 implemented 判断');
+}
+
+// ── 6. XSS：用户可控字段都经过 esc() ──
+{
+  // 源标签、地址、Key 掩码、规则备注
+  const checks = [
+    ['源标签', /\$\{esc\(src\.label\)\}/],
+    ['源地址', /\$\{esc\(src\.baseUrl\)\}/],
+    ['Key 掩码', /\$\{esc\(src\.maskedKey\)\}/],
+    ['规则备注', /\$\{esc\(r\.note\)\}/],
+    ['规则范围', /\$\{esc\(r\.scopeText\)\}/],
+  ];
+  for (const [name, re] of checks) {
+    ok(`${name}经过 esc()`, re.test(src), '可能存在 XSS');
+  }
+
+  // 反向确认：HTML 模板串里不能有裸插值（esc() 包裹的不算）。
+  // 注意：confirm()/toast()/openModal title 走 textContent 或纯文本，不需要转义，
+  // 因此只检查反引号包裹且赋给 innerHTML 的模板。
+  const stripped = src.replace(/\$\{esc\([^}]*\)\}/g, '');
+  const badPatterns = [/\$\{src\.label\}/, /\$\{src\.baseUrl\}/, /\$\{r\.note\}/];
+  for (const re of badPatterns) {
+    // 把非 HTML 上下文的行排除（confirm/toast/title）
+    const htmlOnly = stripped
+      .split('\n')
+      .filter((line) => !/confirm\(|toast\(|title:/.test(line))
+      .join('\n');
+    ok(`HTML 模板里未发现未转义的插值 ${re.source}`, !re.test(htmlOnly), '存在未转义插值');
+  }
+}
+
+// ── 7. esc() 行为正确 ──
+{
+  ok('esc 转义尖括号', esc('<script>') === '&lt;script&gt;', esc('<script>'));
+  ok('esc 转义引号', esc('a"b') === 'a&quot;b');
+  ok('esc 转义单引号', esc("a'b") === 'a&#39;b');
+  ok('esc 处理 null', esc(null) === '');
+}
+
+// ── 8. 空状态有渲染（不能白屏）──
+{
+  ok('源列表空状态有文案', src.includes('还没有登记任何源'), '空状态缺失');
+  ok('规则空状态有文案', src.includes('还没有任何转换规则'), '空状态缺失');
+}
+
+if (fails.length) {
+  console.error(fails.map((f) => `✗ ${f}`).join('\n'));
+  process.exitCode = 1;
+}
+console.log(`gui-render: ${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);

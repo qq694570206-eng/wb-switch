@@ -2407,3 +2407,160 @@ body.is-busy .btn:not(.icon-btn) {
   gap: 8px;
   flex: 0 0 auto;
 }
+
+/* ───────────── 上游源：概览卡 / 协议标签 ───────────── */
+
+.mini-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.mini-card {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  text-align: center;
+}
+.mini-card .mc-num {
+  font-size: 20px;
+  font-weight: 600;
+  font-family: var(--mono);
+  color: var(--ink);
+  line-height: 1.2;
+}
+.mini-card .mc-label {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.src-card {
+  align-items: flex-start;
+}
+.src-card .rc-actions {
+  display: flex;
+  gap: 6px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.src-key {
+  font-family: var(--mono);
+}
+.src-key.is-warn {
+  color: var(--warn);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.proto-chip {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--panel-soft);
+  color: var(--ink-3);
+  font-family: var(--mono);
+}
+.proto-chip.is-on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.mode-chip {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+  font-family: var(--mono);
+}
+.mode-chip.is-native {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+.mode-chip.is-conv {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mode-chip.is-blocked {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.mode-chip.is-unknown {
+  border-style: dashed;
+}
+
+.tag {
+  display: inline-block;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-weight: 400;
+  vertical-align: middle;
+}
+.tag-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.tag-warn {
+  background: var(--warn-soft, var(--panel-soft));
+  color: var(--warn);
+}
+.tag-info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tag-quiet {
+  background: var(--panel-soft);
+  color: var(--ink-3);
+}
+
+/* ───────────── 转换规则：诊断行 ───────────── */
+
+.diag-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+.diag-item {
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+.diag-item .diag-name {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--mono);
+  color: var(--ink);
+}
+.diag-item .diag-val {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.diag-item .diag-sub {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.hint-text {
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.6;
+}
+.btn-sm {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
