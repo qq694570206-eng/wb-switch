@@ -22,6 +22,7 @@ import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gatewa
 import type { ModelEntry } from '../types.js';
 import type { ComboMemberInput } from './service.js';
 import { getRoot } from './shared.js';
+import { listAllSources, findSource, setImageModel, imageModelsOf } from '../sources/store.js';
 
 
 export interface ImageModelView {
@@ -392,12 +393,33 @@ export async function getImageOverview(): Promise<ImageOverview> {
   const root = getRoot();
   const models: ImageModelView[] = [];
   const profiles: { name: string; models: string[] }[] = [];
+
+  /**
+   * 图片标记现在有两个来源，**必须都读**：
+   *   1. 源级 `Source.imageModels`（新，权威）——图片能力属于上游本身，
+   *      与当前目标工具无关，所以标在源上才能跨 workbuddy/codex 共享
+   *   2. Profile 里的 `api === 'images'`（旧数据）——没绑源的模型只能标在
+   *      自己身上，迁移前留下的标记必须继续认，否则用户的图片模型会突然消失
+   */
+  const fromSources = new Set<string>();
+  try {
+    for (const s of listAllSources()) {
+      for (const id of imageModelsOf(s)) fromSources.add(`${s.id}\u0000${String(id).trim()}`);
+    }
+  } catch {
+    /* 源数据坏了不影响页面打开，只是少了源级标记 */
+  }
+
   for (const n of listProfileNames(root)) {
     try {
       const p = loadProfile(root, n);
       profiles.push({ name: p.name, models: p.models.map((m) => m.id) });
       for (const m of p.models) {
-        if ((m as Record<string, unknown>).api === 'images') {
+        const sid = typeof m.sourceId === 'string' ? m.sourceId.trim() : '';
+        const sourceMarked = sid ? fromSources.has(`${sid}\u0000${String(m.id).trim()}`) : false;
+        // 旧标记：`api` 是客户端配置里的字段，从这里读
+        const legacyMarked = (m as Record<string, unknown>).api === 'images';
+        if (sourceMarked || legacyMarked) {
           models.push({ profile: p.name, model: m.id, host: hostOf(m.url) });
         }
       }
@@ -423,13 +445,37 @@ export async function getImageOverview(): Promise<ImageOverview> {
   return { models, routes, profiles, gatewayPort: port, gatewayRunning: alive };
 }
 
-/** 标记 / 取消标记源模型为图片模型 */
+/**
+ * 标记 / 取消标记源模型为图片模型。
+ *
+ * 存储位置按「能不能定位到实名源」分流：
+ *   · 绑定了实名源 → 写到 `Source.imageModels`。图片能力是上游的属性，
+ *     与当前目标工具无关；标在源上，同一模型在 workbuddy / codex 下就不必
+ *     各标一次（Profile 快照是按 target 分目录的，原来标两次很容易不一致）。
+ *   · 没绑源（旧数据/匿名源）→ 保持旧行为，写 Profile 里的 `api` 字段。
+ *     没有源可以承载这个标记，只能留在模型自己身上。
+ */
 export function markImageModel(profileName: string, modelId: string, on: boolean): { profile: string; model: string } {
   const root = getRoot();
   const real = resolveProfileName(root, profileName);
   const p = loadProfile(root, real);
   const hit = p.models.find((m) => m.id === modelId);
   if (!hit) throw new Error(`源「${p.name}」里没有模型 ${modelId}`);
+
+  const sid = typeof hit.sourceId === 'string' ? hit.sourceId.trim() : '';
+
+  // 已经是新写法的模型：只动源，不再重复写 Profile，
+  // 否则同一条标记会分裂成两份（源上有、Profile 上也有），取消时容易漏一边。
+  if (sid && findSource(sid)) {
+    setImageModel(sid, modelId, on);
+    // 清掉可能残留的旧标记，避免「源上取消了、Profile 里还在」
+    if (!on && (hit as Record<string, unknown>).api === 'images') {
+      delete (hit as Record<string, unknown>).api;
+      saveProfile(root, p);
+    }
+    return { profile: p.name, model: hit.id };
+  }
+
   if (on) (hit as Record<string, unknown>).api = 'images';
   else delete (hit as Record<string, unknown>).api;
   saveProfile(root, p);

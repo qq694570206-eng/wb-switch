@@ -88,6 +88,21 @@ function normalizeSource(s: Source): Source {
       : {}),
     ...(s.derived ? { derived: true } : {}),
     ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+    // 图片模型标记：源是权威副本（图片能力属于上游，与目标工具无关）。
+    // 必须列进这个白名单——normalizeSource 是「只留认识的字段」的实现，
+    // 漏一个字段的表现是「写盘成功、读回来却是空」，且不报任何错。
+    ...(Array.isArray(s.imageModels) && s.imageModels.length
+      ? {
+          imageModels: [
+            ...new Set(
+              s.imageModels
+                .filter((x): x is string => typeof x === 'string')
+                .map((x) => x.trim())
+                .filter(Boolean),
+            ),
+          ],
+        }
+      : {}),
   };
 }
 
