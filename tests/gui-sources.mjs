@@ -258,8 +258,7 @@ try {
     // 失效绑定：源删掉后 ModelView 应标出来。
     // 注意：不能直接 removeSource —— 有引用时会被拒绝（这本身是正确行为）。
     // 真实场景是「快照里留了旧 sourceId，但源早已被删」，这里直接构造该状态。
-    svc.bindModelsGui('bindprof', ['b1'], srcBind.id);
-    {
+    svc.bindModelsGui('bindprof', ['b1'], srcBind.id);    {
       const p = loadProfile(WB, 'bindprof');
       // 先把引用摘掉（模拟用户在某处手工清掉了引用），再删源
       const cleared = p.models.map((m) => ({ ...m, sourceId: 'ghost-source-id' }));
@@ -271,6 +270,50 @@ try {
     const vv = detail2.models.find((m) => m.id === 'b1');
     ok('源删除后 ModelView 标记失效', vv.sourceMissing === true, JSON.stringify({ id: vv.sourceId, missing: vv.sourceMissing }));
     ok('失效绑定出现在绑定总览', svc.getBindingsGui().orphanCount >= 1, String(svc.getBindingsGui().orphanCount));
+  }
+
+  // ── 11. 绑定必须校验源真实存在（防止写进永远解析不到的 sourceId）──
+  {
+    const { loadProfile } = await import(path.join(HERE, '..', 'dist', 'profiles.js'));
+    // 先确保 b2 处于干净状态（前面的用例给它写过 ghost-source-id）
+    const before = loadProfile(WB, 'bindprof');
+    const snapshotBefore = JSON.stringify(before.models);
+
+    let msg = '';
+    try {
+      svc.bindModelsGui('bindprof', ['b2'], 'not-exist-source');
+    } catch (err) {
+      msg = err.message;
+    }
+    ok('绑定不存在的源被拒绝', msg.includes('不存在'), msg);
+
+    // 关键：抛错时不应留下任何改动（不是"改了再回滚"，而是根本没写）
+    const after = loadProfile(WB, 'bindprof');
+    ok('拒绝后快照完全未变', JSON.stringify(after.models) === snapshotBefore, JSON.stringify(after.models));
+  }
+
+  // ── 12. 推导源（anon-*）不可作为绑定目标 ──
+  // 它由模型自身的 url+key 反推而来，绑上去等于"引用自己"：
+  // 模型 url 一变该源就消失，绑定立刻失效。
+  {
+    const { loadProfile, saveProfile } = await import(path.join(HERE, '..', 'dist', 'profiles.js'));
+    saveProfile(WB, {
+      name: 'anonprof',
+      models: [{ id: 'am', name: 'am', url: 'https://anon-target.example.com/v1/chat/completions', apiKey: 'AK' }],
+    });
+    const anon = store.listAllSources().find((s) => s.anonymous);
+    ok('存在推导源可测', Boolean(anon), '未找到匿名源');
+
+    let msg = '';
+    try {
+      svc.bindModelsGui('anonprof', ['am'], anon.id);
+    } catch (err) {
+      msg = err.message;
+    }
+    ok('绑定推导源被拒绝', msg.includes('推导'), msg);
+
+    const p = loadProfile(WB, 'anonprof');
+    ok('拒绝后未写入 sourceId', !p.models[0].sourceId, JSON.stringify(p.models[0]));
   }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });

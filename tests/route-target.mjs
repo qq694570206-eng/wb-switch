@@ -151,6 +151,95 @@ try {
     const entry = file.routes.find((r) => r.alias === 'auto-m');
     ok('ensureRoutesForModels 补的路由带上当前 target', entry?.backends?.[0]?.target === 'codex', JSON.stringify(entry));
   }
+
+  // ── 7. 跨 target 同名模型不得串台（隔离性回归）──
+  //
+  // 曾经的缺陷：WorkBuddy 与 Codex 各有一个同名模型时，
+  // ensureRoutesForModels 见到同名就 continue，导致切到 Codex 后
+  // 路由仍指向 WorkBuddy 的源 —— 请求会用错 Key（静默串台）。
+  {
+    const { ensureRoutesForModels } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
+    const { resolveBackends } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
+
+    writeRoutes(WB, { port: 7533, routes: [] });
+
+    // WorkBuddy 侧同名源与模型
+    setActiveTarget('workbuddy');
+    saveProfile(WB, {
+      name: 'dup',
+      models: [{ id: 'dup-m', url: 'https://wb.example.com/v1/chat/completions', apiKey: 'WB_KEY' }],
+    });
+    ensureRoutesForModels(WB, new Map([['dup-m', [{ profile: 'dup', model: 'dup-m' }]]]));
+
+    // Codex 侧也有同名源与模型
+    setActiveTarget('codex');
+    saveProfile(WB, {
+      name: 'dup',
+      models: [{ id: 'dup-m', url: 'https://codex.example.com/v1/chat/completions', apiKey: 'CODEX_KEY' }],
+    });
+    ensureRoutesForModels(WB, new Map([['dup-m', [{ profile: 'dup', model: 'dup-m' }]]]));
+
+    const r = readRoutes(WB).routes.find((x) => x.alias === 'dup-m');
+    ok('同名模型的路由切换后归属当前 target', r?.backends?.[0]?.target === 'codex', JSON.stringify(r));
+
+    const resolved = resolveBackends(WB, r.backends);
+    ok('同名模型不会用错 target 的凭据', resolved[0]?.apiKey === 'CODEX_KEY', JSON.stringify(resolved));
+    ok('解析出的地址来自当前 target 的源', String(resolved[0]?.url).includes('codex.example.com'), resolved[0]?.url);
+  }
+
+  // ── 8. 用户手工配置的多后端链不得被覆盖 ──
+  {
+    const { ensureRoutesForModels } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
+    setActiveTarget('workbuddy');
+    saveProfile(WB, {
+      name: 'chain',
+      models: [
+        { id: 'chain-m', url: 'https://c.example.com/v1/chat/completions', apiKey: 'k1' },
+        { id: 'chain-m2', url: 'https://c2.example.com/v1/chat/completions', apiKey: 'k2' },
+      ],
+    });
+
+    // 手工链：同一 target 下两个后端，按序失败转移
+    writeRoutes(WB, {
+      port: 7533,
+      routes: [
+        {
+          alias: 'chain-m',
+          backends: [
+            { target: 'workbuddy', profile: 'chain', model: 'chain-m' },
+            { target: 'workbuddy', profile: 'chain', model: 'chain-m2' },
+          ],
+        },
+      ],
+    });
+    ensureRoutesForModels(WB, new Map([['chain-m', [{ profile: 'chain', model: 'chain-m' }]]]));
+
+    const r = readRoutes(WB).routes.find((x) => x.alias === 'chain-m');
+    ok('手工多后端链不被覆盖（后端数仍为 2）', r?.backends?.length === 2, JSON.stringify(r));
+    ok('手工链里的备用后端仍在', r?.backends?.some((b) => b.model === 'chain-m2'), JSON.stringify(r));
+  }
+
+  // ── 9. 混合归属的链不擅自改动 ──
+  {
+    const { ensureRoutesForModels } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
+    setActiveTarget('workbuddy');
+    writeRoutes(WB, {
+      port: 7533,
+      routes: [
+        {
+          alias: 'mixed-m',
+          backends: [
+            { target: 'workbuddy', profile: 'chain', model: 'chain-m' },
+            { target: 'codex', profile: 'dup', model: 'dup-m' },
+          ],
+        },
+      ],
+    });
+    ensureRoutesForModels(WB, new Map([['mixed-m', [{ profile: 'chain', model: 'chain-m' }]]]));
+
+    const r = readRoutes(WB).routes.find((x) => x.alias === 'mixed-m');
+    ok('混合归属链保持 2 个后端（含其它 target）', r?.backends?.length === 2, JSON.stringify(r));
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

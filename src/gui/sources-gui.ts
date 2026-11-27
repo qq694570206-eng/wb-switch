@@ -203,7 +203,14 @@ export function updateSourceGui(
 ): SourceView {
   const cur = findSource(id);
   if (!cur) throw new Error(`源不存在：${id}`);
-  if (cur.anonymous && !cur.id.startsWith('anon-') === false) {
+  /**
+   * 推导源（anonymous）没有落盘记录，改它等于新建一个实名源。
+   *
+   * 注意这里原本写的是 `cur.anonymous && !cur.id.startsWith('anon-') === false`：
+   * 靠运算符优先级凑出正确结果（实际等价于 startsWith('anon-')），
+   * 但极难读懂，且与旁边的注释相矛盾。改成直白写法，行为完全一致。
+   */
+  if (cur.anonymous && cur.id.startsWith('anon-')) {
     // 推导源没有落盘记录，改它等于新建一个实名源
     const created = upsertSource({
       baseUrl: patch.baseUrl ?? cur.baseUrl,
@@ -287,6 +294,22 @@ export function bindModelsGui(
   const root = getRoot();
   const prof = loadProfile(root, profileName);
   const want = modelIds && modelIds.length ? new Set(modelIds) : null;
+
+  // 绑定前必须确认源真实存在。
+  // 否则会写进一个永远解析不到的 sourceId —— 模型表面上"跟随源"，
+  // 实际物化时只得到一条告警，url/key 仍是旧值（静默失效）。
+  if (sourceId) {
+    const target = findSource(sourceId);
+    if (!target) throw new Error(`源不存在：${sourceId}`);
+    // 推导源（anon-*）是从模型自身的 url+key 反推出来的，不在 sources.json 里。
+    // 把它绑给模型等于"引用自己"：一旦模型 url 改变，该源就消失、绑定立刻失效。
+    // 这种绑定没有意义，直接拒绝并给出可操作的提示。
+    if (target.anonymous) {
+      throw new Error(
+        `「${target.label}」是从模型配置推导出的源，不能作为绑定目标。请先在源管理里创建实名源，再绑定。`,
+      );
+    }
+  }
 
   let bound = 0;
   let unbound = 0;

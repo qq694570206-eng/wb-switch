@@ -15,7 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { translateRulesFile } from '../paths.js';
-import { exists, readJson, writeFileAtomic, stringifyJson } from '../fsutil.js';
+import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '../fsutil.js';
 import { hasTranslator, listTranslators } from './registry.js';
 import { planPath } from './plan.js';
 // 副作用 import：确保内置转换器在任何人问「是否实现」之前已注册
@@ -284,6 +284,10 @@ export interface AddRuleInput {
  * 现在改为：同 scope 已存在规则时就地改写它的 enabled，而不是并列新增。
  */
 export function upsertRule(input: AddRuleInput): TranslateRule {
+  return withFileLock(translateRulesFile(), () => upsertRuleUnlocked(input));
+}
+
+function upsertRuleUnlocked(input: AddRuleInput): TranslateRule {
   if (input.from === input.to) {
     throw new Error('from 与 to 不能相同：同协议无需转换。');
   }
@@ -324,6 +328,10 @@ export function upsertRule(input: AddRuleInput): TranslateRule {
 
 /** 删除规则（内置规则不可删，只能禁用） */
 export function removeRule(id: string): boolean {
+  return withFileLock(translateRulesFile(), () => removeRuleUnlocked(id));
+}
+
+function removeRuleUnlocked(id: string): boolean {
   if (BUILTIN_RULES.some((b) => b.id === id)) {
     throw new Error(`内置规则 ${id} 不能删除，可改成 enabled:false 禁用。`);
   }
@@ -337,6 +345,10 @@ export function removeRule(id: string): boolean {
 
 /** 启用/禁用规则 */
 export function setRuleEnabled(id: string, enabled: boolean): TranslateRule {
+  return withFileLock(translateRulesFile(), () => setRuleEnabledUnlocked(id, enabled));
+}
+
+function setRuleEnabledUnlocked(id: string, enabled: boolean): TranslateRule {
   const data = readRules();
   const r = data.rules.find((x) => x.id === id);
   if (!r) throw new Error(`规则不存在：${id}`);

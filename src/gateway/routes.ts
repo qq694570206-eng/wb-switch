@@ -263,18 +263,47 @@ export function ensureRoutesForModels(
   modelToProfile: Map<string, { profile: string; model: string }[]>,
 ): RoutesFile {
   const file = readRoutes(root);
-  const existing = new Set(file.routes.map(r => r.alias));
+  const existing = new Map(file.routes.map(r => [r.alias, r]));
   const targetId = getActiveTargetId();
   let changed = false;
   for (const [alias, backendSources] of modelToProfile) {
-    if (existing.has(alias)) continue; // 已有路由（组合/手工配置）不动
+    const prev = existing.get(alias);
+
+    /**
+     * 已有同名路由时怎么办？
+     *
+     * 这里曾经一律 `continue`，导致一个跨 target 的串台：
+     *   WorkBuddy 先给 glm-4 建了路由（target=workbuddy），
+     *   之后切到 Codex，Codex 也有同名 glm-4 —— 路由被跳过，
+     *   Codex 的请求实际打到了 WorkBuddy 的源和 Key（静默用错凭据）。
+     *
+     * 修正判据：只有「该路由**完全属于其它 target**」时才重建。
+     *   - 属于当前 target → 保留（可能是用户手工配的转发链）
+     *   - 混合归属（有当前也有别的）→ 保留（不擅自改用户的链）
+     *   - 完全属于别的 target → 重建，因为当前 target 才是正在生效的那个
+     *
+     * 与 mergeComboIntoRoutes 的语义对齐：组合是「最新意图胜出」，
+     * 这里让普通源在跨 target 冲突时也遵循同一原则。
+     */
+    if (prev) {
+      const ownsCurrent = prev.backends.some(b => b.target === targetId || (!b.target && targetId === 'workbuddy'));
+      const ownsOnlyOthers =
+        prev.backends.length > 0 && prev.backends.every(b => b.target && b.target !== targetId);
+      if (ownsCurrent || !ownsOnlyOthers) continue;
+    }
+
     const backends = backendSources
       .filter(b => b.profile && b.model)
       // 带上当前 target：网关解析时精确命中，不靠 readdir 顺序猜同名源
       .map(b => ({ target: targetId, profile: b.profile, model: b.model }));
     if (!backends.length) continue;
+
+    if (prev) {
+      // 重建：替换掉那条指向其它 target 的路由
+      file.routes = file.routes.filter(r => r.alias !== alias);
+    }
     file.routes.push({ alias, backends });
-    existing.add(alias);
+    existing.set(alias, { alias, backends });
     changed = true;
   }
   if (changed) {

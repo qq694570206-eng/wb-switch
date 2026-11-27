@@ -102,14 +102,23 @@ export function stringifyJson(value: unknown, fmt: FormatHint = { indent: 2, tra
   return text;
 }
 
+/** 临时文件名自增序号（同进程内唯一，防止同毫秒并发写撞名） */
+let atomicSeq = 0;
+
 /**
  * 原子写入：临时文件 + rename，避免写一半导致配置损坏。
  * Windows 上 rename 前需先删目标文件，并在被占用时重试。
+ *
+ * 临时文件名必须**同进程内唯一**。
+ * 之前只用 `pid + Date.now()`：同一毫秒内的两次写会算出同一个名字，
+ * 后写者覆盖前写者的临时文件，rename 时可能把对方刚写完的内容带走 ——
+ * 表现是「A 的改动被 B 的改动覆盖」，属于静默数据损坏。
+ * 加自增序号后，同毫秒也不会撞名。
  */
 export function writeFileAtomic(file: string, content: string): void {
   const dir = path.dirname(file);
   ensureDir(dir);
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.${++atomicSeq}.tmp`);
   try {
     fs.writeFileSync(tmp, content, { encoding: 'utf8' });
   } catch (err) {
@@ -239,5 +248,78 @@ export function assertWritable(dir: string): void {
       `目录不可写：${dir}`,
       '请检查文件夹权限，或尝试以管理员身份运行。',
     );
+  }
+}
+
+/**
+ * 跨进程互斥（轻量文件锁）。
+ *
+ * 为什么需要：源库/规则表的更新都是「读 → 改 → 写」三步。
+ * 单进程内这三步是同步的，不会交错；但**GUI 与 CLI 同时运行**时
+ * （用户开着界面，又在终端敲命令）就会发生经典的 lost update：
+ *   A 读、B 读、A 写、B 写 → A 的改动被 B 覆盖，且双方都"成功退出"。
+ *
+ * 实测：5 个进程同时 sources add，退出码全 0，但只存下 2 个源。
+ *
+ * 实现：O_EXCL 创建锁文件（原子），带超时与陈旧锁回收。
+ * 刻意做得简单：
+ *   - 不追求高并发性能（这些路径是用户手点/手敲，频率极低）
+ *   - 拿不到锁就等，超时后放弃等待**但仍然执行**（宁可偶发竞态，
+ *     也不能因为锁文件残留让用户彻底无法保存）
+ */
+export function withFileLock<T>(target: string, fn: () => T, options: { timeoutMs?: number; staleMs?: number } = {}): T {
+  const lock = `${target}.lock`;
+  const timeoutMs = options.timeoutMs ?? 3000;
+  const staleMs = options.staleMs ?? 10_000;
+  ensureDir(path.dirname(lock));
+
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (Date.now() < deadline) {
+    try {
+      // wx = O_EXCL|O_CREAT：文件已存在则抛 EEXIST，天然原子
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') break; // 其它错误：直接降级执行
+      // 陈旧锁回收：持锁进程已死或超时，避免永久卡死
+      try {
+        const st = fs.statSync(lock);
+        const pid = Number(fs.readFileSync(lock, 'utf8').trim());
+        const dead = Number.isFinite(pid) && pid > 0 ? !isProcessAlive(pid) : false;
+        if (dead || Date.now() - st.mtimeMs > staleMs) fs.unlinkSync(lock);
+      } catch {
+        /* 锁文件刚被释放，下一轮重试即可 */
+      }
+      // 短退避（1~3ms 抖动），避免所有等待者同步轮询
+      const wait = 1 + Math.floor(Math.random() * 3);
+      const until = Date.now() + wait;
+      while (Date.now() < until) { /* busy wait：同步 API 下无法 sleep */ }
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(lock);
+      } catch {
+        /* 已被他人回收，忽略 */
+      }
+    }
+  }
+}
+
+/** 进程是否还活着（用于判断锁是否陈旧） */
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0); // 信号 0 = 只探测存在性，不真发信号
+    return true;
+  } catch (err) {
+    // EPERM = 进程存在但无权限（仍算活着）
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }

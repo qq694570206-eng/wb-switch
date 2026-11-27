@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { credentialsFile, sourcesFile, wbSwitchHome } from '../paths.js';
-import { exists, readJson, writeFileAtomic, stringifyJson } from '../fsutil.js';
+import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '../fsutil.js';
 import { ConfigError, ProfileError } from '../errors.js';
 import type { ModelEntry } from '../types.js';
 import type { CredentialsFile, Source, SourcesFile, WireProtocol } from './types.js';
@@ -271,7 +271,18 @@ export interface UpsertSourceInput {
  *
  * 用 baseUrl+key 判重：同一组合若已存在（哪怕 id 不同）直接复用，避免重复建。
  */
+/**
+ * 新增/更新源。
+ *
+ * 整体包在**跨进程锁**里：读 sources + 读 credentials + 生成 id + 两次写盘
+ * 是一个不可分割的事务。不加锁时 GUI 与 CLI 同时操作会丢数据
+ * （实测 5 进程并发 → 只存下 2 个，且全部退出码 0）。
+ */
 export function upsertSource(input: UpsertSourceInput): Source {
+  return withFileLock(sourcesFile(), () => upsertSourceUnlocked(input));
+}
+
+function upsertSourceUnlocked(input: UpsertSourceInput): Source {
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   if (!baseUrl) throw new ProfileError('源地址不能为空。');
   const data = readSources();
@@ -340,6 +351,10 @@ export function upsertSource(input: UpsertSourceInput): Source {
  * 直接删会让那些模型变成无源可依，比报错糟糕得多。
  */
 export function removeSource(id: string): { removed: Source; unlinked: number } {
+  return withFileLock(sourcesFile(), () => removeSourceUnlocked(id));
+}
+
+function removeSourceUnlocked(id: string): { removed: Source; unlinked: number } {
   const data = readSources();
   const idx = data.sources.findIndex((s) => s.id === id);
   if (idx < 0) throw new ProfileError(`源不存在：${id}`);
