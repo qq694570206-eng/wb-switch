@@ -129,9 +129,13 @@ try {
     ok('chat-only 源 + responses → convertible（内置规则）', v1.mode === 'convertible', JSON.stringify(v1));
     ok('convertible 时 upstreamProtocol 是 chat', v1.upstreamProtocol === 'chat', JSON.stringify(v1));
 
-    // anthropic 没有内置规则 → blocked
+    // anthropic 现在有内置规则 + 已实现的转换器 → convertible
     const v2 = select.judgeSource(s, 'anthropic');
-    ok('chat-only 源 + anthropic → blocked（无规则）', v2.mode === 'blocked', JSON.stringify(v2));
+    ok('chat-only 源 + anthropic → convertible（chat→anthropic 已实现）', v2.mode === 'convertible', JSON.stringify(v2));
+
+    // gemini 既无规则也无转换器 → blocked
+    const v2b = select.judgeSource(s, 'gemini');
+    ok('chat-only 源 + gemini → blocked（无规则且无转换器）', v2b.mode === 'blocked', JSON.stringify(v2b));
 
     // strict 模式：即使有内置规则也不许转
     const v3 = select.judgeSource(s, 'responses', { strict: true });

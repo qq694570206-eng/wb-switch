@@ -7,16 +7,17 @@ import path from 'node:path';
 import type { TargetAdapter, TargetInfo } from './types.js';
 import { WorkBuddyTarget } from './workbuddy.js';
 import { CodexTarget } from './codex.js';
+import { ClaudeTarget } from './claude.js';
 import { DEFAULT_GATEWAY_PORT, readRoutes } from '../gateway/routes.js';
 import { gatewayBaseV1 } from '../gateway/link.js';
 import { resolveConfigRoot } from '../paths.js';
 
 export type { TargetAdapter, TargetInfo, ApplyResult } from './types.js';
 
-export type TargetId = 'workbuddy' | 'codex';
+export type TargetId = 'workbuddy' | 'codex' | 'claude';
 
 /** 全部已支持的 target id（顺序即优先级） */
-export const TARGET_IDS: TargetId[] = ['workbuddy', 'codex'];
+export const TARGET_IDS: TargetId[] = ['workbuddy', 'codex', 'claude'];
 
 export interface TargetOptions {
   /** WorkBuddy 配置根覆盖（--config-dir） */
@@ -48,9 +49,11 @@ function gatewayBaseFromRoutes(workbuddyRoot?: string): string {
 
 /** 创建全部 target 实例 */
 export function createTargets(opts: TargetOptions = {}): TargetAdapter[] {
+  const gw = opts.gatewayBase ?? gatewayBaseFromRoutes(opts.workbuddyRoot);
   return [
     new WorkBuddyTarget(opts.workbuddyRoot),
-    new CodexTarget(opts.gatewayBase ?? gatewayBaseFromRoutes(opts.workbuddyRoot)),
+    new CodexTarget(gw),
+    new ClaudeTarget(gw),
   ];
 }
 

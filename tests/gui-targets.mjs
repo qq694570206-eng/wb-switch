@@ -87,7 +87,7 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
 {
   const tl = listTargetTools();
   check('默认 current', tl.current, 'workbuddy');
-  check('目标数量', tl.targets.length, 2);
+  check('目标数量', tl.targets.length, 3);
   check('第一项是 WorkBuddy（优先级）', tl.targets[0].id, 'workbuddy');
   ok('current 标记正确', tl.targets[0].current === true && tl.targets[1].current === false);
   ok('都标记已安装', tl.targets.every((t) => t.installed));

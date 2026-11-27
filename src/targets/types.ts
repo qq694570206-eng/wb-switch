@@ -25,7 +25,7 @@ export interface TargetInfo {
   /** 配置文件路径 */
   configPath: string;
   /** 配置文件格式 */
-  format: 'json-array' | 'toml';
+  format: 'json-array' | 'json-object' | 'toml';
   /** 该工具使用的协议 */
   protocol: 'chat' | 'responses' | 'anthropic';
   /** 是否检测到已安装 */

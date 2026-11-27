@@ -55,7 +55,30 @@ export interface RulesFile {
 export const BUILTIN_RULES: TranslateRule[] = [
   { id: 'builtin-responses-chat', from: 'responses', to: 'chat', enabled: true, scope: { kind: 'global' }, note: 'Codex 流量打到 chat 上游（现状核心能力）' },
   { id: 'builtin-chat-responses', from: 'chat', to: 'responses', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 responses 上游' },
+  { id: 'builtin-chat-anthropic', from: 'chat', to: 'anthropic', enabled: true, scope: { kind: 'global' }, note: 'chat 客户端打到 Anthropic 源' },
+  { id: 'builtin-anthropic-chat', from: 'anthropic', to: 'chat', enabled: true, scope: { kind: 'global' }, note: 'Claude 客户端打到 chat 源' },
+  { id: 'builtin-responses-anthropic', from: 'responses', to: 'anthropic', enabled: true, scope: { kind: 'global' }, note: 'responses → anthropic（经 chat 中转，两次转换）' },
 ];
+
+/**
+ * 转换器注册表：协议对 → 是否已实现。
+ *
+ * 规则表只表达「允许不允许」，这里表达「有没有实现」。
+ * 两者分开：用户可以允许一个尚未实现的转换，界面应提示「规则已启用但缺转换器」，
+ * 而不是运行时才发现。
+ */
+export const IMPLEMENTED_CONVERSIONS: { from: WireProtocol; to: WireProtocol; converter: string }[] = [
+  { from: 'responses', to: 'chat', converter: 'gateway/responses.responsesToChat' },
+  { from: 'chat', to: 'responses', converter: 'gateway/responses.chatToResponses' },
+  { from: 'chat', to: 'anthropic', converter: 'translate/converters/anthropic.chatToAnthropic' },
+  { from: 'anthropic', to: 'chat', converter: 'translate/converters/anthropic.anthropicToChat' },
+];
+
+/** 该转换是否已实现（未实现时应拒绝，不要运行时炸） */
+export function isConversionImplemented(from: WireProtocol, to: WireProtocol): boolean {
+  if (from === to) return true;
+  return IMPLEMENTED_CONVERSIONS.some((c) => c.from === from && c.to === to);
+}
 
 // ─────────────────────────── 读写 ───────────────────────────
 
@@ -120,6 +143,8 @@ export function canTranslate(
   clientId?: string,
 ): boolean {
   if (from === to) return true;
+  // 规则允许 ≠ 能做出来：转换器没实现时一律拒绝，避免运行时才炸
+  if (!isConversionImplemented(from, to)) return false;
   const candidates = rules.rules.filter((r) => r.from === from && r.to === to);
   if (!candidates.length) return false;
 

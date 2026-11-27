@@ -165,7 +165,7 @@ key = "keep-me"
   // ───────────── 4. target 发现与当前项持久化 ─────────────
 
   const infos = listTargets({ workbuddyRoot: wbRoot });
-  check('两个 target', infos.map((t) => t.id), ['workbuddy', 'codex']);
+  check('三个 target', infos.map((t) => t.id), ['workbuddy', 'codex', 'claude']);
   check('workbuddy 排第一（优先级高）', infos[0].id, 'workbuddy');
 
   const dataDir = path.join(TMP, 'data');

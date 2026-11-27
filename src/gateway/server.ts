@@ -24,6 +24,7 @@ import { dataDir, gatewayDataDir } from '../paths.js';
 import { responsesToChat, chatToResponses, ChatToResponsesStreamer } from './responses.js';
 import { readRegistry, negotiateProtocol, recordOutcome, hostKeyOf, type WireProtocol, type WireProtocolSetting } from './egress.js';
 import { readRules as readRuleTable, canTranslate } from '../translate/rules.js';
+import { anthropicRequestToChat, chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
@@ -257,7 +258,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       // Codex 只发 /v1/responses；网关把它翻译成上游的 chat/completions
       const isResponses = req.method === 'POST' && url.endsWith('/responses');
       const isImages = req.method === 'POST' && (url.endsWith('/images/generations') || url.endsWith('/images/edits'));
-      if (!isChat && !isResponses && !isImages) {
+      /**
+       * Claude Code 走 /anthropic/v1/messages。
+       * 上游原生 anthropic → 透传；上游只支持 chat → 由 chat↔anthropic 转换器接手。
+       */
+      const isAnthropic = req.method === 'POST' && url.endsWith('/messages') && url.includes('/anthropic');
+      if (!isChat && !isResponses && !isImages && !isAnthropic) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: `wb-gateway: 不支持的路径 ${url}` } }));
         return;
@@ -295,7 +301,48 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       // 客户端协议 = 请求路径决定；上游协议 = 按 L1 显式配置 / L2 指纹 / L3 观测
       // 判定。只有两者不相交时才转换——上游原生支持 responses 时透传，
       // 少一次有损转换（OpenAI 官方、部分中转站都属于这种情况）。
-      const clientProtocol: WireProtocol = isResponses ? 'responses' : 'chat';
+      const clientProtocol: WireProtocol = isResponses ? 'responses' : isAnthropic ? 'anthropic' : 'chat';
+
+      // ── anthropic 入口的协议处理 ──
+      // 上游原生 anthropic → 原样透传；上游只有 chat → 转成 chat 再转发，
+      // 响应侧再转回 anthropic（见 forwardOnce 的 anthropicCtx）。
+      let anthropicCtx: { model: string; stream: boolean } | null = null;
+      let passthroughAnthropic = false;
+      if (isAnthropic) {
+        const fb = (() => {
+          try {
+            return resolveBackends(root, route.backends)[0] ?? null;
+          } catch {
+            return null;
+          }
+        })();
+        const srcProtocols = fb?.sourceProtocols ?? [];
+        const canNative = srcProtocols.length === 0 || srcProtocols.includes('anthropic');
+        if (canNative) {
+          passthroughAnthropic = srcProtocols.includes('anthropic');
+        }
+        // 无论透传还是转换，都准备一份 chat 版 body 作为降级/转换用
+        let chatPayload: Buffer | null = null;
+        let stream = false;
+        try {
+          const parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
+          stream = parsed.stream === true;
+          const conv = anthropicRequestToChat(parsed, model);
+          chatPayload = Buffer.from(JSON.stringify(conv.payload), 'utf8');
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'body 不是合法 JSON' } }));
+          return;
+        }
+        if (passthroughAnthropic) {
+          anthropicCtx = null; // 透传：响应原样回给客户端
+          console.log(`[wb-gateway] ${rid} 协议协商：透传 anthropic（源原生支持）`);
+        } else {
+          body = chatPayload!;
+          anthropicCtx = { model, stream };
+          console.log(`[wb-gateway] ${rid} 协议协商：anthropic→chat 转换`);
+        }
+      }
       const egressRegistry = readRegistry();
       // 组合各成员的声明可能不同；这里取第一个后端的声明做判断，
       // 逐后端精确协商在 forwardOnce 内按 backend 再做一次（见下）。
@@ -573,7 +620,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, usedCtx, flow, maxAttempts);
+            }, usedCtx, flow, maxAttempts, anthropicCtx);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
@@ -699,6 +746,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       responsesCtx?: { model: string; stream: boolean } | null,
       streamFlow?: StreamFlow,
       maxAttempts = 1,
+      /** anthropic 客户端：上游返回 chat 时要转回 anthropic 格式 */
+      anthropicCtx?: { model: string; stream: boolean } | null,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -877,6 +926,59 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 try {
                   res.writeHead(502, { 'Content-Type': 'application/json' });
                   res.end(JSON.stringify({ error: { message: `wb-gateway: 图片上游中断：${err.message}`, rid } }));
+                } catch { /* ignore */ }
+                finish({ outcome: 'ok' });
+              });
+              return;
+            }
+
+            // ── anthropic 客户端：把上游 chat 响应翻译回 anthropic 格式 ──
+            // 与 responsesCtx 同构，只是目标协议不同（转换器来自 translate/converters）。
+            if (anthropicCtx) {
+              const chunks: Buffer[] = [];
+              upstreamRes.on('data', (c: Buffer) => chunks.push(c));
+              upstreamRes.on('end', () => {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                try {
+                  if (anthropicCtx.stream) {
+                    // chat SSE chunk → anthropic SSE 事件
+                    const st = createChatToAnthropicState();
+                    let out = '';
+                    for (const line of raw.split(/\r?\n/)) {
+                      const t = line.trim();
+                      if (!t.startsWith('data:')) continue;
+                      const payload = t.slice(5).trim();
+                      if (!payload || payload === '[DONE]') continue;
+                      try {
+                        out += chatChunkToAnthropicEvent(JSON.parse(payload) as Record<string, unknown>, String(alias), st);
+                      } catch {
+                        /* 跳过坏 chunk */
+                      }
+                    }
+                    res.writeHead(200, {
+                      'Content-Type': 'text/event-stream; charset=utf-8',
+                      'Cache-Control': 'no-cache',
+                      Connection: 'keep-alive',
+                    });
+                    res.end(out + 'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+                  } else {
+                    const chat = JSON.parse(raw) as Record<string, unknown>;
+                    const anth = chatToAnthropicResponse(chat, String(alias));
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify(anth));
+                  }
+                } catch (err) {
+                  res.writeHead(502, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: (err as Error).message } }));
+                }
+                finish({ outcome: 'ok' });
+              });
+              upstreamRes.on('error', (err: Error) => {
+                try {
+                  if (!res.headersSent) {
+                    res.writeHead(502, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: err.message } }));
+                  }
                 } catch { /* ignore */ }
                 finish({ outcome: 'ok' });
               });
