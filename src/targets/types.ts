@@ -16,6 +16,26 @@
 import type { ModelEntry } from '../types.js';
 export type { ModelEntry };
 
+/**
+ * 逐模型的写盘走向指令。
+ *
+ * 本质只有一句话：协议匹配就直连，不匹配才走网关。
+ * 适配器据此决定「这条模型用哪个 base_url / provider」。
+ */
+export interface ModelRoutingDirective {
+  /** 走网关的模型 id（需要补网关别名路由） */
+  gatewayModelIds: string[];
+  /** 直连的模型 id（写源的原生端点，不经网关） */
+  directModelIds: string[];
+  /**
+   * 直连模型的上游地址与凭据（modelId → 解析后的 url/apiKey）。
+   *
+   * 由调用方在物化后提供：适配器自己不去查源，避免把源管理逻辑
+   * 塞进适配器（那是 R4 领域层的职责）。
+   */
+  directEndpointOf: (modelId: string) => { url: string; apiKey: string } | null;
+}
+
 /** 目标工具描述 */
 export interface TargetInfo {
   /** 内部 id，用于 CLI --target 与数据目录名 */
@@ -113,7 +133,28 @@ export interface TargetAdapter {
    * 把一份源/组合写成该工具的「当前配置」。
    * options.merge=true 表示追加模式（保留已有条目）。
    */
-  writeModels(models: ModelEntry[], options?: { merge?: boolean }): ApplyResult;
+  /**
+   * 把一份源/组合写成该工具的「当前配置」。
+   * options.merge=true 表示追加模式（保留已有条目）。
+   *
+   * options.routing 给出**逐模型的走向**（直连 / 网关）：
+   *   给了它 → 适配器必须按走向写：直连的模型写源的原生端点（base_url 指上游、
+   *            用自己的 apiKey），走网关的模型写网关别名端点。
+   *   不给   → 退回「该目标一律走网关」的旧行为（兼容 CLI/测试的直接调用）。
+   *
+   * 为什么必须由适配器执行而不是调用方改 url：
+   *   各工具表达「用哪个上游」的字段完全不同（Codex 是 model_providers 表、
+   *   Claude 是 env.ANTHROPIC_BASE_URL、WB 是条目自带 url），只有适配器知道怎么写。
+   *   调用方改条目 url 会在 Codex/Claude 上完全无效。
+   */
+  writeModels(
+    models: ModelEntry[],
+    options?: {
+      merge?: boolean;
+      /** 逐模型走向；缺省 = 全部走网关（旧行为） */
+      routing?: ModelRoutingDirective;
+    },
+  ): ApplyResult;
 
   /** 补充信息（界面展示用） */
   describe(): TargetInfo;

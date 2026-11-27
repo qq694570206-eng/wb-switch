@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ModelEntry } from '../types.js';
-import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
+import type { ApplyResult, TargetAdapter, TargetInfo, ModelRoutingDirective } from './types.js';
 import { writeFileAtomic } from '../fsutil.js';
 import { expandHome } from '../paths.js';
 import { assertDirReady } from './ready.js';
@@ -36,6 +36,27 @@ export function claudeHome(): string {
 
 /** 网关的 anthropic 兼容入口（与 /v1 并列） */
 const ANTHROPIC_BASE = '/anthropic';
+
+/**
+ * 去掉 anthropic 端点后缀，得到 Claude 需要的 base_url。
+ *
+ * Claude Code 自己拼 `/v1/messages`，所以 ANTHROPIC_BASE_URL 应该是
+ * **到 /v1 为止**的 base（如 `https://api.anthropic.com`），不能带 `/messages`。
+ *
+ * 只剥端点，**不能剥 /v1**：源里存的就是带 /v1 的 base，
+ * 剥掉会让 Claude 请求打到 `https://host/messages`（少一段 /v1）→ 404。
+ * 早前这里有一条 `.replace(/\/v1\/messages$/, '')` 会连带吃掉 /v1，
+ * 对「源配置了 /v1/messages 完整端点」的历史数据就会剥错。
+ * 正确做法是先剥 /messages，保留裸 /v1。
+ */
+function stripMessagesSuffix(url: string): string {
+  return url
+    .replace(/\/+$/, '')
+    .replace(/\/messages$/i, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/completions$/i, '')
+    .replace(/\/responses$/i, '');
+}
 
 export class ClaudeTarget implements TargetAdapter {
   readonly id = 'claude';
@@ -112,10 +133,11 @@ export class ClaudeTarget implements TargetAdapter {
    * 只改 env 里的 3 个键，其余字段（permissions/hooks 等用户配置）原样保留 ——
    * settings.json 是用户手写的文件，覆盖式写入会毁掉他的全部设置。
    */
-  writeModels(models: ModelEntry[], _options: { merge?: boolean } = {}): ApplyResult {
+  writeModels(models: ModelEntry[], options: { merge?: boolean; routing?: ModelRoutingDirective } = {}): ApplyResult {
     if (!models.length) throw new Error('没有可写入的模型。');
     const file = this.configPath();
     const notes: string[] = [];
+    const routing = options.routing;
 
     let data: Record<string, unknown> = {};
     if (fs.existsSync(file)) {
@@ -128,14 +150,46 @@ export class ClaudeTarget implements TargetAdapter {
     }
 
     const env = (data.env && typeof data.env === 'object' ? { ...(data.env as Record<string, unknown>) } : {}) as Record<string, unknown>;
-    env.ANTHROPIC_BASE_URL = `${this.anthropicBase()}`;
-    env.ANTHROPIC_AUTH_TOKEN = 'wb-switch-local';
-    env.ANTHROPIC_MODEL = String(models[0]!.id);
+    const primary = models[0]!;
+    const primaryId = String(primary.id);
+
+    /**
+     * 走向由**主模型的协议**决定。
+     *
+     * Claude 的 settings.json 只有一个 ANTHROPIC_BASE_URL，
+     * 「部分模型直连、部分走网关」无法同时表达（单选语义）。
+     * 因此以当前生效的那个模型为准：
+     *   协议匹配（源原生支持 anthropic）→ base_url 指向源，不经网关
+     *   不匹配                          → base_url 指向网关，由网关转换
+     *
+     * 注意：不能因为「这个源里有别的模型需要转换」就把主模型也塞进网关，
+     * 那会让本来直连可用的模型白绕一跳。
+     */
+    const isDirect = routing ? routing.directModelIds.includes(primaryId) : false;
+    const direct = isDirect ? routing?.directEndpointOf(primaryId) ?? null : null;
+
+    if (direct && direct.url) {
+      // 直连：Claude 自己拼 /messages，base_url 要剥掉端点后缀
+      env.ANTHROPIC_BASE_URL = stripMessagesSuffix(direct.url);
+      if (direct.apiKey) env.ANTHROPIC_AUTH_TOKEN = direct.apiKey;
+      else delete env.ANTHROPIC_AUTH_TOKEN;
+      notes.push('主模型直连上游（协议匹配，不经网关）');
+    } else {
+      env.ANTHROPIC_BASE_URL = `${this.anthropicBase()}`;
+      env.ANTHROPIC_AUTH_TOKEN = 'wb-switch-local';
+      notes.push('主模型经网关（需协议转换）');
+    }
+    env.ANTHROPIC_MODEL = primaryId;
     data.env = env;
 
     writeFileAtomic(file, `${JSON.stringify(data, null, 2)}\n`);
-    notes.push(`默认模型 ${models[0]!.id}`);
-    notes.push(`端口 ${env.ANTHROPIC_BASE_URL}`);
+    notes.push(`默认模型 ${primaryId}`);
+    notes.push(`base_url ${env.ANTHROPIC_BASE_URL}`);
+
+    const others = models.length - 1;
+    if (others > 0) {
+      notes.push(`另有 ${others} 个模型（Claude 单选，同一时刻只生效 1 个）`);
+    }
 
     return { file, modelCount: models.length, notes };
   }

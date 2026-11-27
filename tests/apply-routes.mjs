@@ -65,8 +65,8 @@ try {
     saveProfile(WB, {
       name: 'plain',
       models: [
-        { id: 'm-alpha', url: 'https://a.example.com/v1/chat/completions', apiKey: 'k1' },
-        { id: 'm-beta', url: 'https://b.example.com/v1/chat/completions', apiKey: 'k2' },
+        { id: 'm-alpha', url: 'https://a.example.com/v1/chat/completions', apiKey: 'k1', wireProtocol: 'chat' },
+        { id: 'm-beta', url: 'https://b.example.com/v1/chat/completions', apiKey: 'k2', wireProtocol: 'chat' },
       ],
     });
     const target = getTarget('codex', { workbuddyRoot: WB });
@@ -145,7 +145,7 @@ try {
     const res = applyProfileToTarget({
       target: wbTarget,
       root: WB,
-      profile: { name: 'plain2', models: [{ id: 'm-alpha', url: 'https://a2.example.com/v1/chat/completions', apiKey: 'k9' }] },
+      profile: { name: 'plain2', models: [{ id: 'm-alpha', url: 'https://a2.example.com/v1/chat/completions', apiKey: 'k9', wireProtocol: 'chat' }] },
       mode: 'append',
       updateState: false,
     });
@@ -159,7 +159,7 @@ try {
     applyProfileToTarget({
       target: cxTarget,
       root: WB,
-      profile: { name: 'p3', models: [{ id: 'm-gamma', url: 'https://g.example.com/v1/chat/completions', apiKey: 'k3' }] },
+      profile: { name: 'p3', models: [{ id: 'm-gamma', url: 'https://g.example.com/v1/chat/completions', apiKey: 'k3', wireProtocol: 'chat' }] },
       mode: 'append',
       updateState: false,
     });

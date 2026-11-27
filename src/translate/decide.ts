@@ -19,6 +19,7 @@
 
 import type { WireProtocol } from '../sources/types.js';
 import { planPath, type ConversionPath } from './plan.js';
+import { isAllowed } from './allow.js';
 import type { TranslateRule } from './rules.js';
 
 export interface DecideInput {
@@ -113,33 +114,22 @@ function preferOrder(list: WireProtocol[]): WireProtocol[] {
 /**
  * 规则是否允许某条边。
  *
- * 与 rules.canTranslate 的区别：这里接收已读好的规则数组（纯函数），
- * 便于 decide 保持无 I/O。判定语义保持一致：
- *   - 同协议恒允许
- *   - 越具体的 scope 越优先（source > global）
- *   - 显式 disabled 覆盖更宽范围的允许
+ * 判定收口到 allow.pickRule（唯一实现），本函数只是保持既有签名与
+ * 「接收已读好的规则数组、保持无 I/O」的约束，便于 decide 继续做纯函数。
+ *
+ * 收口带来一处**有意的行为变化**：client 级规则不再被无条件忽略。
+ * 此前这里把 client scope 判为 -1（注释写「无客户端上下文」），
+ * 而 rules.canTranslate 却让 client 参与排序（rank=2）——
+ * 同一个「允不允许」问题，界面路径与转发路径给出不同答案。
+ * 现在两边统一：没传 clientId 时 client 规则不适用（与旧行为一致），
+ * 传了则参与且优先于 global（与 canTranslate 一致）。
  */
 export function ruleAllows(
   rules: TranslateRule[],
   from: WireProtocol,
   to: WireProtocol,
   sourceId?: string,
+  clientId?: string,
 ): boolean {
-  if (from === to) return true;
-  const candidates = rules.filter((r) => r.from === from && r.to === to);
-  if (!candidates.length) return false;
-
-  const rank = (r: TranslateRule): number => {
-    if (r.scope.kind === 'source') return sourceId && r.scope.sourceId === sourceId ? 3 : -1;
-    if (r.scope.kind === 'global') return 1;
-    return -1; // client 级规则在本层不考虑（无客户端上下文）
-  };
-
-  let best: { rule: TranslateRule; score: number } | null = null;
-  for (const r of candidates) {
-    const s = rank(r);
-    if (s < 0) continue;
-    if (!best || s > best.score) best = { rule: r, score: s };
-  }
-  return best ? best.rule.enabled : false;
+  return isAllowed(rules, from, to, { ...(sourceId ? { sourceId } : {}), ...(clientId ? { clientId } : {}) });
 }

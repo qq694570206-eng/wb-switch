@@ -41,9 +41,13 @@ const src = fs.readFileSync(APP_JS, 'utf8');
   ok('setView 的视图列表含 upstream', /for \(const v of \[[^\]]*'upstream'[^\]]*\]/.test(src), '未在 setView 列表中');
   ok('setView 的视图列表含 rules', /for \(const v of \[[^\]]*'rules'[^\]]*\]/.test(src), '未在 setView 列表中');
 
-  // 必须有视图加载钩子
-  ok('setView 会触发 loadSources', src.includes("view === 'upstream') void loadSources()"));
-  ok('setView 会触发 loadRules', src.includes("view === 'rules') void loadRules()"));
+  // 必须有视图加载钩子。
+  // 刷新规则收敛到 activateView 单一入口（切页签与切目标共用一条路径），
+  // 所以断言从「setView 内直接调 loadX」改为「setView 委托 activateView + 钩子在 activateView 里」。
+  ok('setView 委托 activateView', /void activateView\(view\)/.test(src), '刷新规则又出现第二套');
+  ok('activateView 会触发 loadSources', /view === 'upstream'\) return keep \? undefined : void loadSources\(\)/.test(src));
+  ok('activateView 会触发 loadRules', /view === 'rules'\) return void loadRules\(\)/.test(src));
+  ok('setView 不再各自写刷新规则', !/if \(view === 'rules'\) void loadRules\(\);\s*\n\s*\}/.test(src), '两套刷新规则并存');
 
   // 按钮绑定
   for (const id of ['btnSourceRefresh', 'btnSourceAdd', 'btnSourceSniffAll', 'btnRuleRefresh', 'btnRuleAdd']) {
@@ -227,6 +231,42 @@ function modeClass(m) {
 {
   ok('备份弹窗用 currentConfigName()', /currentConfigName\(\)/.test(src), 'Codex 下会谎称 models.json');
   ok('currentConfigName 从 configPath 推导', /target\?\.configPath/.test(src), '又回到按目标 id 分支');
+}
+
+// ── 16. target lifecycle：切目标必须统一失效目标态，且不误伤全局态 ──
+{
+  ok('存在 targetReset 统一失效入口', /function targetReset\(\)/.test(src), '又回到只清 detail');
+  ok('切目标调用了 targetReset', /targetReset\(\);/.test(src));
+  ok('targetReset 清空多选', /state\.selected\.clear\(\)/.test(src), '多选残留会让批量操作打到错误对象');
+  ok('targetReset 清空备份/自检', /state\.backups = \[\]/.test(src) && /state\.doctor = null/.test(src));
+  ok('targetReset 清空了组合缓存', /comboCache = \[\]/.test(src), '切目标后仍显示旧目标的模型组');
+  ok('targetReset 清空了调度缓存', /seqCache = null/.test(src));
+  ok(
+    'targetReset 不清全局图床缓存',
+    !/imageCache\s*=\s*null/.test(src.slice(src.indexOf('function targetReset'), src.indexOf('async function doSwitchTarget'))),
+    '图片是全局态，切目标不该清',
+  );
+  ok('切目标后当前页重新 activate', /activateView\(state\.view/.test(src), '当前页留着旧数据');
+  ok('切目标不重读全局页', /keepGlobal: true/.test(src), '全局页重读只会闪烁');
+  ok('缓存清理用注册机制而非跨段引用 let', /registerTargetCache/.test(src), '依赖 TDZ 边界太脆弱');
+}
+
+// ── 17. 页面刷新只有一条路径 ──
+{
+  ok('setView 委托 activateView 统一刷新', /void activateView\(view\)/.test(src));
+  const setViewBlock = src.slice(src.indexOf('function setView'), src.indexOf('function setView') + 900);
+  ok('setView 内不再直接调 load 函数', !/void load(Backups|Doctor|Combos|Sources|Rules|Image)\(\)/.test(setViewBlock) || /activateView/.test(setViewBlock));
+}
+
+// ── 18. 协议声明入口：写入层会拒绝协议未知的模型，界面必须有地方声明 ──
+{
+  ok('模型编辑器有协议选择器', /data-f="wireProtocol"/.test(src), '没有入口就永远无法解锁未标协议的模型');
+  ok('协议选项含 chat/responses/anthropic', /'chat'/.test(src) && /'responses'/.test(src) && /'anthropic'/.test(src));
+  ok('协议写进 extra（ModelView 无此字段）', /extra\.wireProtocol = v/.test(src), '直接赋 m.wireProtocol 会被 fromModelView 丢掉');
+  ok('选 auto 时删除该键', /delete extra\.wireProtocol/.test(src), '会把 wireProtocol:"" 写进配置');
+  ok('select 的 change 也被接住', /tagName === 'SELECT'/.test(src), '部分环境只派发 change');
+  ok('模型卡标出协议未声明', /协议未声明/.test(src), '用户只会看到切换失败却不知为何');
+  ok('跟随源的模型不误标缺失', /else if \(m\.sourceId\)/.test(src), '绑定了源就不该报缺失');
 }
 
 if (fails.length) {

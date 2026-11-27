@@ -9,6 +9,19 @@
 
   const api = window.wb;
 
+  /**
+   * 页面状态。按**生命周期**分区（对齐分级方案 §2.5）：
+   *
+   *   overview/detail/backups/doctor/sources/selected/switchError …
+   *     → 目标态 T：切目标必须清空并重读
+   *   sidebarKeyword/view/proxy
+   *     → 页面态 page：可跨刷新保留，但按页面隔离
+   *   busy/switching/lastActiveSeen
+   *     → 瞬态 transient：操作结束即释放
+   *
+   * 全局态（imageCache/mcpCache）刻意不放在这里——它们跨目标有效，
+   * 放在 state 里容易被「切目标就整体重置」误伤。见下方 targetReset()。
+   */
   const state = {
     overview: null,
     detail: null,
@@ -460,6 +473,16 @@
           )
           .join('');
         if (m.onlyReasoning) chips += '<span class="chip on">仅推理</span>';
+        // 协议声明：缺失时明确标出来。写入层会拒绝协议未知的模型，
+        // 界面上必须先让它可见，否则用户只会看到「切换失败」却不知为何。
+        const proto = wireProtoOf(m);
+        if (proto !== 'auto') {
+          chips += `<span class="chip on">协议 ${esc(proto)}</span>`;
+        } else if (m.sourceId) {
+          // 跟随源：源上有标记就够，不算缺失
+        } else {
+          chips += `<span class="chip chip-warn" title="写入时会因协议未知被拒绝，请在编辑里选择协议">协议未声明</span>`;
+        }
         const spec = [];
         if (m.maxInputTokens) spec.push(`上下文 ${fmtTokens(m.maxInputTokens)}`);
         if (m.maxOutputTokens) spec.push(`输出 ${fmtTokens(m.maxOutputTokens)}`);
@@ -609,14 +632,75 @@
     });
   }
 
+  /**
+   * 目标切换的统一失效入口。
+   *
+   * 旧实现只清 `state.detail` 然后整页 reload，导致切目标后残留：
+   *   - 多选集合里还留着上一个目标的源名（后续批量操作会作用到错误对象）
+   *   - comboCache/seqCache 仍是旧目标的组合与调度（界面显示错目标的模型组）
+   *   - 当前页还在用旧数据，直到用户手动刷新
+   *
+   * 分区原则（分级方案 §2.3）：
+   *   T 目标态 → 全部清空，由 reload/activate 重读
+   *   G 全局态 → **不清**，图片/网关/MCP 跨目标有效，重读纯属浪费
+   *   page 态 → 保留当前页签与侧栏筛选，这是用户的操作上下文，不该被切目标重置
+   *
+   * 组合/调度的缓存变量声明在文件后段（组合页附近），这里通过
+   * registerTargetCache 注册清理函数，避免依赖 let 的 TDZ 边界。
+   */
+  const targetCacheCleaners = [];
+
+  /** 由各页面模块注册「切目标时必须失效」的缓存清理函数 */
+  function registerTargetCache(cleaner) {
+    targetCacheCleaners.push(cleaner);
+  }
+
+  function targetReset() {
+    // T：目标态
+    state.detail = null;
+    state.backups = [];
+    state.doctor = null;
+    state.selected.clear();
+    state.switchError = null;
+    state.lastActiveSeen = null;
+    state.sources = null; // 上游源是 G，但其中的协议判定含目标上下文，重读更稳妥
+    for (const clean of targetCacheCleaners) {
+      try {
+        clean();
+      } catch {
+        /* 单个清理失败不应阻塞切目标 */
+      }
+    }
+    // page/transient 不动：view、sidebarKeyword、busy、proxy 保持用户上下文
+  }
+
   async function doSwitchTarget(id) {
     await guarded(async () => {
       const res = await call(api.switchTarget(id));
       toast('ok', `已切换到 ${res.name}`, res.configPath);
-      // 目标变了 → 源库/配置文件全变，清掉详情并整页重载
-      state.detail = null;
+      // 目标变了 → 先统一失效目标态，再重载；当前页随后重新 activate
+      targetReset();
+      targetListCache = null; // 当前项变了，下拉菜单需重建
       await reload();
+      await activateView(state.view, { keepGlobal: true });
     });
+  }
+
+  /**
+   * 进入/重进某个页面，按页签拉取数据。
+   *
+   * @param opts.keepGlobal 切目标场景：跳过全局页（图片/上游源）的重读。
+   *   它们的数据与目标无关，重读只会制造闪烁；页签切换时才需要读。
+   */
+  async function activateView(view, opts = {}) {
+    const keep = opts.keepGlobal === true;
+    if (view === 'backups') return void loadBackups();
+    if (view === 'doctor') return void loadDoctor();
+    if (view === 'combos') return void loadCombos();
+    if (view === 'image') return keep ? undefined : void loadImage();
+    if (view === 'upstream') return keep ? undefined : void loadSources();
+    if (view === 'rules') return void loadRules();
+    // sources/import 由 reload() 与 renderAll() 负责
   }
 
   /**
@@ -1222,9 +1306,36 @@
         <label class="form-label">思考强度档位</label>
         <input class="input mono" data-i="${i}" data-f="reasoningEfforts" value="${esc(Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts.join(',') : '')}" placeholder="如 low,medium,high（逗号分隔，留空不写入）" />
       </div>
+      <div class="form-row">
+        <label class="form-label">协议</label>
+        <select class="input" data-i="${i}" data-f="wireProtocol">
+          ${WIRE_PROTOCOLS.map(([v, label]) =>
+            `<option value="${v}" ${wireProtoOf(m) === v ? 'selected' : ''}>${label}</option>`,
+          ).join('')}
+        </select>
+        <div class="hint-text">声明上游原生协议。选「跟随源/自动」时按所属源的标记判定。</div>
+      </div>
       <div class="checks">${flags}</div>
     </div>`;
   }
+
+  /**
+   * 模型的协议声明（存放在 extra 里：ModelView 没有 wireProtocol 字段，
+   * 未知字段统一进 extra 透传）。'auto' 与缺省同义。
+   */
+  function wireProtoOf(m) {
+    const v = m?.extra?.wireProtocol;
+    return typeof v === 'string' && v ? v : 'auto';
+  }
+
+  /** 可选的协议声明（与网关 egress 的 wireProtocol 取值一致） */
+  const WIRE_PROTOCOLS = [
+    ['auto', '跟随源 / 自动'],
+    ['chat', 'chat（OpenAI Chat）'],
+    ['responses', 'responses（OpenAI Responses）'],
+    ['anthropic', 'anthropic（Claude Messages）'],
+    ['gemini', 'gemini'],
+  ];
 
   function buildEditor(initial) {
     const list = initial.map((m) => ({ ...blankModel(), ...m, extra: { ...(m.extra || {}) } }));
@@ -1275,7 +1386,13 @@
       draw();
     });
 
-    wrap.addEventListener('input', (e) => {
+    wrap.addEventListener('input', onFieldChange);
+    // select 在部分场景只派发 change 不派发 input，两个都接住（幂等赋值）
+    wrap.addEventListener('change', (e) => {
+      if (e.target?.tagName === 'SELECT') onFieldChange(e);
+    });
+
+    function onFieldChange(e) {
       const t = e.target;
       const i = Number(t.dataset.i);
       const f = t.dataset.f;
@@ -1294,8 +1411,19 @@
         list[i][f] = v === '' ? null : v.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
         return;
       }
+      if (f === 'wireProtocol') {
+        // 协议声明放进 extra（ModelView 无此字段，未知字段统一走 extra 透传）。
+        // 'auto' = 不声明，直接删掉该键，保持配置文件干净。
+        const v = t.value;
+        const extra = { ...(list[i].extra || {}) };
+        if (v && v !== 'auto') extra.wireProtocol = v;
+        else delete extra.wireProtocol;
+        list[i].extra = extra;
+        return;
+      }
       list[i][f] = t.value;
-    });
+    }
+
 
     wrap.addEventListener('click', (e) => {
       if (e.target.closest('[data-add]')) {
@@ -2481,12 +2609,9 @@
     document.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.view === view);
     });
-    if (view === 'backups') void loadBackups();
-    if (view === 'doctor') void loadDoctor();
-    if (view === 'combos') void loadCombos();
-    if (view === 'upstream') void loadSources();
-    if (view === 'rules') void loadRules();
-    if (view === 'image') void loadImage();
+    // 刷新规则只在 activateView 一处维护：切页签与切目标走同一条路径，
+    // 避免「点页签会刷新、切目标不会」这类两套规则并存的老问题。
+    void activateView(view);
   }
 
   // ───────────────────────── 上游源 ─────────────────────────
@@ -3322,6 +3447,14 @@
 
   let seqCache = null;
   let seqShowAll = false;
+
+  // 组合与调度都是**当前目标**的数据：切目标必须失效，否则界面会显示
+  // 上一个目标的模型组/调度状态，用户改的却是新目标（最坏情况是误删）。
+  registerTargetCache(() => {
+    comboCache = [];
+    seqCache = null;
+    seqShowAll = false;
+  });
 
   /** 毫秒 → 「2 小时 13 分」 */
   function durText(ms) {

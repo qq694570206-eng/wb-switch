@@ -23,12 +23,41 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ModelEntry } from '../types.js';
-import type { ApplyResult, TargetAdapter, TargetInfo } from './types.js';
+import type { ApplyResult, TargetAdapter, TargetInfo, ModelRoutingDirective } from './types.js';
 import { writeFileAtomic } from '../fsutil.js';
 import { expandHome } from '../paths.js';
 import { assertDirReady } from './ready.js';
 import { gatewayBaseV1 } from '../gateway/link.js';
 import { readTopLevel, setTopLevel, setTable } from '../toml.js';
+
+/**
+ * 直连模型的 provider id。
+ *
+ * 用模型 id 派生稳定 id（不用序号）：同一模型多次写入得到同一个 provider，
+ * 避免 config.toml 里堆出一串 model_providers.direct-1/2/3 的垃圾。
+ */
+function directProviderId(modelId: string): string {
+  const safe = modelId
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return `${CODEX_DIRECT_PREFIX}${safe || 'model'}`;
+}
+
+/**
+ * 去掉 chat 端点后缀，得到 Codex 需要的 base_url。
+ *
+ * Codex 自己拼 /responses，所以 base_url 必须是「到端点之前为止」。
+ * 源里存的是完整 chat url（…/v1/chat/completions），这里只剥端点。
+ */
+function stripChatSuffix(url: string): string {
+  return url
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/completions$/, '')
+    .replace(/\/responses$/, '');
+}
 
 /** Codex 配置根（$CODEX_HOME 优先） */
 export function codexHome(): string {
@@ -39,6 +68,9 @@ export function codexHome(): string {
 
 /** 网关 provider 在 Codex 里的 id */
 export const CODEX_PROVIDER_ID = 'wb-switch';
+
+/** 直连 provider 的 id 前缀（与网关 provider 区分，便于诊断与清理） */
+export const CODEX_DIRECT_PREFIX = 'wb-direct-';
 
 export class CodexTarget implements TargetAdapter {
   readonly id = 'codex';
@@ -126,11 +158,15 @@ export class CodexTarget implements TargetAdapter {
    *  - 第一个模型作为 config.toml 的默认 model
    *  - 每个模型都生成 profile 文件，便于 `codex --profile <alias>` 切换
    */
-  writeModels(models: ModelEntry[], _options: { merge?: boolean } = {}): ApplyResult {
+  writeModels(models: ModelEntry[], options: { merge?: boolean; routing?: ModelRoutingDirective } = {}): ApplyResult {
     models = dedupeModels(models);
     if (!models.length) throw new Error('没有可写入的模型。');
     const file = this.configPath();
     const notes: string[] = [];
+    const routing = options.routing;
+
+    const isDirect = (id: string): boolean =>
+      routing ? routing.directModelIds.includes(id) : false;
 
     let text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
 
@@ -143,10 +179,35 @@ export class CodexTarget implements TargetAdapter {
       experimental_bearer_token: 'wb-switch-local',
     });
 
+    // 1.5) 直连模型：为每个直连模型建一个指向**上游**的 provider。
+    //
+    // 判据是「协议是否匹配」（由调用方的 routing 传入），不是「Codex 一律走网关」。
+    // Codex 说 responses，源原生支持 responses 时没有任何转换需求，
+    // 再绕网关纯属多一跳有损转换。
+    //
+    // 每个直连模型单独一个 provider（而非共用一个）：
+    // 不同模型可能来自不同供应商，base_url/apiKey 各不相同。
+    const directProviders = new Map<string, string>(); // modelId → providerId
+    if (routing) {
+      for (const id of routing.directModelIds) {
+        const ep = routing.directEndpointOf(id);
+        if (!ep || !ep.url) continue;
+        const providerId = directProviderId(id);
+        const base = stripChatSuffix(ep.url);
+        text = setTable(text, `model_providers.${providerId}`, {
+          name: `wb-switch direct: ${id}`,
+          base_url: base,
+          wire_api: 'responses',
+          ...(ep.apiKey ? { experimental_bearer_token: ep.apiKey } : {}),
+        });
+        directProviders.set(id, providerId);
+      }
+    }
+
     // 2) 默认模型 = 第一个
     const primary = models[0]!;
     text = setTopLevel(text, 'model', primary.id);
-    text = setTopLevel(text, 'model_provider', CODEX_PROVIDER_ID);
+    text = setTopLevel(text, 'model_provider', directProviders.get(primary.id) ?? CODEX_PROVIDER_ID);
 
     // 2.5) 模型目录：Codex 桌面端的模型选择器读的是 model_catalog_json，
     //      不维护这份文件就只会显示别的工具（如 cc-switch）留下的旧列表
@@ -156,23 +217,44 @@ export class CodexTarget implements TargetAdapter {
 
     writeFileAtomic(file, text);
     notes.push(`默认模型 ${primary.id}`);
+    if (directProviders.size) {
+      notes.push(`${directProviders.size} 个模型直连上游（协议匹配，不经网关）`);
+    }
+    if (routing && routing.gatewayModelIds.length) {
+      notes.push(`${routing.gatewayModelIds.length} 个模型经网关（需协议转换）`);
+    }
 
     // 3) 为每个模型生成 profile（多模型切换）
     const profilesDir = this.home();
     const written: string[] = [];
     for (const m of models) {
       const pFile = path.join(profilesDir, `${safeProfileName(m.id)}.config.toml`);
-      const pBody = [
-        `model = ${JSON.stringify(m.id)}`,
-        `model_provider = ${JSON.stringify(CODEX_PROVIDER_ID)}`,
-        '',
-        `[model_providers.${CODEX_PROVIDER_ID}]`,
-        `name = "wb-switch gateway"`,
-        `base_url = ${JSON.stringify(this.gatewayBase)}`,
-        `wire_api = "responses"`,
-        `experimental_bearer_token = "wb-switch-local"`,
-        '',
-      ].join('\n');
+      const pId = directProviders.get(String(m.id)) ?? CODEX_PROVIDER_ID;
+      const pIsDirect = pId !== CODEX_PROVIDER_ID;
+      const ep = pIsDirect ? routing?.directEndpointOf(String(m.id)) : null;
+      const pBody = pIsDirect && ep
+        ? [
+            `model = ${JSON.stringify(m.id)}`,
+            `model_provider = ${JSON.stringify(pId)}`,
+            '',
+            `[model_providers.${pId}]`,
+            `name = ${JSON.stringify(`wb-switch direct: ${m.id}`)}`,
+            `base_url = ${JSON.stringify(stripChatSuffix(ep.url))}`,
+            `wire_api = "responses"`,
+            ...(ep.apiKey ? [`experimental_bearer_token = ${JSON.stringify(ep.apiKey)}`] : []),
+            '',
+          ].join('\n')
+        : [
+            `model = ${JSON.stringify(m.id)}`,
+            `model_provider = ${JSON.stringify(CODEX_PROVIDER_ID)}`,
+            '',
+            `[model_providers.${CODEX_PROVIDER_ID}]`,
+            `name = "wb-switch gateway"`,
+            `base_url = ${JSON.stringify(this.gatewayBase)}`,
+            `wire_api = "responses"`,
+            `experimental_bearer_token = "wb-switch-local"`,
+            '',
+          ].join('\n');
       writeFileAtomic(pFile, pBody);
       written.push(path.basename(pFile, '.config.toml'));
     }

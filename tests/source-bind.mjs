@@ -50,6 +50,9 @@ const { WorkBuddyTarget } = await import(path.join(HERE, '..', 'dist', 'targets'
 try {
   // ── 1. 物化：sourceId 解析成真实 url/key ──
   const src = store.upsertSource({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-real-key', label: '深度求索' });
+  // 标记协议 chat：写入层会拒绝「协议未知」的模型（无法判断直连还是转换），
+  // 而本测试关心的是「物化后 sourceId 不泄漏 + 用源的地址和 Key」。
+  store.setPreferredProtocol(src.id, 'chat');
   {
     const models = [
       { id: 'ds-chat', name: 'ds-chat', sourceId: src.id, url: 'https://stale.example.com/v1/chat/completions', apiKey: 'sk-stale' },
@@ -105,7 +108,9 @@ try {
       name: 'bound-profile',
       models: [
         { id: 'm1', name: 'm1', sourceId: src.id, url: 'https://stale/v1', apiKey: 'sk-stale' },
-        { id: 'm2', name: 'm2', url: 'https://plain.example.com/v1/chat/completions', apiKey: 'sk-plain' },
+        // m2 刻意不绑源：验证「未绑定条目原样写盘」。带 wireProtocol 是因为
+        // 写入层拒绝协议未知的模型（否则它会因缺协议信息而被挡下）。
+        { id: 'm2', name: 'm2', url: 'https://plain.example.com/v1/chat/completions', apiKey: 'sk-plain', wireProtocol: 'chat' },
       ],
     };
     applyProfileToTarget({ target, root: WB, profile, mode: 'switch' });

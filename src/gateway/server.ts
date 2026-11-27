@@ -31,6 +31,7 @@ import { chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthrop
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { now, sleep, type RuntimeConfig } from './util.js';
+import { deriveProtocolUrl } from './endpoint.js';
 import { tryHandleControl } from './control.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
 import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
@@ -113,37 +114,6 @@ function decideByEgress(
     };
   }
   return { kind: 'convert', path, reason: `${neg.reason}（egress 档案）` };
-}
-
-/**
- * 由 chat 端点 URL 推导出某协议的真实端点。
- *
- * backend.url 统一是 `<base>/chat/completions`（路由表里存的形态）。
- * 上游实际要说话的是 anthropic/responses 时，端点必须换成对应的：
- *   chat      → <base>/chat/completions
- *   responses → <base>/responses
- *   anthropic → <base>/messages
- *   gemini    → <base>/models/<model>:generateContent（需 model，由调用方处理）
- *
- * 只替换路径尾部的端点，保留 base 路径（如 /v1）。
- */
-function deriveProtocolUrl(chatUrl: string, protocol: WireProtocol): string {
-  const u = chatUrl.replace(/\/+$/, '');
-  const base = u
-    .replace(/\/chat\/completions$/, '')
-    .replace(/\/completions$/, '');
-  switch (protocol) {
-    case 'responses':
-      return `${base}/responses`;
-    case 'anthropic':
-      return `${base}/messages`;
-    case 'gemini':
-      // gemini 端点依赖模型名，无法在纯 URL 推导里确定；
-      // 留在 chat 路径上由上游报错，比猜一个错误地址更诚实
-      return `${base}/chat/completions`;
-    default:
-      return `${base}/chat/completions`;
-  }
 }
 
 /**

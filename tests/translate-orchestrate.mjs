@@ -47,6 +47,19 @@ const reg = await import(path.join(HERE, '..', 'dist', 'translate', 'registry.js
 const plan = await import(path.join(HERE, '..', 'dist', 'translate', 'plan.js'));
 const { decide, ruleAllows } = await import(path.join(HERE, '..', 'dist', 'translate', 'decide.js'));
 const rules = await import(path.join(HERE, '..', 'dist', 'translate', 'rules.js'));
+const allow = await import(path.join(HERE, '..', 'dist', 'translate', 'allow.js'));
+const gwNeed = await import(path.join(HERE, '..', 'dist', 'translate', 'gateway-need.js'));
+const { needsGatewayFor } = gwNeed;
+
+/** 测试用的规则表：打开 4 条内置边（不含 responses↔anthropic 直连） */
+function allowRulesForTest() {
+  return [
+    { id: 't-resp-chat', from: 'responses', to: 'chat', enabled: true, scope: { kind: 'global' } },
+    { id: 't-chat-resp', from: 'chat', to: 'responses', enabled: true, scope: { kind: 'global' } },
+    { id: 't-chat-ant', from: 'chat', to: 'anthropic', enabled: true, scope: { kind: 'global' } },
+    { id: 't-ant-chat', from: 'anthropic', to: 'chat', enabled: true, scope: { kind: 'global' } },
+  ];
+}
 const store = await import(path.join(HERE, '..', 'dist', 'sources', 'store.js'));
 const { writeRoutes } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
 const { startGatewayServer } = await import(path.join(HERE, '..', 'dist', 'gateway', 'server.js'));
@@ -265,8 +278,117 @@ try {
     // 但技术上「能做到」（多跳可达）
     ok('isConversionImplemented 承认多跳可达', rules.isConversionImplemented('responses', 'anthropic') === true);
   }
+
+  // ── 8. 判定收口：pickRule 是唯一实现，两条调用路径必须同答案 ──
+  {
+    const mk = (id, from, to, enabled, scope) => ({ id, from, to, enabled, scope });
+    const set = [
+      mk('g1', 'chat', 'anthropic', true, { kind: 'global' }),
+      mk('src-A', 'chat', 'anthropic', false, { kind: 'source', sourceId: 'A' }),
+      mk('cli-X', 'chat', 'anthropic', false, { kind: 'client', clientId: 'X' }),
+      mk('g2', 'anthropic', 'chat', true, { kind: 'global' }),
+    ];
+    const file = { version: 1, rules: set };
+
+    // pickRule 基础语义
+    ok('pickRule 无上下文取 global', allow.pickRule(set, 'chat', 'anthropic').rule?.id === 'g1');
+    ok('pickRule 源级覆盖全局（禁用生效）', allow.pickRule(set, 'chat', 'anthropic', { sourceId: 'A' }).enabled === false);
+    ok('pickRule 不相关源不受影响', allow.pickRule(set, 'chat', 'anthropic', { sourceId: 'B' }).enabled === true);
+    ok('pickRule 客户端级不传 clientId 时不适用', allow.pickRule(set, 'chat', 'anthropic').enabled === true);
+    ok('pickRule 客户端级传了就参与', allow.pickRule(set, 'chat', 'anthropic', { clientId: 'X' }).enabled === false);
+    ok('pickRule 同协议恒允许', allow.pickRule(set, 'chat', 'chat').enabled === true);
+    ok('pickRule 无边则不允许', allow.pickRule(set, 'gemini', 'chat').enabled === false);
+
+    // 两条历史路径必须给同一个答案（这正是收口要解决的问题）
+    let mism = 0;
+    const ctxs = [
+      [undefined, undefined],
+      ['A', undefined],
+      ['B', undefined],
+      [undefined, 'X'],
+      ['A', 'X'],
+    ];
+    for (const [from, to] of [['chat', 'anthropic'], ['anthropic', 'chat']]) {
+      for (const [sid, cid] of ctxs) {
+        const a = rules.canTranslate(file, from, to, sid, cid);
+        const b = ruleAllows(set, from, to, sid, cid);
+        if (a !== b) {
+          mism++;
+          console.log(`  不一致 ${from}→${to} src=${sid} cli=${cid}: canTranslate=${a} ruleAllows=${b}`);
+        }
+      }
+    }
+    ok('canTranslate 与 ruleAllows 判定完全一致（11 组上下文）', mism === 0, `${mism} 组不一致`);
+
+    // 反向：client 级规则曾被 ruleAllows 无条件忽略，现在必须生效
+    ok(
+      'client 级禁用规则对转发路径生效（收口前被忽略）',
+      ruleAllows(set, 'chat', 'anthropic', undefined, 'X') === false,
+    );
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
+}
+
+// ── 9. 「是否需要网关」判据：以协议是否匹配为唯一标准 ──
+{
+  const R = allowRulesForTest();
+  const need = (target, srcs) => needsGatewayFor({ targetProtocol: target, sourceProtocols: srcs, rules: R });
+
+  // 9.1 协议匹配 → 直连（不经网关）
+  for (const [label, t, s] of [
+    ['WB + chat 源', 'chat', ['chat']],
+    ['Codex + responses 源', 'responses', ['responses']],
+    ['Claude + anthropic 源', 'anthropic', ['anthropic']],
+  ]) {
+    const r = need(t, s);
+    ok(`${label} → 直连`, r.needed === false && r.kind === 'native', `${r.kind}: ${r.reason}`);
+  }
+
+  // 9.2 协议不匹配 → 走网关转换
+  for (const [label, t, s] of [
+    ['Codex + chat 源', 'responses', ['chat']],
+    ['WB + responses 源', 'chat', ['responses']],
+    ['WB + anthropic 源', 'chat', ['anthropic']],
+  ]) {
+    const r = need(t, s);
+    ok(`${label} → 走网关`, r.needed === true && r.kind === 'convert', `${r.kind}: ${r.reason}`);
+  }
+
+  // 9.3 多协议供应商：命中任意一个协议即直连（判定粒度是「源」）
+  for (const [label, t, s] of [
+    ['WB + [chat,anthropic]', 'chat', ['chat', 'anthropic']],
+    ['Claude + [chat,anthropic]', 'anthropic', ['chat', 'anthropic']],
+    ['Codex + [chat,anthropic,responses]', 'responses', ['chat', 'anthropic', 'responses']],
+  ]) {
+    const r = need(t, s);
+    ok(`${label} → 直连（多协议供应商）`, r.needed === false && r.kind === 'native', `${r.kind}: ${r.reason}`);
+  }
+  // 多协议但不含目标协议 → 仍需网关（不能因为"支持两种"就放开）
+  ok('Codex + [chat,anthropic]（无 responses）→ 走网关', need('responses', ['chat', 'anthropic']).needed === true);
+
+  // 9.4 协议未知（旧数据）→ 按 native 直连，与 decide/judgeSource 一致
+  ok('WB + 未标记源 → 直连', need('chat', []).kind === 'native');
+  ok('Codex + 未标记源 → 直连', need('responses', []).kind === 'native');
+
+  // 9.5 单调性：源支持协议越多，越不会需要网关
+  let mono = true;
+  for (const t of ['chat', 'responses', 'anthropic']) {
+    if (need(t, [t]).needed !== false || need(t, [t, 'gemini']).needed !== false) mono = false;
+  }
+  ok('多协议只增不减直连机会', mono);
+
+  // 9.6 反向：判据必须真在查转换器（缺 install 副作用时全判 blocked）
+  ok(
+    '判据依赖转换器注册（不是纯规则表）',
+    need('responses', ['chat']).kind === 'convert',
+    '缺 install 副作用会让该组合被误判 blocked',
+  );
+
+  // 9.7 blocked 不得被当成直连放行
+  const blocked = needsGatewayFor({ targetProtocol: 'chat', sourceProtocols: ['gemini'], rules: R });
+  ok('不可转的组合判 blocked 而非 native', blocked.kind === 'blocked' && blocked.needed === false);
+  ok('blocked 与 native 可区分', blocked.kind !== 'native', '否则会把转不了的写成直连');
 }
 
 if (fails.length) {

@@ -36,9 +36,14 @@ function ok(label, cond) {
 }
 
 // 造一份 WorkBuddy 配置 + 一个源
+//
+// 模型条目都带 wireProtocol='chat'：写入层现在会拒绝「协议未知」的模型
+// （无法判断该直连还是走网关），而这些测试关心的是目标切换/写入路径，
+// 不是协议判定本身。显式声明让它们的走向确定：chat 源对 WorkBuddy 直连、
+// 对 Codex 走网关转换 —— 正是改造前的既有行为，测试断言无需改动。
 fs.mkdirSync(process.env.WB_CONFIG_DIR, { recursive: true });
 fs.mkdirSync(path.join(TMP, 'targets', 'workbuddy', 'profiles'), { recursive: true });
-const wbModels = [{ id: 'wb-model-a', url: 'https://a.example/v1', apiKey: 'k' }];
+const wbModels = [{ id: 'wb-model-a', url: 'https://a.example/v1', apiKey: 'k', wireProtocol: 'chat' }];
 fs.writeFileSync(
   path.join(process.env.WB_CONFIG_DIR, 'models.json'),
   JSON.stringify(wbModels, null, 2),
@@ -57,7 +62,13 @@ fs.writeFileSync(
 fs.mkdirSync(path.join(TMP, 'targets', 'codex', 'profiles'), { recursive: true });
 fs.writeFileSync(
   path.join(TMP, 'targets', 'codex', 'profiles', 'srcC.json'),
-  JSON.stringify({ name: 'srcC', models: [{ id: 'cx-a' }, { id: 'cx-b' }] }),
+  JSON.stringify({
+    name: 'srcC',
+    models: [
+      { id: 'cx-a', url: 'https://c.example/v1/chat/completions', apiKey: 'k1', wireProtocol: 'chat' },
+      { id: 'cx-b', url: 'https://c.example/v1/chat/completions', apiKey: 'k2', wireProtocol: 'chat' },
+    ],
+  }),
 );
 
 const {
@@ -173,7 +184,10 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
 {
   const svc = await import('../dist/gui/service.js');
   const importFile = path.join(TMP, 'import-me.json');
-  fs.writeFileSync(importFile, JSON.stringify([{ id: 'cx-new', url: 'https://n.example/v1', apiKey: 'k2' }]));
+  fs.writeFileSync(
+    importFile,
+    JSON.stringify([{ id: 'cx-new', url: 'https://n.example/v1/chat/completions', apiKey: 'k2', wireProtocol: 'chat' }]),
+  );
   const r = svc.importProfile(importFile, 'codex-imported');
   ok('导入成功', r.name === 'codex-imported');
   ok('导入落在 codex profiles', fs.existsSync(path.join(TMP, 'targets', 'codex', 'profiles', 'codex-imported.json')));
@@ -204,9 +218,17 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
   // 让 codex-imported 成为当前源
   svc.switchProfile('codex-imported');
   const before = fs.readFileSync(path.join(process.env.WB_CONFIG_DIR, 'models.json'), 'utf8');
+  // wireProtocol 走 extra 透传（ModelView 没有该字段，未知字段统一进 extra）
   const res = svc.saveProfileModels(
     'codex-imported',
-    [{ id: 'cx-new', name: 'cx-new', vendor: 'Custom', url: 'https://n.example/v1/chat/completions', apiKey: 'k2' }],
+    [{
+      id: 'cx-new', name: 'cx-new', vendor: 'Custom',
+      url: 'https://n.example/v1/chat/completions', apiKey: 'k2',
+      supportsToolCall: false, supportsImages: false, supportsReasoning: false,
+      useCustomProtocol: false, onlyReasoning: false,
+      maxInputTokens: null, maxOutputTokens: null, reasoningEfforts: null,
+      extra: { wireProtocol: 'chat' },
+    }],
     undefined,
   );
   ok('保存报告 synced', res.synced === true);

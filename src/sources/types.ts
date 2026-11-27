@@ -70,6 +70,20 @@ export interface Source {
   preferredProtocol?: WireProtocol;
   /** 是否由旧数据自动推导（匿名源）；用户可在界面「固化」成实名源 */
   derived?: boolean;
+  /**
+   * 该源里被标记为「图片模型」的模型 id。
+   *
+   * 权威副本在这里，不在 Profile 快照里。
+   *
+   * 为什么必须上移：图片能力是**源/上游**的属性，与「当前切到哪个目标工具」
+   * 无关。旧实现把 `api:'images'` 写进 Profile 快照，导致同一个上游
+   * 在 WorkBuddy 下标一次、切到 Codex 又要再标一次，标记状态随目标漂移。
+   *
+   * 与旧字段的关系：Profile 里模型条目上的 `api:'images'` **仍然会读**
+   * （向后兼容 + 未做迁移的旧数据），但**不再写**。读取时以本字段为准，
+   * 本字段为空才回退看 Profile 标记。迁移见 sources/migrate-image-marks.ts。
+   */
+  imageModels?: string[];
   createdAt?: string;
 }
 

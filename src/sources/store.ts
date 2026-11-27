@@ -395,6 +395,35 @@ export function setPreferredProtocol(id: string, protocol: WireProtocol | null):
   return s;
 }
 
+/**
+ * 标记 / 取消标记某源里的图片模型。
+ *
+ * 权威副本在 `Source.imageModels`，不再写 Profile 快照——
+ * 图片能力属于上游本身，与当前目标工具无关。
+ *
+ * 幂等：重复标记同一模型不会产生重复项；取消不存在的模型不报错。
+ */
+export function setImageModel(id: string, modelId: string, on: boolean): Source {
+  const data = readSources();
+  const s = data.sources.find((x) => x.id === id);
+  if (!s) throw new ProfileError(`源不存在：${id}`);
+  const cur = s.imageModels ?? [];
+  const next = on
+    ? cur.includes(modelId)
+      ? cur
+      : [...cur, modelId]
+    : cur.filter((m) => m !== modelId);
+  if (next.length) s.imageModels = next;
+  else delete s.imageModels; // 空数组不落盘，保持文件干净
+  writeSources(data);
+  return s;
+}
+
+/** 读某源被标记的图片模型（兼容旧 Profile 标记的只读视图） */
+export function imageModelsOf(s: Source): string[] {
+  return s.imageModels ?? [];
+}
+
 /** 生成一个未占用的稳定 id（从 host 推导，撞名加数字后缀） */
 function makeSourceId(baseUrl: string, taken: string[]): string {
   let host = '';

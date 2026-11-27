@@ -18,6 +18,7 @@ import { translateRulesFile } from '../paths.js';
 import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '../fsutil.js';
 import { hasTranslator, listTranslators } from './registry.js';
 import { planPath } from './plan.js';
+import { pickRule } from './allow.js';
 // 副作用 import：确保内置转换器在任何人问「是否实现」之前已注册
 import './install.js';
 import type { WireProtocol } from '../sources/types.js';
@@ -222,23 +223,10 @@ export function canTranslate(
   // 规则允许 ≠ 能做出来：该边没有直接转换器时一律拒绝
   // （多跳请用 planPath + 本函数作为边界条件）
   if (!hasTranslator(from, to)) return false;
-  const candidates = rules.rules.filter((r) => r.from === from && r.to === to);
-  if (!candidates.length) return false;
-
-  // 按具体度排序：source > client > global
-  const rank = (r: TranslateRule): number => {
-    if (r.scope.kind === 'source') return sourceId && r.scope.sourceId === sourceId ? 3 : -1;
-    if (r.scope.kind === 'client') return clientId && r.scope.clientId === clientId ? 2 : -1;
-    return 1;
-  };
-
-  let best: { rule: TranslateRule; score: number } | null = null;
-  for (const r of candidates) {
-    const s = rank(r);
-    if (s < 0) continue; // 不适用于本次上下文
-    if (!best || s > best.score) best = { rule: r, score: s };
-  }
-  return best ? best.rule.enabled : false;
+  // 判定收口到 pickRule（唯一实现），这里只叠加「有没有转换器」这个前置条件。
+  // 收口前这里与 decide.ruleAllows 各写一份 rank，语义已漂移。
+  return pickRule(rules.rules, from, to, { ...(sourceId ? { sourceId } : {}), ...(clientId ? { clientId } : {}) })
+    .enabled;
 }
 
 /** 列出某条链路上可用的转换（给界面「为什么不能用」的解释用） */

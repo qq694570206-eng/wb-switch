@@ -16,10 +16,14 @@
  */
 
 import type { ModelEntry, Profile } from '../types.js';
+import type { WireProtocol } from '../sources/types.js';
 import { readState, setActive } from '../state.js';
-import type { TargetAdapter } from './types.js';
+import type { TargetAdapter, ModelRoutingDirective } from './types.js';
 import { ensureRoutesForModels, mergeComboIntoRoutes } from '../gateway/routes.js';
 import { materializeProfile } from '../sources/bind.js';
+import { planRouting, type RoutingPlan } from './routing.js';
+import { readRules } from '../translate/rules.js';
+import { projectEndpoint } from '../gateway/endpoint.js';
 
 /** 应用模式 */
 export type ApplyMode =
@@ -76,6 +80,48 @@ export function modelToProfileMap(profile: Profile): Map<string, { profile: stri
   return map;
 }
 
+/**
+ * 把规划结果翻译成适配器需要的写盘指令。
+ *
+ * 组合返回 undefined：组合条目本身就是一个网关别名，成员链由网关调度，
+ * 与「协议是否匹配」无关。
+ *
+ * directEndpointOf 用**物化后**的条目取 url/apiKey：此时 sourceId 已解析成
+ * 真实凭据，直连拿到的就是可用的上游地址。
+ *
+ * 端点按**目标协议**投影：源里存的多半是 chat 端点（`/chat/completions`），
+ * 但「直连」意味着双方说同一个协议——一个 responses-only 的源被直连写进
+ * Codex 时，端点必须是 `/responses`。不投影的话写进去的就是一个必然 404
+ * 的地址，而且是静默的。
+ */
+function buildRoutingDirective(
+  plan: RoutingPlan | null,
+  profile: Profile,
+  isCombo: boolean,
+  targetProtocol: WireProtocol,
+): { routing?: ModelRoutingDirective } {
+  if (isCombo || !plan) return {};
+  // 没有任何模型走网关时也要传：适配器需要知道哪些是直连
+  if (!plan.directModelIds.length && !plan.gatewayModelIds.length) return {};
+  const byId = new Map(profile.models.map((m) => [String(m?.id ?? ''), m]));
+  return {
+    routing: {
+      gatewayModelIds: plan.gatewayModelIds,
+      directModelIds: plan.directModelIds,
+      directEndpointOf: (id: string) => {
+        const m = byId.get(id);
+        if (!m) return null;
+        const url = typeof m.url === 'string' ? m.url : '';
+        if (!url) return null;
+        return {
+          url: projectEndpoint(url, targetProtocol),
+          apiKey: typeof m.apiKey === 'string' ? m.apiKey : '',
+        };
+      },
+    },
+  };
+}
+
 export interface ApplyOptions {
   /** 目标工具适配器（决定落盘格式与是否补路由） */
   target: TargetAdapter;
@@ -109,7 +155,74 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
   const { target, root } = options;
   let { profile, mode } = options;
 
-  // 0) 源绑定物化：把 sourceId 解析成真实 url/apiKey（唯一解析点）
+  if (!profile.models.length) {
+    throw new Error(`源「${profile.name}」是空的，切换后目标工具将没有可用模型。`);
+  }
+
+  // 1) 路由走向规划：逐源判断「协议是否匹配 → 要不要网关」
+  //
+  // 判据是 needsGatewayFor（协议是否匹配），**不是** target.routesViaGateway
+  // 这个目标级布尔。后者等价于按工具一刀切，会导致：
+  //   - WorkBuddy + responses-only 源：直连写了 chat 端点 → 请求必失败
+  //   - Codex + responses 源：原生匹配却白绕网关
+  //
+  // ⚠️ 顺序关键：必须在**物化之前**规划。
+  //   协议信息挂在 sourceId 上（源管理层才有 protocolSupport），而
+  //   materializeProfile 会把 sourceId 剥掉（它是 wb-switch 私有字段，
+  //   不能写给客户端）。若先物化再规划，sourceProtocolsOf 只能退回
+  //   匿名源推导，匿名源永远 protocolSupport=[] → 一切都被判成
+  //   「未标记协议，按 native 直连」，整个判据静默失效。
+  //
+  // 组合（combo）是特例：它的条目本身就是一个指向网关的别名，
+  // 由网关做成员链调度，与「协议是否匹配」无关，必须补路由。
+  const isCombo = profile.type === 'combo' && Array.isArray(profile.combo);
+  let plan: RoutingPlan | null = null;
+  if (!isCombo) {
+    plan = planRouting(profile, target.protocol, readRules().rules);
+    if (plan.warnings.length) {
+      for (const w of plan.warnings) console.warn(`[wb-switch] ${w}`);
+    }
+    /**
+     * 无法写入的模型必须**拒绝**，不能当成直连放行。
+     *
+     * 两类原因，提示必须分开说——补救办法完全不同：
+     *   · 源未标记协议  → 去源管理里标记协议（一步就能修好）
+     *   · 协议不匹配且无路可转 → 开转换规则，或把该模型移出这个源
+     *
+     * 为什么不能放行：判 blocked 的含义是「这个模型在该目标下必然不可用」。
+     * 写成直连端点，运行时 100% 失败；写成网关别名，网关转发时也会判
+     * blocked。更糟的是它「看起来成功了」——写盘返回 ok、界面显示已切换、
+     * 连 isInSync 都为 true（判定用的是同一套投影）。用户只有在发消息时
+     * 才撞上 404/400，且完全看不出是切换导致的。
+     *
+     * 这与 registry「缺转换器就判 blocked，不假装能转」是同一个原则：
+     * 宁可在切换时诚实失败，也不要写进一个已知不可用的配置。
+     */
+    if (plan.blockedModelIds.length) {
+      const unknown = new Set(plan.unknownModelIds);
+      const unknownRoutes = plan.routes.filter((r) => r.mode === 'blocked' && unknown.has(r.modelId));
+      const blockedRoutes = plan.routes.filter((r) => r.mode === 'blocked' && !unknown.has(r.modelId));
+
+      const parts: string[] = [];
+      if (unknownRoutes.length) {
+        parts.push(
+          `${unknownRoutes.length} 个模型的源未标记协议（无法判断直连还是转换）：\n` +
+            unknownRoutes.map((r) => `  · ${r.modelId}`).join('\n') +
+            `\n  请在「接入源」里给对应源标记协议后重试。`,
+        );
+      }
+      if (blockedRoutes.length) {
+        parts.push(
+          `${blockedRoutes.length} 个模型协议不匹配且没有可用的转换路径：\n` +
+            blockedRoutes.map((r) => `  · ${r.modelId}：${r.reason}`).join('\n') +
+            `\n  可在「转换规则」里启用对应转换，或把这些模型从源「${profile.name}」中移除。`,
+        );
+      }
+      throw new Error(`无法切换到 ${target.name}：\n\n${parts.join('\n\n')}`);
+    }
+  }
+
+  // 2) 源绑定物化：把 sourceId 解析成真实 url/apiKey（唯一解析点）
   //    没有 sourceId 的模型原样保留 —— 旧数据零行为变更。
   //    必须在补路由之前做：路由要用物化后的 url 判断 host。
   const mat = materializeProfile(profile);
@@ -120,12 +233,9 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
     }
   }
 
-  if (!profile.models.length) {
-    throw new Error(`源「${profile.name}」是空的，切换后目标工具将没有可用模型。`);
-  }
-
-  // 1) 路由补齐（投影到网关前的必要前置）——只在这里做一次
-  const needsRoutes = options.syncRoutes !== false && (target.routesViaGateway || profile.type === 'combo');
+  // 2) 路由补齐：只要有模型要走网关（或组合），就需要路由表
+  const needsRoutes =
+    options.syncRoutes !== false && (isCombo || (plan ? plan.needsRoutes : target.routesViaGateway));
   if (needsRoutes) {
     routesForProfile(root, profile);
   }
@@ -134,6 +244,10 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
   let res: { file: string; modelCount: number; notes: string[] };
   let added: ModelEntry[] = [];
   let skipped: ModelEntry[] = [];
+
+  // 逐模型走向指令：直连的模型写源的原生端点，走网关的写网关别名。
+  // 组合不适用（它的条目本身就是网关别名，由网关调度成员链）。
+  const routingOpts = buildRoutingDirective(plan, profile, isCombo, target.protocol);
 
   if (mode === 'append' && target.selection === 'multi') {
     // WorkBuddy 的追加由 appender 的冲突策略负责（见 appender.ts），
@@ -148,17 +262,17 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
         skipped.push(m);
       }
     }
-    res = target.writeModels([...byId.values()]);
+    res = target.writeModels([...byId.values()], routingOpts);
   } else if (mode === 'append' && target.selection === 'single') {
     // 单选语义：追加 = 把该源设为当前选中（保留历史条目以便还原）
     const existing = options.existing ?? target.readModels() ?? [];
     const existingIds = new Set(existing.map((m) => m.id));
     added = profile.models.filter((m) => !existingIds.has(m.id));
     skipped = profile.models.filter((m) => existingIds.has(m.id));
-    res = target.writeModels([...added, ...existing]);
+    res = target.writeModels([...added, ...existing], routingOpts);
   } else {
     // switch / resave：整体替换
-    res = target.writeModels(profile.models);
+    res = target.writeModels(profile.models, routingOpts);
   }
 
   // 3) state 指针

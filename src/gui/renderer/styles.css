@@ -844,6 +844,12 @@ button {
   background: var(--accent-soft);
   color: var(--accent);
 }
+/* 警告态 chip：用于「协议未声明」这类会导致写入被拒的缺失项 */
+.chip-warn {
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+  background: var(--warn-soft, var(--panel-soft));
+  color: var(--warn);
+}
 /* 模型卡规格行：上下文/输出 tokens、思考强度档位 */
 .mc-spec {
   display: flex;
