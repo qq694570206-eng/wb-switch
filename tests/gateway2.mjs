@@ -159,8 +159,23 @@ routes.retry = 3; // 显式 3 次重试（与默认一致，明确化）
 fs.writeFileSync(routesFile, JSON.stringify(routes));
 
 // ── 启动网关（端口与 gateway.mjs 的 17535 错开：SIGTERM 后端口释放有延迟，撞上会打到上一个测试的网关） ──
-const gwPort = 17536;
+const gwPort = await freePort();
 const { spawn } = await import('node:child_process');
+
+/** 找一个空闲端口：写死端口会在并发/残留进程时假失败（端口还没释放就报 EADDRINUSE） */
+async function freePort() {
+  const net = await import('node:net');
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
 const gw = spawn('node', [CLI, 'gateway', 'run', '--port', String(gwPort)], {
   env: { ...process.env, WB_CONFIG_DIR: ROOT, WB_SWITCH_HOME: ROOT },
   stdio: ['ignore', 'pipe', 'pipe'],

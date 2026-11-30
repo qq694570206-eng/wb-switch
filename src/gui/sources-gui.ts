@@ -9,17 +9,12 @@
  * 所以 main.ts / preload.ts 的 import 一行都不用改。
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { wbSwitchHome } from '../paths.js';
 import { loadProfile, saveProfile } from '../profiles.js';
-import type { ModelEntry } from '../types.js';
 import {
   listAllSources,
   findSource,
   upsertSource,
   removeSource,
-  promoteSource,
   setPreferredProtocol,
   sourceSummary,
   effectiveProtocols,
@@ -28,6 +23,8 @@ import {
 import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
 import { bindModelToSource, derivedSourceUsage } from '../sources/bind.js';
+import { adoptDerivedSource, adoptAllDerived } from '../sources/adopt.js';
+import { collectAllSnapshots } from '../sources/snapshots.js';
 import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
 import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
@@ -161,11 +158,26 @@ export async function addSourceGui(input: AddSourceInput): Promise<{ source: Sou
 }
 
 /** 对已有源重新嗅探 */
-export async function sniffSourceGui(id: string, opts: { fingerprintOnly?: boolean } = {}): Promise<SniffSummary> {
-  const s = findSource(id);
+export async function sniffSourceGui(id: string, opts: { fingerprintOnly?: boolean } = {}): Promise<SniffSummary & { adopted?: string }> {
+  let s = findSource(id);
   if (!s) throw new Error(`源不存在：${id}`);
+  /**
+   * 推导源没有落盘记录，嗅探结果无处可存 —— 原来的做法是提示「结果不保存」，
+   * 等于探了白探（用户看到的协议标记刷新后就没了）。
+   *
+   * 现在直接接管（固化 + 绑定）再嗅探：探到的协议立刻写进源，并且因为模型
+   * 已经绑到这个源上，协议是真的会被路由判定读到。用户点一次嗅探就得到结果，
+   * 不需要先理解「固化」这个概念。
+   */
+  let adopted: string | undefined;
+  if (s.anonymous) {
+    const r = adoptDerivedSource(id);
+    adopted = r.sourceId;
+    s = findSource(r.sourceId);
+    if (!s) throw new Error('接管后读取源失败');
+  }
   const res = await sniffAndPersist(s, { fingerprintOnly: opts.fingerprintOnly === true });
-  return toSniffSummary(res);
+  return { ...toSniffSummary(res), ...(adopted ? { adopted } : {}) };
 }
 
 function toSniffSummary(res: {
@@ -184,30 +196,77 @@ function toSniffSummary(res: {
   };
 }
 
-/** 删除源（被引用会抛错，界面据此提示） */
-export function removeSourceGui(id: string): { label: string } {
-  const r = removeSource(id);
-  return { label: r.removed.label };
+/**
+ * 删除源。
+ *
+ * 还有模型绑着它时默认抛错（界面据此弹出「连同模型一起删」的二选一）。
+ * `withModels=true` 表示用户确认过要连这 N 个模型一起删。
+ */
+export function removeSourceGui(
+  id: string,
+  opts: { withModels?: boolean } = {},
+): { label: string; deletedModels: number } {
+  const r = removeSource(id, opts);
+  return { label: r.removed.label, deletedModels: r.deletedModels };
 }
 
 /**
- * 把推导源固化为实名源。
+ * 接管推导源：固化 + 把这个地址下的模型绑到新源。
  *
- * 推导源是模型配置的投影，不能删除也不能标协议；固化后可独立管理。
- * 界面在推导源卡片上提供「固化」，替代对它无效的「删除」。
+ * 只固化不绑定是没用的 —— 模型没有 sourceId 时路由判定根本不看源列表，
+ * 标了协议也没人读；而且删掉源之后下次刷新推导源又冒出来（用户会认为删除坏了）。
  */
-export function promoteSourceGui(id: string): SourceView {
-  const created = promoteSource(id);
-  const v = getSourcesOverview().sources.find((s) => s.id === created.id);
-  if (!v) throw new Error('固化后读取源失败');
-  return v;
+export function adoptSourceGui(id: string): AdoptSummary {
+  const r = adoptDerivedSource(id);
+  const view = getSourcesOverview().sources.find((s) => s.id === r.sourceId);
+  if (!view) throw new Error('接管后读取源失败');
+  return { ...view, bound: r.bound, protocols: r.protocols };
 }
 
-/** 手动强制/清除某源的协议 */
+/**
+ * 接管结果 = 可直接渲染的源视图 + 本次接管做了什么。
+ *
+ * 带完整 SourceView 而不是只回几个计数字段：界面接管后要立刻重绘卡片
+ * （匿名标记变无、按钮从「接管」变「删除」），另开一次读取会闪一下。
+ */
+export interface AdoptSummary extends SourceView {
+  bound: number;
+  protocols: WireProtocol[];
+}
+
+/** 兼容旧入口：等价于接管（不再有「只固化不绑定」这条路） */
+export function promoteSourceGui(id: string): AdoptSummary {
+  return adoptSourceGui(id);
+}
+
+/** 一键接管全部推导源 */
+export function adoptAllSourcesGui(): {
+  adopted: number;
+  bound: number;
+  failed: { id: string; reason: string }[];
+  remaining: number;
+} {
+  const r = adoptAllDerived();
+  return {
+    adopted: r.adopted.length,
+    bound: r.bound,
+    failed: r.failed,
+    remaining: getSourcesOverview().summary.anonymous,
+  };
+}
+
+/** 手动强制/清除某源的协议（推导源先自动接管） */
 export function setSourceProtocolGui(id: string, protocol: WireProtocol | null): SourceView {
-  setPreferredProtocol(id, protocol);
-  const v = getSourcesOverview().sources.find((s) => s.id === id);
-  if (!v) throw new Error(`源不存在：${id}`);
+  let target = findSource(id);
+  if (!target) throw new Error(`源不存在：${id}`);
+  if (target.anonymous) {
+    const adopted = adoptDerivedSource(id);
+    target = findSource(adopted.sourceId);
+    if (!target) throw new Error('接管后读取源失败');
+  }
+  setPreferredProtocol(target.id, protocol);
+  const v = getSourcesOverview().sources.find((s) => s.id === target!.id);
+  if (!v) throw new Error(`源不存在：${target.id}`);
   return v;
 }
 
@@ -413,32 +472,4 @@ export function getBindingsGui(): {
   return { bindings, orphanCount: bindings.filter((b) => b.missing).length };
 }
 
-/** 读所有 target 的源快照（供绑定总览） */
-function collectAllSnapshots(): { target: string; profile: string; models: ModelEntry[] }[] {
-  const out: { target: string; profile: string; models: ModelEntry[] }[] = [];
-  const root = path.join(wbSwitchHome(), 'targets');
-  let dirs: string[] = [];
-  try {
-    dirs = fs.readdirSync(root);
-  } catch {
-    return out;
-  }
-  for (const t of dirs) {
-    const pdir = path.join(root, t, 'profiles');
-    let files: string[] = [];
-    try {
-      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
-    } catch {
-      continue;
-    }
-    for (const f of files) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8')) as { models?: ModelEntry[] };
-        if (Array.isArray(raw.models)) out.push({ target: t, profile: f.replace(/\.json$/, ''), models: raw.models });
-      } catch {
-        /* 跳过损坏快照 */
-      }
-    }
-  }
-  return out;
-}
+/** 读所有 target 的源快照（供绑定总览）—— 实现收口在 sources/snapshots.ts */

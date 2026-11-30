@@ -67,8 +67,16 @@ const {
   anonSourceId,
   derivedSourceById,
   setPreferredProtocol,
+  findSource,
+  effectiveProtocols,
 } = await import(path.join(base, 'sources', 'store.js'));
-const { derivedSourceUsageGui, promoteSourceGui } = await import(path.join(base, 'gui', 'sources-gui.js'));
+const { derivedSourceUsageGui, promoteSourceGui, adoptSourceGui } = await import(
+  path.join(base, 'gui', 'sources-gui.js')
+);
+const { adoptDerivedSource, adoptAllDerived, listDerivedSourceIds } = await import(
+  path.join(base, 'sources', 'adopt.js')
+);
+const { protocolsOfModel } = await import(path.join(base, 'targets', 'routing.js'));
 
 // ── 造一个「没绑源」的模型：url + Key 内联，这正是推导源的来源 ──
 const URL_FULL = 'https://shared.example.com/v1/chat/completions';
@@ -303,6 +311,182 @@ eq('重复固化只有一条记录', readSources().sources.length, 1);
   const v = promoteSourceGui(noKeyId);
   ok('无 Key 源固化后名字不带「（无 Key）」', !v.label.includes('（无 Key）'), `实际：${v.label}`);
   ok('无 Key 源固化后仍标为无 Key 状态', v.hasKey === false, `实际 hasKey=${v.hasKey}`);
+}
+
+// ── 13. 接管：固化 + 绑定 + 写协议（这才是让源「能用」的完整动作）──
+// 只固化不绑定是没用的：模型没有 sourceId 时路由判定根本不读源，
+// 标了协议也没人用；删掉源之后下次刷新推导源又冒出来。
+{
+  const URL2 = 'https://adopt.example.com/v1/chat/completions';
+  const KEY2 = 'sk-adopt';
+  const ANON2 = anonSourceId('https://adopt.example.com/v1', KEY2);
+  fs.writeFileSync(
+    path.join(pdir, 'p4.json'),
+    JSON.stringify(
+      {
+        models: [
+          { id: 'a1', url: URL2, apiKey: KEY2 },
+          { id: 'a2', url: URL2, apiKey: KEY2 },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const r = adoptDerivedSource(ANON2);
+  ok('接管后 id 不再是 anon-*', !r.sourceId.startsWith('anon-'), r.sourceId);
+  eq('接管绑定了 2 个模型', r.bound, 2);
+  eq('接管从模型地址读出协议', r.protocols.join(','), 'chat');
+  ok('源库里出现接管后的记录', readSources().sources.some((x) => x.id === r.sourceId));
+
+  // 模型真的被绑上了（这是「接管」与「固化」的全部区别）
+  const prof = JSON.parse(fs.readFileSync(path.join(pdir, 'p4.json'), 'utf8'));
+  eq('两个模型都写入了 sourceId', prof.models.every((m) => m.sourceId === r.sourceId), true);
+  eq('模型地址不被改写', prof.models[0].url, URL2);
+  eq('模型 Key 不被改写', prof.models[0].apiKey, KEY2);
+
+  // 协议真的写进了源，并且能通过 sourceId 被路由判定读到（闭环验证）
+  const src = findSource(r.sourceId);
+  eq('源上记录了 chat 协议', effectiveProtocols(src).join(','), 'chat');
+  eq('路由能通过 sourceId 读到源的协议', protocolsOfModel({ id: 'a1', sourceId: r.sourceId }).join(','), 'chat');
+
+  ok('接管后 anon 源从列表消失', !listAllSources().some((x) => x.id === ANON2));
+
+  // 重复接管：幂等。绑定后模型的 url/key 没变，指纹算出来还是同一个 anon id，
+  // 所以不能靠「指纹存在」判断是否已接管 —— 必须显式看源是不是已实名。
+  const again = adoptDerivedSource(ANON2);
+  eq('重复接管返回同一条源', again.sourceId, r.sourceId);
+  eq('重复接管不再绑定模型', again.bound, 0);
+  eq('重复接管不产生第二条记录', readSources().sources.filter((x) => x.id === r.sourceId).length, 1);
+}
+
+// ── 14. GUI 接管返回可直接渲染的视图（按钮要立刻从「接管」变「删除」）──
+{
+  const URL3 = 'https://gui-adopt.example.com/v1/chat/completions';
+  const KEY3 = 'sk-gui-adopt';
+  const ANON3 = anonSourceId('https://gui-adopt.example.com/v1', KEY3);
+  fs.writeFileSync(
+    path.join(pdir, 'p5.json'),
+    JSON.stringify({ models: [{ id: 'g1', url: URL3, apiKey: KEY3 }] }, null, 2),
+  );
+
+  const v = adoptSourceGui(ANON3);
+  eq('GUI 接管后 anonymous=false', v.anonymous, false);
+  eq('GUI 接管返回绑定数', v.bound, 1);
+  eq('GUI 接管返回协议', (v.protocols || []).join(','), 'chat');
+  ok('GUI 接管返回的 id 可用于查询', Boolean(findSource(v.id)));
+}
+
+// ── 15. 批量接管：一次清空推导源 ──
+{
+  const URL4 = 'https://bulk.example.com/v1/chat/completions';
+  fs.writeFileSync(
+    path.join(pdir, 'p6.json'),
+    JSON.stringify({ models: [{ id: 'b1', url: URL4, apiKey: 'sk-bulk' }] }, null, 2),
+  );
+  const before = listDerivedSourceIds().length;
+  ok('批量接管前确实还有推导源', before > 0, `实际 ${before}`);
+
+  const r = adoptAllDerived();
+  eq('批量接管无失败', r.failed.length, 0);
+  ok('批量接管至少接管了 1 个', r.adopted.length > 0);
+  eq('批量接管后不再有推导源', listAllSources().filter((x) => x.anonymous).length, 0);
+
+  // 批量接管后，被绑模型的 sourceId 指向的源都存在（不能绑到空气上）
+  const prof = JSON.parse(fs.readFileSync(path.join(pdir, 'p6.json'), 'utf8'));
+  ok('批量接管写入了 sourceId', Boolean(prof.models[0].sourceId));
+  ok('批量接管的 sourceId 可解析', Boolean(findSource(prof.models[0].sourceId)));
+}
+
+// ── 16. 删除被引用的源：默认拒绝，--with-models 连模型一起删 ──
+// 「源还在、模型也还在用它的地址」时，只删源等于只删了个索引 ——
+// 下次刷新它会以推导源的形式回来。所以删除必须能连模型一起删，
+// 否则界面上的「删除」对用户永远是假的。
+{
+  const URL5 = 'https://rm.example.com/v1/chat/completions';
+  const KEY5 = 'sk-rm';
+  const ANON5 = anonSourceId('https://rm.example.com/v1', KEY5);
+  fs.writeFileSync(
+    path.join(pdir, 'p7.json'),
+    JSON.stringify(
+      {
+        models: [
+          { id: 'r1', url: URL5, apiKey: KEY5 },
+          { id: 'r2', url: URL5, apiKey: KEY5 },
+          { id: 'keep', url: 'https://keep.example.com/v1/chat/completions', apiKey: 'sk-keep' },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  const r = adoptDerivedSource(ANON5);
+  eq('接管后绑定 2 个模型（第 3 个地址不同，不该被绑）', r.bound, 2);
+
+  // 默认删除：被引用 → 拒绝，并说清有几个
+  err = null;
+  try {
+    removeSource(r.sourceId);
+  } catch (e) {
+    err = e;
+  }
+  ok('有模型绑定时默认拒绝删除', err !== null, '静默删除会让模型无源可依');
+  ok(
+    '拒绝理由包含引用数',
+    typeof err?.message === 'string' && /2 个模型/.test(err.message),
+    `实际：${err?.message}`,
+  );
+  ok(
+    'hint 指出两条出路（一起删 / 改绑）',
+    typeof err?.hint === 'string' && err.hint.includes('一起删除') && err.hint.includes('改绑'),
+    `实际：${err?.hint ?? '(无 hint)'}`,
+  );
+
+  // 连模型一起删
+  const del = removeSource(r.sourceId, { withModels: true });
+  eq('连模型一起删：删掉 2 个', del.deletedModels, 2);
+  ok('源记录已删除', !readSources().sources.some((x) => x.id === r.sourceId));
+
+  const after = JSON.parse(fs.readFileSync(path.join(pdir, 'p7.json'), 'utf8'));
+  eq('同地址的两个模型被删除', after.models.filter((m) => m.id === 'r1' || m.id === 'r2').length, 0);
+  eq('其它地址的模型被保留', after.models.filter((m) => m.id === 'keep').length, 1);
+  ok('删除后该地址不再以推导源出现（模型也没了）', !listAllSources().some((x) => x.id === ANON5));
+}
+
+// ── 17. 同域名不同路径：接管后不能重名 ──
+// 推导源的 label 只取 host，而 /v1 与裸域名是两个不同的源。
+// 批量接管后列表里出现两个一模一样的名字，用户没法分辨谁是谁。
+{
+  const U1 = 'https://dup.example.com/v1/chat/completions';
+  const U2 = 'https://dup.example.com/chat/completions';
+  fs.writeFileSync(
+    path.join(pdir, 'p8.json'),
+    JSON.stringify(
+      {
+        models: [
+          { id: 'd1', url: U1, apiKey: 'sk-dup-1' },
+          { id: 'd2', url: U2, apiKey: 'sk-dup-2' },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const r1 = adoptDerivedSource(anonSourceId('https://dup.example.com/v1', 'sk-dup-1'));
+  const r2 = adoptDerivedSource(anonSourceId('https://dup.example.com', 'sk-dup-2'));
+  ok('两个源都接管成功', Boolean(r1.sourceId) && Boolean(r2.sourceId));
+  ok(
+    '同域名不同路径的源标签不重复',
+    r1.label !== r2.label,
+    `两个都叫「${r1.label}」→ 列表里分不清`,
+  );
+  ok(
+    '去重后的标签仍能看出是同一主机',
+    r1.label.includes('dup.example.com') && r2.label.includes('dup.example.com'),
+    `${r1.label} / ${r2.label}`,
+  );
 }
 
 // ── 收尾 ──

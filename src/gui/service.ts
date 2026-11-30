@@ -1312,6 +1312,7 @@ export {
   sniffSourceGui,
   removeSourceGui,
   promoteSourceGui,
+  adoptAllSourcesGui,
   updateSourceGui,
   setSourceProtocolGui,
   fillProtocolsGui,

@@ -65,7 +65,15 @@ await new Promise(r => upDead.listen(0, '127.0.0.1', r));
 const portA = upA.address().port;
 const portB = upB.address().port;
 const portDead = upDead.address().port;
-upDead.close(); // 制造连接拒绝
+/**
+ * 制造「连接拒绝」。
+ *
+ * 必须等 close 回调：close() 是异步的，没等它完成时端口仍在 LISTEN，
+ * 网关连上去会被**接受但永不响应** —— 走的是超时而不是 ECONNREFUSED。
+ * 全量跑时机器负载高，这个窗口被撞上，于是「失败转移到 B」偶发失败
+ * （日志里能看到转移确实发生了，只是响应晚了/超时了）。
+ */
+await new Promise((r) => upDead.close(r));
 
 const modelJson = [
   {
@@ -102,9 +110,24 @@ run(['gateway', 'route', 'add', 'glm-bfirst', '--no-test', '--profile', 'upB', '
 const routesJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'gateway', 'routes.json'), 'utf8'));
 check('routes.json 有 3 条路由', routesJson.routes.length === 3);
 
+
+/** 找一个空闲端口：写死端口会在并发/残留进程时假失败（端口还没释放就报 EADDRINUSE） */
+async function freePort() {
+  const net = await import('node:net');
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
 // ── 启动网关（前台模式但异步运行）──
 
-const gwPort = 17533;
+const gwPort = await freePort();
 
 // 用 node 子进程跑 gateway run
 const { spawn } = await import('node:child_process');
@@ -144,10 +167,10 @@ async function post(url, body, headers = {}) {
 {
   const r = await post(`http://127.0.0.1:${gwPort}/v1/chat/completions`, { model: 'glm-fallback', messages: [] });
   const body = JSON.parse(r.text);
-  check('失败转移到 B(200)', r.status === 200 && body.upstream === 'B');
+  check('失败转移到 B(200)', r.status === 200 && body.upstream === 'B', `status=${r.status} body=${r.text.slice(0, 200)}`);
   // 客户端只应看到自己请求的别名；后端真名（glm-4.7b）属于诊断信息，
   // 走 x-wb-gateway 响应头与日志，不进响应体（否则界面会显示成另一个模型）
-  check('model 回显为请求别名', body.model === 'glm-fallback');
+  check('model 回显为请求别名', body.model === 'glm-fallback', `model=${body.model}`);
 }
 
 // ── 测试 3：第一个后端成功就直接用 ──
@@ -163,6 +186,19 @@ async function post(url, body, headers = {}) {
   const res = await fetch(`http://127.0.0.1:${gwPort}/v1/models`);
   const body = await res.json();
   check('models 列表', body.data.length === 3 && body.data.some(m => m.id === 'glm-fallback'));
+}
+
+// 失败时把网关日志尾打出来：这个用例偶发失败（全量跑约 1/3），
+// 只有日志能说明是「预算耗尽」「全部冷却」还是「B 没响应」。
+if (failed) {
+  try {
+    const lf = path.join(ROOT, 'gateway', 'logs', 'gateway.log');
+    const tail = fs.readFileSync(lf, 'utf8').trim().split('\n').slice(-6);
+    console.error('--- gateway.log 末尾 ---');
+    for (const l of tail) console.error(l);
+  } catch (e) {
+    console.error('读日志失败', e?.message);
+  }
 }
 
 // ── 测试 5：未知模型 ──

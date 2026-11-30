@@ -199,6 +199,20 @@ export function saveProfile(root: string, profile: Profile): void {
   writeFileAtomic(file, stringifyJson(profile, { indent: 2, trailingNewline: true, eol: '\n' }));
 }
 
+/**
+ * 写入**指定 target** 下的源（不在当前目标上的写盘入口）。
+ *
+ * 与 saveProfile 的区别：那个只写当前 target（跨目标读兜底时会另存副本），
+ * 适合「用户正在这个目标上操作」；批量绑定模型是跨目标的一次性写入，
+ * 必须精确落到各自的 target 目录，否则会把 A 目标的模型写到 B 目标去。
+ */
+export function saveProfileInTarget(root: string, targetId: string, profile: Profile): void {
+  const dir = path.join(targetsDataRoot(), targetId, 'profiles');
+  ensureDir(dir);
+  const file = path.join(dir, `${safeFileName(profile.name)}.json`);
+  writeFileAtomic(file, stringifyJson(profile, { indent: 2, trailingNewline: true, eol: '\n' }));
+}
+
 /** 源是否已存在（大小写不敏感） */
 export function profileExists(root: string, name: string): boolean {
   return listProfileNames(root).some((n) => n.toLowerCase() === name.trim().toLowerCase());

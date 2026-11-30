@@ -474,7 +474,10 @@
     $('#dModels').innerHTML = d.models.length
       ? d.models
           .map((m, i) => {
-        const chips = flags
+        // 必须是 let：下面要往 chips 里继续追加协议提示。
+        // 写成 const 会让第一个模型就抛「Assignment to constant variable」，
+        // 整个模型列表渲染中断（界面只剩「模型 9」这个数字，卡片区全空）。
+        let chips = flags
           .map(
             ([k, label]) =>
               `<span class="chip${m[k] ? ' on' : ''}">${label}${m[k] ? '' : ' 关'}</span>`,
@@ -2674,7 +2677,14 @@
       toggle.textContent = `${state.showDerived ? '隐藏' : '显示'}推导源（${derived.length}）`;
       toggle.title = state.showDerived
         ? '收起推导源'
-        : '推导源由模型的地址与 Key 反推而来，不在源库里：不能删除，也只能固化后才能管理';
+        : '推导源由模型的地址与 Key 反推而来，不在源库里：接管之后才能标协议、删除';
+    }
+
+    // 「全部接管」：这是把推导源一次清空的唯一入口，有推导源时才出现
+    const adoptAll = $('#btnAdoptAll');
+    if (adoptAll) {
+      adoptAll.hidden = derived.length === 0;
+      adoptAll.textContent = `全部接管（${derived.length}）`;
     }
 
     if (!visible.length) {
@@ -2684,11 +2694,16 @@
           <div class="empty-icon">⇄</div>
           <h2>源库里还没有实名源</h2>
           <p>当前有 ${derived.length} 个「推导源」，它们是各模型自己的地址与 Key 汇总出来的，
-             不属于源库，因此不能删除。</p>
-          <p>点右上角「显示推导源（${derived.length}）」可以查看并把其中常用的「固化」成实名源；
-             固化之后就能统一改名、标协议、删除。</p>
-          <button class="btn btn-quiet" id="btnShowDerivedInline">显示推导源（${derived.length}）</button>
+             不在源库里 —— 所以标不了协议、也删不掉。</p>
+          <p>点「全部接管」可以一次把它们变成真正可管理的源：建记录、把模型绑上去、写入协议。
+             之后协议标一次全部生效，Key 改一处全部同步。</p>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+            <button class="btn btn-primary" id="btnAdoptAllInline">全部接管（${derived.length}）</button>
+            <button class="btn btn-quiet" id="btnShowDerivedInline">先看看（${derived.length}）</button>
+          </div>
         </div>`;
+        const adoptInline = $('#btnAdoptAllInline');
+        if (adoptInline) adoptInline.onclick = () => void doAdoptAll();
         const inline = $('#btnShowDerivedInline');
         if (inline) inline.onclick = () => toggleDerived();
         return;
@@ -2734,16 +2749,15 @@
           <div class="rc-actions">
             <button class="btn btn-quiet btn-sm" data-act="sniff">嗅探</button>
             <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
-            ${
-              // 协议标记要落盘到源记录；推导源没有记录可写，标了也会消失
-              src.anonymous ? '' : `<button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>`
-            }
+            <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
             <button class="btn btn-quiet btn-sm" data-act="usage" title="哪些模型在用这个源">引用</button>
             ${
               // 推导源不在源库里（由模型配置现场反推），「删除」对它永远失败 ——
-              // 换成「固化」：建一条同样的实名源，之后才能独立管理
+              // 换成「接管」：固化 + 把这个地址下的模型绑到新源上。
+              // 只固化不绑定是没用的（模型没 sourceId 时协议根本不会被读到，
+              // 删掉源之后下次刷新又冒出来），所以接管必须连绑定一起做。
               src.anonymous
-                ? `<button class="btn btn-quiet btn-sm" data-act="promote" title="推导源由模型配置生成，不能单独删除；固化后成为实名源，可改名、标协议、删除">固化</button>`
+                ? `<button class="btn btn-quiet btn-sm" data-act="promote" title="固化这条源，并把这个地址下的模型绑到它上面；之后协议标一次全部生效，也能删除">接管</button>`
                 : `<button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>`
             }
           </div>
@@ -2762,7 +2776,7 @@
           else if (act === 'edit') openSourceEditModal(src);
           else if (act === 'protocol') openProtocolModal(src);
           else if (act === 'usage') void openSourceUsage(src);
-          else if (act === 'promote') void doPromoteSource(src);
+          else if (act === 'promote') void doAdoptSource(src);
           else if (act === 'remove') void doRemoveSource(src);
         };
       });
@@ -2776,11 +2790,12 @@
         const mark = p.verdict === 'supported' ? '✓' : p.verdict === 'unsupported' ? '✕' : '?';
         return `${mark} ${p.protocol}  ${p.detail}`;
       });
-      // 推导源没有源记录，嗅探结果无处落盘 —— 不说明的话用户会以为
-      // 「明明探测出 chat，卡片上怎么还是未标记」是自己看错了
-      if (src.anonymous) {
+      // 推导源没有记录可存嗅探结果：现在会先自动接管（固化 + 绑定）再嗅探，
+      // 所以结果确实落盘了 —— 必须告诉用户「这条源已经不在推导区了」，
+      // 否则他刷新后找不到刚才那条卡片，会以为被删了。
+      if (r.adopted) {
         lines.push('');
-        lines.push('（推导源不保存嗅探结果；想保留请先「固化」为实名源）');
+        lines.push('（已自动接管这条源：固化 + 绑定模型，嗅探结果已保存并生效）');
       }
       toast(
         r.supported.length ? 'ok' : 'info',
@@ -2883,19 +2898,40 @@
   }
 
   async function doRemoveSource(src) {
-    // 与其它危险操作保持一致：走统一弹窗（原生 confirm 在 Electron 里样式割裂，
-    // 且无法承载 hint）
+    // 先数一下有多少模型绑着它：这个数字决定弹窗是「直接删」还是「要不要连模型一起删」。
+    // 源还在、模型也还在用它的地址，那这个上游就还在 —— 只删源等于只删了个索引，
+    // 下次刷新会以推导源的形式重新出现。这是用户点「删除」时最容易被骗的地方。
+    let refs = 0;
+    try {
+      const b = await call(api.bindings());
+      refs = (b.bindings || []).filter((x) => x.sourceId === src.id).length;
+    } catch {
+      refs = 0; // 数不出来就按无引用处理，后端仍会拦一次
+    }
+
+    // 用局部变量：这段是 confirmDialog 的纯文本消息（内部会 esc），
+    // 不放进 HTML 模板，静态检查只需盯真正的 innerHTML。
+    const label = src.label;
     const okToDel = await confirmDialog({
-      title: '删除源',
-      message: `删除源「${src.label}」？`,
-      hint: '若还有模型显式绑定到它，会被拒绝并告诉你引用数。',
-      confirmLabel: '删除',
+      title: refs ? '删除源（含模型）' : '删除源',
+      message: refs
+        ? `「${label}」还有 ${refs} 个模型在用它。删除这些模型一起删掉吗？`
+        : `删除源「${label}」？`,
+      hint: refs
+        ? `模型条目会被一并删除（${refs} 个，跨全部目标）。只想让它们换到别的源，` +
+          '请先去模型页改绑，别在这里删。此操作不可撤销（源与模型配置都会从快照里移除）。'
+        : '这条源没有模型绑定，删除只影响源记录本身，模型配置不受影响。',
+      confirmLabel: refs ? `连同 ${refs} 个模型删除` : '删除',
       danger: true,
     });
     if (!okToDel) return;
     await guarded(async () => {
-      await call(api.sourceRemove(src.id));
-      toast('ok', `已删除源「${src.label}」`);
+      const r = await call(api.sourceRemove(src.id, refs > 0));
+      toast(
+        'ok',
+        `已删除源「${label}」`,
+        r?.deletedModels ? `同时删除了 ${r.deletedModels} 个模型条目` : '',
+      );
       await loadSources();
     });
   }
@@ -2907,19 +2943,67 @@
    * 它不是一条记录，而是投影，所以「删除」对它没有任何意义（删了下次还出现）。
    * 固化会按相同地址与 Key 建一条实名源，之后才能改名、标协议、删除。
    */
-  async function doPromoteSource(src) {
+  async function doAdoptSource(src) {
+    // 接管会改动模型绑定（把模型挂到这个源上），属于会动用户配置的操作，必须先说清
+    let n = 0;
+    try {
+      const u = await call(api.derivedSourceUsage(src.id));
+      n = u?.rows?.length ?? 0;
+    } catch {
+      n = 0; // 算不出模型数不影响接管，只是确认框里少一句「并绑定 N 个模型」
+    }
     const ok = await confirmDialog({
-      title: '固化为实名源',
-      message: `把「${src.label}」固化为实名源？`,
+      title: '接管这条源',
+      message: `把「${src.label}」接管为可管理的源${n ? `，并绑定 ${n} 个模型` : ''}？`,
       hint:
-        '它当前由模型配置推导而来，不属于源库，所以不能删除也不能标记协议。' +
-        '固化后会新建一条相同地址与 Key 的实名源，之后可在源管理里独立管理。',
-      confirmLabel: '固化',
+        '接管会做三件事：① 在源库里建一条相同地址与 Key 的记录；' +
+        '② 把这些模型绑到这条源上（模型的地址不变，只是改为跟随源）；' +
+        '③ 从模型地址读出的协议写进源。之后协议标一次、Key 改一处，所有绑定它的模型同步生效，源也能正常删除。',
+      confirmLabel: '接管',
     });
     if (!ok) return;
     await guarded(async () => {
       const r = await call(api.sourcePromote(src.id));
-      toast('ok', `已固化「${r.label}」`, '现在可以在源库里改名、标协议或删除');
+      const proto = r.protocols?.length ? r.protocols.join(' / ') : '未识别（按透传处理）';
+      toast('ok', `已接管「${r.label}」${r.bound ? `，绑定 ${r.bound} 个模型` : ''}`, `协议：${proto}`);
+      await loadSources();
+    });
+  }
+
+  /** 一键接管全部推导源 */
+  async function doAdoptAll() {
+    const list = (state.sources?.sources ?? []).filter((s) => s.anonymous);
+    if (!list.length) {
+      toast('info', '没有需要接管的推导源');
+      return;
+    }
+    let totalModels = 0;
+    for (const s of list) {
+      try {
+        const u = await call(api.derivedSourceUsage(s.id));
+        totalModels += u?.rows?.length ?? 0;
+      } catch {
+        /* 单个源算不出来就跳过，不影响整体接管 */
+      }
+    }
+    const ok = await confirmDialog({
+      title: '全部接管',
+      message: `把 ${list.length} 个推导源全部接管${totalModels ? `，并绑定 ${totalModels} 个模型` : ''}？`,
+      hint:
+        '每个源会建一条实名记录、把用该地址的模型绑上去，并从模型地址读出协议写进源。' +
+        '模型的地址与 Key 不变，只是改为跟随源；之后协议只标一次、Key 只改一处。' +
+        '这会改动模型绑定关系，但不会改动目标工具的配置文件（下次切换才写入）。',
+      confirmLabel: '全部接管',
+    });
+    if (!ok) return;
+    await guarded(async () => {
+      const r = await call(api.adoptAllSources());
+      const tail = r.failed.length ? `；${r.failed.length} 个失败：${r.failed.map((f) => f.reason).join('；')}` : '';
+      toast(
+        r.failed.length ? 'warn' : 'ok',
+        `已接管 ${r.adopted} 个源，绑定 ${r.bound} 个模型`,
+        `剩余推导源 ${r.remaining} 个${tail}`,
+      );
       await loadSources();
     });
   }
@@ -2982,6 +3066,7 @@
   function openProtocolModal(src) {
     const opts = ['auto', 'chat', 'responses', 'anthropic', 'gemini'];
     const html = `<p class="hint-text">强制指定该源使用的协议，会覆盖嗅探与运行观测的结果。选「自动」则回到自动判定。</p>
+      ${src.anonymous ? `<p class="hint-text">这条源还没接管：保存时会自动接管（建记录 + 把这个地址下的模型绑上来），否则协议无处保存、也不会被路由读到。</p>` : ''}
       <div class="form-row">
         <label>协议</label>
         <select id="protoSel" class="input">
@@ -3000,7 +3085,11 @@
             void guarded(async () => {
               const v = $('#protoSel').value;
               await call(api.sourceProtocol(src.id, v === 'auto' ? null : v));
-              toast('ok', v === 'auto' ? '已恢复自动判定' : `已强制为 ${v}`);
+              toast(
+                'ok',
+                v === 'auto' ? '已恢复自动判定' : `已强制为 ${v}`,
+                src.anonymous ? '这条源已接管（固化 + 绑定模型），协议已生效' : '',
+              );
               closeModal();
               await loadSources();
             });
@@ -3273,18 +3362,19 @@
     $('#btnSourceAdd').onclick = () => openSourceEditModal(null);
     $('#btnProtocolFill').onclick = () => void openProtocolFillModal();
     $('#btnToggleDerived').onclick = () => toggleDerived();
+    $('#btnAdoptAll').onclick = () => void doAdoptAll();
     $('#btnSourceSniffAll').onclick = () => {
       void guarded(async () => {
         const list = state.sources?.sources ?? [];
-        // 推导源是投影，嗅探结果无处落盘（它没有源记录），所以批量嗅探只针对实名源。
-        // 想嗅探推导源：先展开列表，在卡片上单独嗅探，或先固化。
+        // 批量嗅探只针对实名源：推导源嗅探会触发自动接管（建记录 + 绑定模型），
+        // 一键把 16 个源全部接管属于会动模型绑定的操作，必须由用户显式点「全部接管」。
         const targets = list.filter((s) => !s.anonymous);
         if (!targets.length) {
           const n = list.filter((s) => s.anonymous).length;
           toast(
             'info',
             n ? '没有可批量嗅探的实名源' : '没有可嗅探的源',
-            n ? `另有 ${n} 个推导源：展开列表可在卡片上单独嗅探，或先固化再统一管理。` : '',
+            n ? `另有 ${n} 个推导源：先点「全部接管」把它们变成实名源，之后就能统一嗅探。` : '',
           );
           return;
         }

@@ -85,7 +85,8 @@
       <main class="main">
         <!-- 顶部页签：全局区（不随目标变化）在前，目标区在后，中间用竖线分隔 -->
         <nav class="top-nav" id="topNav" aria-label="页面切换">
-          <button class="tab-btn" data-view="upstream" title="全局：接入源与目标工具无关，不随目标切换变化">上游源</button>
+          <!-- 「上游源」页按用户要求下线（2026-11-30）。页面结构保留在下方，去掉 hidden 即可恢复。 -->
+          <button class="tab-btn" data-view="upstream" hidden title="全局：接入源与目标工具无关，不随目标切换变化">上游源</button>
           <button class="tab-btn" data-view="image" title="全局：图片路由与生图走网关，不随目标切换变化">图片</button>
           <span class="nav-divider" role="separator" aria-hidden="true"></span>
           <button class="tab-btn is-active" data-view="sources" title="当前目标：一份完整的配置快照，切换单位">源</button>
@@ -238,6 +239,7 @@
             </div>
             <div class="detail-actions">
               <button class="btn btn-quiet" id="btnSourceRefresh">刷新</button>
+              <button class="btn btn-quiet" id="btnAdoptAll" hidden title="把所有「推导源」变成真正可管理的源：建记录 + 绑定各自的模型 + 写入协议。之后协议标一次全部生效，也能删除">全部接管</button>
               <button class="btn btn-quiet" id="btnSourceSniffAll">嗅探全部</button>
               <button class="btn btn-quiet" id="btnProtocolFill" title="按模型 URL 的端点路径补协议声明（可选：声明只用于告诉网关该转换什么，未声明的模型照样可直连）">补全模型协议</button>
               <button class="btn btn-primary" id="btnSourceAdd">添加源</button>

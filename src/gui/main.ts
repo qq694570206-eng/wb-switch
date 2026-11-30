@@ -88,6 +88,7 @@ import {
   sniffSourceGui,
   removeSourceGui,
   promoteSourceGui,
+  adoptAllSourcesGui,
   setSourceProtocolGui,
   fillProtocolsGui,
   updateSourceGui,
@@ -645,9 +646,12 @@ function registerIpc(): void {
   ipcMain.handle('wb:sourceSniff', (_e, id: string, opts?: { fingerprintOnly?: boolean }) =>
     handleAsync(() => sniffSourceGui(id, opts)),
   );
-  ipcMain.handle('wb:sourceRemove', (_e, id: string) => handle(() => removeSourceGui(id)));
+  ipcMain.handle('wb:sourceRemove', (_e, id: string, withModels?: boolean) =>
+    handle(() => removeSourceGui(id, { withModels: withModels === true })),
+  );
   // 推导源（anon-*）不能删，只能固化：转成实名源后才可独立管理
   ipcMain.handle('wb:sourcePromote', (_e, id: string) => handle(() => promoteSourceGui(id)));
+  ipcMain.handle('wb:adoptAllSources', () => handle(() => adoptAllSourcesGui()));
   ipcMain.handle('wb:sourceUpdate', (_e, id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
     handle(() => updateSourceGui(id, patch)),
   );

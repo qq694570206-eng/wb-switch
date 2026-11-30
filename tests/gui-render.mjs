@@ -296,19 +296,59 @@ function modeClass(m) {
     /src\.anonymous\s*\?\s*`[^`]*data-act="promote"[^`]*`\s*:\s*`[^`]*data-act="remove"/.test(src),
     '两边写反或都渲染都会导致推导源出现删除按钮',
   );
-  // 协议标记要落盘到源记录，推导源没有记录 → 不给入口
+  // 「协议」对推导源也要能用：后端会先自动接管（固化 + 绑定）再写协议。
+  // 之前把它藏起来，用户的操作路径就断了 —— 而这正是他报的「没有手动标记的入口」。
   ok(
-    '「协议」按钮对推导源隐藏',
-    /src\.anonymous\s*\?\s*''\s*:\s*`[^`]*data-act="protocol"/.test(src),
-    '点了会报「源不存在」或标记后消失',
+    '「协议」按钮对推导源也显示',
+    !/src\.anonymous\s*\?\s*''\s*:\s*`[^`]*data-act="protocol"/.test(src) && /data-act="protocol"/.test(src),
+    '藏起协议按钮 = 用户无法手动标记协议',
   );
-  ok('嗅探时说明推导源不保存结果', /推导源不保存嗅探结果/.test(src), '探测出 chat 却仍显示未标记，用户以为看错了');
-  ok('固化前有确认', /固化为实名源/.test(src) && /confirmDialog\(/.test(src));
-  ok('固化后提示可独立管理', /改名、标协议或删除|可改名/.test(src));
+  ok('协议弹窗说明会自动接管', /保存时会自动接管/.test(src), '不说清会让人以为协议又白标了');
+  // 嗅探对推导源自动接管后落盘，提示语必须改口：不能再说不保存
+  ok(
+    '嗅探对推导源自动接管并保存',
+    /已自动接管这条源/.test(src) && !/推导源不保存嗅探结果/.test(src),
+    '仍说「不保存」= 结果明明存下来了，用户反而以为没生效',
+  );
+  ok('接管前有确认', /接管这条源/.test(src) && /confirmDialog\(/.test(src));
+  ok('接管提到绑定模型数量', /并绑定 \$\{n\} 个模型|绑定 \$\{r\.bound\} 个模型/.test(src));
   // 引用视图：推导源没有 sourceId 绑定，查绑定表会得出「没有模型在用」
   ok('推导源引用走专用接口', /api\.derivedSourceUsage\(/.test(src), '查绑定表会漏掉真正的来源模型');
   ok('引用文案说明「没有显式绑定」', /没有显式绑定源|反推成「推导源」/.test(src));
   ok('不再误称「删除它不会影响任何模型」适用于推导源', /if \(src\.anonymous\)/.test(src));
+}
+
+// ── 20.5 渲染期「常量被重新赋值」扫描 ──
+// v2.5.0/2.5.1 发出去过一个真 bug：`const chips = ...` 之后又 `chips +=`，
+// 于是「源」页每渲染一个模型就抛 TypeError，模型卡片区全空，
+// 界面只剩一个「模型 9」的数字。node --check 抓不到（语法合法），
+// 静态断言也抓不到（字符串层面没问题），只有跑起来才炸。
+// 这条扫描专门盯这个 CLASS：同一块内 const 声明后又用复合赋值。
+{
+  const lines = src.split('\n');
+  const found = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)const\s+([A-Za-z_$][\w$]*)\s*=/);
+    if (!m) continue;
+    const indent = m[1].length;
+    const name = m[2];
+    for (let j = i + 1; j < Math.min(i + 80, lines.length); j++) {
+      const line = lines[j];
+      if (!line.trim()) continue;
+      const ind = line.match(/^\s*/)[0].length;
+      if (ind < indent) break;
+      if (new RegExp(`(^|[^\\w$.])${name}\\s*(\\+=|-=|\\*=|/=)(?!=)`).test(line)) {
+        found.push(`第 ${i + 1} 行 const ${name} → 第 ${j + 1} 行被重新赋值`);
+        break;
+      }
+      if (new RegExp(`\\b(let|const|var)\\s+${name}\\b`).test(line)) break;
+    }
+  }
+  ok(
+    '没有 const 被重新赋值（渲染期 TypeError，模型列表会整块消失）',
+    found.length === 0,
+    found.join('; '),
+  );
 }
 
 // ── 21. 源列表默认折叠推导源 ──
@@ -325,9 +365,20 @@ function modeClass(m) {
     '用户明明有 17 个源在用，报「没有源」是误导',
   );
   ok('空态里给内联展开入口', /btnShowDerivedInline/.test(src));
-  ok('开关文案说明不能删除', /不能删除/.test(src));
+  ok('开关文案说明接管后才能管理', /接管之后才能|接管/.test(src));
+  // 一键接管：这是把推导源清空的唯一入口，必须有
+  ok('顶部有「全部接管」按钮', /btnAdoptAll/.test(src), '16 个源逐个点接管不现实');
+  ok('全部接管按钮带数量', /全部接管（\$\{derived\.length\}）/.test(src));
+  ok('空态里也有全部接管入口', /btnAdoptAllInline/.test(src), '只有折叠空态时才最需要这个按钮');
+  ok('全部接管走批量接口', /api\.adoptAllSources\(\)/.test(src));
+  // 删除必须能连模型一起删：源还在、模型还在用它的地址时，只删源等于只删索引，
+  // 下次刷新会以推导源回来 —— 用户会认为删除根本没生效。
+  ok('删除前先数引用数', /api\.bindings\(\)/.test(src) && /refs = \(b\.bindings/.test(src));
+  ok('被引用时确认按钮说明连带删模型', /连同 \$\{refs\} 个模型删除/.test(src), '不说明就删模型 = 静默毁配置');
+  ok('删除把 withModels 传给后端', /api\.sourceRemove\(src\.id, refs > 0\)/.test(src));
   const html = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html'), 'utf8');
   ok('HTML 里有折叠开关', /id="btnToggleDerived"/.test(html));
+  ok('HTML 里有全部接管按钮', /id="btnAdoptAll"/.test(html));
   ok('开关默认隐藏（无推导源时不占位）', /id="btnToggleDerived"[^>]*hidden/.test(html));
 }
 

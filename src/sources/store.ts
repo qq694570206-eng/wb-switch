@@ -18,7 +18,7 @@ import { credentialsFile, sourcesFile, wbSwitchHome } from '../paths.js';
 import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '../fsutil.js';
 import { ConfigError, ProfileError } from '../errors.js';
 import type { ModelEntry } from '../types.js';
-import type { CredentialsFile, Source, SourcesFile, WireProtocol } from './types.js';
+import type { CredentialsFile, MarkSource, Source, SourcesFile, WireProtocol } from './types.js';
 
 // ─────────────────────────── 落盘 ───────────────────────────
 
@@ -426,14 +426,23 @@ function upsertSourceUnlocked(input: UpsertSourceInput): Source {
 /**
  * 删除实名源。
  *
- * 若还有模型条目引用它（通过 sourceId），拒绝删除并指出引用数——
+ * 若还有模型条目引用它（通过 sourceId），默认拒绝并指出引用数——
  * 直接删会让那些模型变成无源可依，比报错糟糕得多。
+ *
+ * `withModels: true` 时连引用它的模型条目一起删除。这是用户说「我要删掉这个上游」
+ * 时真正的语义：源还在、模型也还在用它的地址，那这个上游就还在，删源只是删了个索引。
  */
-export function removeSource(id: string): { removed: Source; unlinked: number } {
-  return withFileLock(sourcesFile(), () => removeSourceUnlocked(id));
+export function removeSource(
+  id: string,
+  opts: { withModels?: boolean } = {},
+): { removed: Source; unlinked: number; deletedModels: number } {
+  return withFileLock(sourcesFile(), () => removeSourceUnlocked(id, opts));
 }
 
-function removeSourceUnlocked(id: string): { removed: Source; unlinked: number } {
+function removeSourceUnlocked(
+  id: string,
+  opts: { withModels?: boolean } = {},
+): { removed: Source; unlinked: number; deletedModels: number } {
   const data = readSources();
   const idx = data.sources.findIndex((s) => s.id === id);
   if (idx < 0) {
@@ -456,11 +465,16 @@ function removeSourceUnlocked(id: string): { removed: Source; unlinked: number }
   const target = data.sources[idx]!;
 
   const refs = countModelRefs(id);
+  let deletedModels = 0;
   if (refs > 0) {
-    throw new ProfileError(
-      `源「${target.label}」还有 ${refs} 个模型在引用，无法删除。`,
-      '请先把这些模型改到其它源（或删除模型），再删这个源。',
-    );
+    if (!opts.withModels) {
+      throw new ProfileError(
+        `源「${target.label}」还有 ${refs} 个模型在引用，无法直接删除。`,
+        `这些模型仍然指向这个地址。要删掉这个上游，请连同这 ${refs} 个模型一起删除；` +
+          '只想让它们换到别的源，请先在模型页改绑。',
+      );
+    }
+    deletedModels = deleteModelsBoundTo(id);
   }
 
   data.sources.splice(idx, 1);
@@ -471,7 +485,51 @@ function removeSourceUnlocked(id: string): { removed: Source; unlinked: number }
     delete creds.keys[target.apiKeyRef];
     writeCredentials(creds);
   }
-  return { removed: target, unlinked: 0 };
+  return { removed: target, unlinked: 0, deletedModels };
+}
+
+/**
+ * 删除所有绑定了某源的模型条目（跨全部 target 的源快照）。
+ *
+ * 只在「用户明确要连模型一起删」时调用：模型是用户的可用配置，
+ * 静默批量删除比报错糟糕得多。
+ */
+function deleteModelsBoundTo(sourceId: string): number {
+  const root = wbSwitchHome();
+  const targetsRoot = path.join(root, 'targets');
+  let dirs: string[] = [];
+  try {
+    dirs = fs.readdirSync(targetsRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const t of dirs) {
+    const pdir = path.join(targetsRoot, t, 'profiles');
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(pdir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      const file = path.join(pdir, f);
+      try {
+        const raw = readJson<{ models?: ModelEntry[]; name?: string }>(file);
+        const models = Array.isArray(raw.models) ? raw.models : [];
+        const kept = models.filter((m) => String(m.sourceId ?? '').trim() !== sourceId);
+        if (kept.length === models.length) continue;
+        removed += models.length - kept.length;
+        writeFileAtomic(
+          file,
+          stringifyJson({ ...raw, models: kept }, { indent: 2, trailingNewline: true, eol: '\n' }),
+        );
+      } catch {
+        /* 坏文件跳过：删源不该被一个损坏的快照挡住 */
+      }
+    }
+  }
+  return removed;
 }
 
 /** 统计有多少模型条目通过 sourceId 引用该源 */
@@ -495,15 +553,35 @@ export function promoteSource(id: string): Source {
   return withFileLock(sourcesFile(), () => {
     const derived = derivedSourceById(id);
     if (!derived) throw new ProfileError(`源不存在：${id}`);
+    /**
+     * 推导源无 Key 时 label 会带「（无 Key）」后缀（见 deriveSourceFromModel），
+     * 那是列表里的一次性提示。固化进源库后这个后缀会变成永久名字，
+     * 一旦后来补了 Key 就自相矛盾 —— 源库里本来就有 hasKey 状态，不需要名字承担。
+     */
+    let label = derived.label.replace(/（无 Key）$/, '');
+    /**
+     * 同一域名下不同路径是**不同的源**（`host/v1` 与裸 `host`），但推导源的
+     * label 只取 host，固化后会出现多个同名源 —— 列表里完全分不清。
+     * 重名时补上路径，还重名再加序号。
+     */
+    const taken = new Set(readSources().sources.map((s) => s.label));
+    if (taken.has(label)) {
+      try {
+        const u = new URL(derived.baseUrl);
+        label = `${u.host}${u.pathname.replace(/\/+$/, '')}`;
+      } catch {
+        /* 非标准 url：保持原样，走下面的序号兜底 */
+      }
+      if (taken.has(label)) {
+        let i = 2;
+        while (taken.has(`${label} (${i})`)) i++;
+        label = `${label} (${i})`;
+      }
+    }
     return upsertSourceUnlocked({
       baseUrl: derived.baseUrl,
       ...(derived.apiKey ? { apiKey: derived.apiKey } : {}),
-      /**
-       * 推导源无 Key 时 label 会带「（无 Key）」后缀（见 deriveSourceFromModel），
-       * 那是列表里的一次性提示。固化进源库后这个后缀会变成永久名字，
-       * 一旦后来补了 Key 就自相矛盾 —— 源库里本来就有 hasKey 状态，不需要名字承担。
-       */
-      label: derived.label.replace(/（无 Key）$/, ''),
+      label,
     });
   });
 }
@@ -530,6 +608,39 @@ export function setPreferredProtocol(id: string, protocol: WireProtocol | null):
   }
   if (protocol) s.preferredProtocol = protocol;
   else delete s.preferredProtocol;
+  writeSources(data);
+  return s;
+}
+
+/**
+ * 给某源追加协议标记（幂等：已存在的协议不重复追加）。
+ *
+ * 与 `setPreferredProtocol` 的区别：那个是**单一强制协议**（压过一切，
+ * 只能表达「这个源只说 chat」）；这里是**能力清单**，用于表达
+ * 「这个源同时支持 chat 与 anthropic」这种多协议供应商。
+ *
+ * 用途：接管推导源时，把从模型地址读出的确定结论写进源，
+ * 否则绑定后地址被规范化成 chat 端点、协议却是空的，
+ * 写入层会按「未知」透传，responses/anthropic 源就写错端点了。
+ */
+export function addProtocolMarks(
+  id: string,
+  protocols: WireProtocol[],
+  mark: MarkSource = 'declared',
+): Source {
+  const data = readSources();
+  const s = data.sources.find((x) => x.id === id);
+  if (!s) throw new ProfileError(`源不存在：${id}`);
+  if (!protocols.length) return s;
+
+  const cur = Array.isArray(s.protocolSupport) ? s.protocolSupport : [];
+  const at = new Date().toISOString();
+  const next = [...cur];
+  for (const p of protocols) {
+    if (next.some((m) => m.protocol === p)) continue;
+    next.push({ protocol: p, source: mark, at });
+  }
+  s.protocolSupport = next;
   writeSources(data);
   return s;
 }

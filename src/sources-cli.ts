@@ -14,7 +14,6 @@ import {
   listAllSources,
   upsertSource,
   removeSource,
-  promoteSource,
   setPreferredProtocol,
   sourceSummary,
   effectiveProtocols,
@@ -22,6 +21,7 @@ import {
   assertBaseUrlUsable,
 } from './sources/store.js';
 import { sniffAndPersist } from './sources/sniff.js';
+import { adoptDerivedSource, adoptAllDerived } from './sources/adopt.js';
 import { judgeAll, supportMatrix } from './sources/select.js';
 import { readRules, upsertRule, removeRule, isConversionImplemented } from './translate/rules.js';
 import { bindModelToSource, sourceUsage, derivedSourceUsage, findOrphanBindings } from './sources/bind.js';
@@ -112,24 +112,52 @@ export async function cmdSources(a: Args): Promise<number> {
     case 'rm':
     case 'remove': {
       const idOrLabel = a.positional[2];
-      if (!idOrLabel) throw new UsageError('用法：wb-switch sources rm <id|名称>');
+      if (!idOrLabel) throw new UsageError('用法：wb-switch sources rm <id|名称> [--with-models]');
       const target = resolve(a, idOrLabel);
-      // 推导源（anon-*）不在源库里，removeSource 会抛出带补救指引的错误
-      const r = removeSource(target.id);
-      ok(`已删除源「${r.removed.label}」`);
+      /**
+       * 推导源（anon-*）不在源库里，removeSource 会抛出带补救指引的错误。
+       * `--with-models`：连引用这个源的模型条目一起删（用户说「删掉这个上游」的真语义）。
+       */
+      const r = removeSource(target.id, { withModels: has(a, 'with-models') });
+      ok(`已删除源「${r.removed.label}」${r.deletedModels ? `，同时删除 ${r.deletedModels} 个模型条目` : ''}`);
       return ExitCode.OK;
     }
 
+    case 'adopt':
     case 'promote': {
-      // 推导源 → 实名源。推导源是模型配置的投影，不能删也不能标协议，
-      // 固化之后才能在源库里独立管理。
+      /**
+       * 接管推导源：固化 + 绑定模型。
+       *
+       * 只固化（老行为）是不够的 —— 模型没有 sourceId 时路由判定不读源，
+       * 标了协议也没人用；而且删掉源之后下次刷新推导源又冒出来。
+       */
+      if (has(a, 'all')) {
+        const r = adoptAllDerived();
+        if (!r.adopted.length && !r.failed.length) {
+          ok('没有需要接管的推导源。');
+          return ExitCode.OK;
+        }
+        ok(`已接管 ${r.adopted.length} 个源，绑定 ${r.bound} 个模型`);
+        for (const x of r.adopted) {
+          const proto = x.protocols.length ? x.protocols.join('/') : '未识别';
+          process.stdout.write(
+            `  ${c.bold(x.label)} ${c.gray(x.sourceId)}  绑定 ${x.bound} 个模型 · 协议 ${proto}\n`,
+          );
+        }
+        for (const f of r.failed) warn(`${f.id}：${f.reason}`);
+        return ExitCode.OK;
+      }
+
       const idOrLabel = a.positional[2];
-      if (!idOrLabel) throw new UsageError('用法：wb-switch sources promote <id|名称>');
+      if (!idOrLabel) throw new UsageError('用法：wb-switch sources adopt <id|名称> | sources adopt --all');
       const target = resolve(a, idOrLabel);
-      const src = promoteSource(target.id);
-      ok(`已固化为实名源「${src.label}」(${src.id})`);
-      process.stdout.write(`  ${c.gray('地址')} ${src.baseUrl}\n`);
-      process.stdout.write(`  ${c.gray('下一步')} 可执行 sources sniff ${src.id} 补协议，或用 sources protocol 手动指定\n`);
+      const r = adoptDerivedSource(target.id);
+      ok(`已接管「${r.label}」，绑定 ${r.bound} 个模型 (${r.sourceId})`);
+      process.stdout.write(`  ${c.gray('协议')} ${r.protocols.length ? r.protocols.join(' / ') : '未识别（按透传处理）'}\n`);
+      for (const p of r.profiles) {
+        process.stdout.write(`  ${c.gray(`${p.target}/${p.profile}`)}: ${p.modelIds.join(', ')}\n`);
+      }
+      process.stdout.write(`  ${c.gray('下一步')} sources protocol ${r.sourceId} <协议> 可手动指定协议\n`);
       return ExitCode.OK;
     }
 
@@ -252,7 +280,7 @@ export async function cmdSources(a: Args): Promise<number> {
 
     default:
       throw new UsageError(
-        `未知子命令：sources ${sub}。可用：list / add / rm / promote / sniff / protocol / matrix / use / usage`,
+        `未知子命令：sources ${sub}。可用：list / add / rm / adopt / sniff / protocol / matrix / use / usage`,
       );
   }
 }
