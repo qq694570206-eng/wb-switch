@@ -67,6 +67,36 @@ function mergeDir(from, to) {
 
 // ── 1. 构建 app 目录 ──
 step('构建界面与主进程');
+
+/**
+ * 保护根 package.json。
+ *
+ * electron-builder 的 `extraMetadata`（main → build/app/main.cjs、description）
+ * 会写进它自己的 app package.json，但打包链路里曾出现「根 package.json 被换成
+ * 那份精简版」的情况：scripts / devDependencies / keywords 全没了，而它正好
+ * 被 `git add -A` 一起提交（v2.7.0 打包时踩过）。仓库里那份文件一旦丢了
+ * scripts，clone 下来连 `npm run build` 都没有。
+ *
+ * 所以：打包前快照，退出时（无论成功失败）比对还原。
+ */
+const PKG_FILE = path.join(ROOT, 'package.json');
+const PKG_SNAPSHOT = (() => {
+  try { return fs.readFileSync(PKG_FILE, 'utf8'); } catch { return null; }
+})();
+const restorePkg = () => {
+  if (PKG_SNAPSHOT === null) return;
+  try {
+    const now = fs.readFileSync(PKG_FILE, 'utf8');
+    if (now === PKG_SNAPSHOT) return;
+    fs.writeFileSync(PKG_FILE, PKG_SNAPSHOT);
+    console.warn('  ! package.json 被构建过程改写，已还原（请检查 git status）');
+  } catch { /* ignore */ }
+};
+process.on('exit', restorePkg);
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { restorePkg(); process.exit(1); });
+}
+
 const gui = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'build-gui.mjs')], {
   cwd: ROOT,
   stdio: 'inherit',

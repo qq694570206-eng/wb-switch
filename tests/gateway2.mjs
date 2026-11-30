@@ -68,7 +68,10 @@ const upA = await makeUpstream((req, res, body) => {
   }
   const parsed = JSON.parse(body);
   res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, upstream: 'A', model: parsed.model }));
+  res.end(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: 'A' }, finish_reason: 'stop' }],
+    ok: true, upstream: 'A', model: parsed.model,
+  }));
 });
 
 // rate429：429 + Retry-After: 60（速率型）
@@ -107,7 +110,10 @@ const upSlow = await makeUpstream((req, res) => {
 const upB = await makeUpstream((req, res, body) => {
   const parsed = JSON.parse(body);
   res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, upstream: 'B', model: parsed.model }));
+  res.end(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: 'B' }, finish_reason: 'stop' }],
+    ok: true, upstream: 'B', model: parsed.model,
+  }));
 });
 
 const pA = upA.address().port, pB = upB.address().port;

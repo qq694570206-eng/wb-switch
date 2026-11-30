@@ -31,6 +31,7 @@ import { convertResponseChain, streamResponseChain } from './response-chain.js';
 import { chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
+import { judgeJsonBody, judgeSseBuffer, judgeResponseText } from './response-shape.js';
 import {
   now, sleep, type RuntimeConfig,
   DEFAULT_RATE_RETRIES, DEFAULT_RATE_MAX_WAIT_MS,
@@ -87,6 +88,13 @@ const HEARTBEAT_MS = Number(process.env.WB_GW_HEARTBEAT_MS) > 0
   : 5_000;
 /** 已收到响应头后的空闲保护（ms）：上游半死时断开，别让客户端无限等待 */
 const STREAM_IDLE_TIMEOUT_MS = 120_000;
+/**
+ * SSE 首事件体检的缓冲上限（字节）。
+ *
+ * 只攒到「第一个完整事件」就定案；攒到上限还没事件边界就放行 ——
+ * 宁可漏判，也不能因为看门狗让正常请求卡住。
+ */
+const SHAPE_PROBE_MAX = 8_192;
 /** 图片生成请求超时（ms）：U1.5 实测 ~100s，放宽到 5min 上限 */
 const IMAGES_TIMEOUT_MS = 5 * 60_000;
 /** 全链默认预算（ms） */
@@ -144,6 +152,17 @@ type FailureClass =
   | { kind: 'rate'; retryAfterMs?: number; detail: string }
   | { kind: 'quota'; detail: string }
   | { kind: 'auth'; detail: string }
+  /**
+   * 2xx，但内容不是模型响应（站点横幅 / 2xx 里带 error / 首个事件就是 [DONE]）。
+   *
+   * 单独成一类而不是塞进 client：这类失败**不是**「配置写错了模型名」，
+   * 而是「这个后端压根没回话」，必须换后端、并且要计入熔断与组级冷却
+   * （否则每次请求都会先撞它一次、白等一轮）。
+   *
+   * 也刻意不塞进 transient：重试同一个后端不会让横幅变成回答，
+   * 只会把预算烧在同一个坑里。
+   */
+  | { kind: 'invalid'; status: number; detail: string }
   | { kind: 'client'; status: number; detail: string };
 
 /** 这些错误码代表「地址当下就是不可用的」，重试不会改变结果 */
@@ -755,7 +774,19 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         } catch { /* 解析失败按非流式处理 */ }
       }
       let heartbeat: NodeJS.Timeout | null = null;
-      const flow: StreamFlow = { opened: false, stop() { /* 由 openStream 赋值 */ } };
+      const flow: StreamFlow = {
+        opened: false,
+        stop() { /* 由 openStream 赋值 */ },
+        resume() { /* 同上 */ },
+      };
+      const beat = (): void => {
+        if (heartbeat) return;
+        heartbeat = setInterval(() => {
+          try {
+            if (!res.writableEnded) res.write(': keep-alive\n\n');
+          } catch { /* 客户端已走 */ }
+        }, HEARTBEAT_MS);
+      };
       const openStream = (): void => {
         if (flow.opened || res.headersSent || res.writableEnded) return;
         flow.opened = true;
@@ -770,13 +801,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         } catch {
           return;
         }
-        heartbeat = setInterval(() => {
-          try {
-            if (!res.writableEnded) res.write(': keep-alive\n\n');
-          } catch { /* 客户端已走 */ }
-        }, HEARTBEAT_MS);
+        beat();
         flow.stop = () => {
           if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+        };
+        flow.resume = () => {
+          if (!flow.opened || res.writableEnded) return;
+          beat();
         };
       };
 
@@ -908,6 +939,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         // 状态键必须带 target：不同 target 的同名后端不能共用健康/冷却槽
         const bKey = backendStateKey(backend);
         const isLast = i === ordered.length - 1;
+
+        /**
+         * 换后端时把心跳接回来。
+         *
+         * 上一个后端一旦吐了真实数据就会 stop() 停心跳（避免注释行插进半行
+         * JSON 中间）；如果那一包被判成「不是模型响应」，请求转给下一个后端，
+         * 期间客户端一个字节都收不到 —— 又是「用户已取消」。
+         */
+        flow.resume();
 
         /**
          * ── 逐后端协议判定 ──
@@ -1182,6 +1222,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
     interface StreamFlow {
       opened: boolean;
       stop: () => void;
+      /**
+       * 重新开始心跳。换后端时必须调用：真实数据一到就 stop() 停心跳，
+       * 但若那一包被判定为「不是模型响应」，请求会转给下一个后端 ——
+       * 这段时间客户端一个字节都收不到，会再次掉进「用户已取消」。
+       */
+      resume: () => void;
     }
 
     interface ImagesContext {
@@ -1243,6 +1289,21 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       } else if (upstreamProtocol && upstreamProtocol !== 'chat') {
         // 非 chat 上游：把 /chat/completions 换成该协议的真实端点
         target = new URL(deriveProtocolUrl(backend.url, upstreamProtocol));
+      } else if (!upstreamProtocol || upstreamProtocol === 'chat') {
+        /**
+         * 裸域名补齐 chat 端点。
+         *
+         * 真实踩坑：源里 url 只填了 `https://api-inference.modelscope.cn`，
+         * 于是 chat 请求 POST 到了站点根路径，对方回 **200 + 一段欢迎语**。
+         * 状态码是 200，但内容根本不是回答（客户端显示「Model returned no
+         * valid response」，界面显示「用户已取消」）。
+         *
+         * 只在「没有路径」时补：/v1、/openai/v1 这类自定义前缀原样保留，
+         * 用户填的完整端点更是一个字都不碰。
+         */
+        if (target.pathname === '' || target.pathname === '/') {
+          target = new URL(`${target.origin}/chat/completions`);
+        }
       }
       const backendLabel = `${backend.profile}/${backend.model}`;
       // 日志用可读 label；状态键带 target（见 backendStateKey 注释）
@@ -1336,6 +1397,24 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             upstreamRes.on('close', () => upstreamReq.setTimeout(0));
             const status = upstreamRes.statusCode ?? 502;
             const retryAfter = parseRetryAfter(upstreamRes.headers['retry-after']);
+
+            /**
+             * 2xx 但内容不是模型响应 → 当作这个后端失败，交回主循环换下一个。
+             *
+             * 关键前提：**还没往客户端写过真实数据**（最多只有 `: keep-alive`
+             * 注释行，客户端会忽略）。所以这里可以安全地不写、直接递归换后端；
+             * 一旦写了第一字节，就只能硬着头皮把垃圾交给客户端。
+             */
+            const rejectInvalid = (why: string, seenBytes: number): void => {
+              streamFlow?.stop();
+              try { upstreamRes.destroy(); } catch { /* ignore */ }
+              writeLog({
+                ts: now(), rid, alias, backend: backendLabel, status,
+                ms: Date.now() - started, bytes: seenBytes, attempt,
+                failed: `invalid-response: ${why}`,
+              });
+              finish({ outcome: 'retry', failure: { kind: 'invalid', status, detail: why } });
+            };
 
             // 先「偷看」错误体再决定消费方式：
             //   失败（非 2xx）→ 缓存整个 body 后分类处理
@@ -1474,6 +1553,10 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               upstreamRes.on('data', (c: Buffer) => chunks.push(c));
               upstreamRes.on('end', () => {
                 const raw = Buffer.concat(chunks).toString('utf8');
+                // 转换前先确认上游真的回了话：横幅会被转成一堆空事件，
+                // 客户端看到的是「通了但回复是空的」，比报错更难查
+                const shape = judgeResponseText(raw);
+                if (!shape.ok) { rejectInvalid(shape.why, Buffer.byteLength(raw)); return; }
                 try {
                   if (clientEnvelope.stream) {
                     // chat SSE chunk → anthropic SSE 事件
@@ -1526,6 +1609,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               upstreamRes.on('data', (c: Buffer) => chunks.push(c));
               upstreamRes.on('end', () => {
                 const raw = Buffer.concat(chunks).toString('utf8');
+                const shape = judgeResponseText(raw);
+                if (!shape.ok) { rejectInvalid(shape.why, Buffer.byteLength(raw)); return; }
                 if (process.env.WB_GW_DEBUG) {
                   // eslint-disable-next-line no-console
                   console.error(
@@ -1743,44 +1828,110 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               if (key === 'content-length' && (upstreamRes.headers['transfer-encoding'] || echoJson || wrapJsonAsSse)) continue;
               outHeaders[key] = v as string | string[];
             }
-            if (!streamOpened) {
+            // 状态码/响应头**延迟到第一字节真正要写出去时**再发。
+            // 不能提前发：2xx 也可能是横幅，那时 headers 已经出门，换后端就只能
+            // 在 200 里塞别的东西（客户端看到的是「200 + 一段错误 JSON」）。
+            let headersFlushed = streamOpened;
+            const flushHeaders = (): void => {
+              if (headersFlushed) return;
+              headersFlushed = true;
               try {
                 // 名字被改写过时留一条诊断头：客户端只看到 alias，真实后端在这里/日志里
                 if (echoAlias) res.setHeader('x-wb-gateway', `rid=${rid},backend=${backendLabel},alias=${alias}`);
                 res.writeHead(status, outHeaders);
               } catch { /* ignore */ }
-            }
+            };
 
             let bytes = 0;
             let streamFailed = false;
+            /** 已被判成「不是模型响应」：后续的 end/error/close 都不能再写客户端 */
+            let rejected = false;
             const sse = echoSse ? new SseModelRewriter(echoAlias!) : null;
             const decoder = sse ? new StringDecoder('utf8') : null;
             const jsonChunks: Buffer[] = [];
-            const buffering = echoJson || wrapJsonAsSse;
+            /**
+             * JSON 整包必须缓冲：既为了改写 model，也为在写给客户端之前
+             * 判断「这到底是不是一个回答」—— 有些源对任何请求都回
+             * 200 + 一段站点说明（见 response-shape.ts 的注释）。
+             */
+            const buffering = echoJson || wrapJsonAsSse || isJson;
+
+            const writeOut = (buf: Buffer): void => {
+              try {
+                const out = sse ? sse.push(decoder!.write(buf)) : buf;
+                if (out.length) {
+                  flushHeaders();
+                  if (!res.write(out)) upstreamRes.pause(); // 背压
+                }
+              } catch { upstreamRes.pause(); }
+            };
+
+            /**
+             * SSE 首事件体检：先攒、看清楚了再放行。
+             *
+             * 为什么不能边收边写：横幅一旦作为第一条 `data:` 发出去，客户端
+             * 就已经把它当成回答开始渲染了，再换后端也只能追加在后面 ——
+             * 表现为「回答里混进一段欢迎语」或者「没有有效响应」。
+             */
+            const probe: Buffer[] = [];
+            let probed = !isSse;
+
             upstreamRes.on('data', (chunk: Buffer) => {
               bytes += chunk.length;
-              // 需要整包才能改写/包装（否则 JSON 会被切成半截写出去）
+              // 需要整包才能改写/包装/体检（否则 JSON 会被切成半截写出去）
               if (buffering) { jsonChunks.push(chunk); return; }
-              try {
-                const out = sse ? sse.push(decoder!.write(chunk)) : chunk;
-                if (out.length && !res.write(out)) upstreamRes.pause(); // 背压
-              } catch { upstreamRes.pause(); }
+              if (!probed) {
+                probe.push(chunk);
+                const v = judgeSseBuffer(Buffer.concat(probe).toString('utf8'), SHAPE_PROBE_MAX);
+                if (v.state === 'wait') return;
+                if (v.state === 'bad') {
+                  rejected = true;
+                  rejectInvalid(v.why ?? '首事件不是模型响应', bytes);
+                  return;
+                }
+                probed = true;
+                for (const b of probe) writeOut(b);
+                probe.length = 0;
+                return;
+              }
+              writeOut(chunk);
             });
             res.on('drain', () => upstreamRes.resume());
             upstreamRes.on('end', () => {
+              if (rejected) return;
               try {
                 if (buffering) {
                   const raw = Buffer.concat(jsonChunks).toString('utf8');
+                  const v = judgeJsonBody(raw);
+                  if (!v.ok) {
+                    rejected = true;
+                    rejectInvalid(v.why, bytes);
+                    return;
+                  }
                   const body = echoAlias ? rewriteJsonModel(raw, echoAlias) : raw;
+                  flushHeaders();
                   if (wrapJsonAsSse) res.write(`data: ${body}\n\ndata: [DONE]\n\n`);
                   else res.write(body);
                   res.end();
                 } else {
+                  // 一个完整事件都没等到就结束了：把攒下的原样放出去，别丢数据
+                  if (!probed) {
+                    const text = Buffer.concat(probe).toString('utf8');
+                    if (!text.trim()) {
+                      rejected = true;
+                      rejectInvalid('空响应流', bytes);
+                      return;
+                    }
+                    for (const b of probe) writeOut(b);
+                    probe.length = 0;
+                    probed = true;
+                  }
                   if (sse) {
                     // 冲掉被 TCP 切断的末尾半行 + 解码器残留的多字节字符
                     const tail = sse.flush() + decoder!.end();
-                    if (tail) res.write(tail);
+                    if (tail) { flushHeaders(); res.write(tail); }
                   }
+                  flushHeaders();
                   res.end();
                 }
               } catch { /* ignore */ }
@@ -1789,6 +1940,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               finish({ outcome: 'ok' });
             });
             upstreamRes.on('error', err => {
+              if (rejected) return;
               streamFailed = true;
               // 流已开始：不可重放。SSE 补发显式 error 事件后断流
               try {
@@ -2143,6 +2295,8 @@ function parseRetryAfter(v: string | string[] | undefined): number | undefined {
 function recordFailureToHealth(ht: BackendHealthTable, key: string, fc: FailureClass): void {
   switch (fc.kind) {
     case 'transient': ht.recordFail(key, 'transient', fc.detail); break;
+    // 2xx 却回了横幅：和「连不上」等价地不可用，同样参与熔断/冷却
+    case 'invalid': ht.recordFail(key, 'transient', fc.detail); break;
     // 不可达同样是「这个后端现在不能用」，按传输类故障记账（参与熔断/冷却）
     case 'unreachable': ht.recordFail(key, 'transient', fc.detail); break;
     case 'rate': ht.recordFail(key, 'rate', fc.detail, fc.retryAfterMs); break;

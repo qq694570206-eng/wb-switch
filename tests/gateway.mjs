@@ -37,7 +37,10 @@ const upA = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body);
     res.writeHead(200, { 'content-type': 'application/json' });
+    // 必须是**像样的** chat 响应：网关会拒收 2xx 但不是模型响应的内容
+    // （例如站点横幅），这里带上 choices，同时保留断言用的标记字段。
     res.end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'A' }, finish_reason: 'stop' }],
       ok: true,
       upstream: 'A',
       model: parsed.model,
@@ -52,7 +55,10 @@ const upB = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body);
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, upstream: 'B', model: parsed.model }));
+    res.end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'B' }, finish_reason: 'stop' }],
+      ok: true, upstream: 'B', model: parsed.model,
+    }));
   });
 });
 

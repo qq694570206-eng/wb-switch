@@ -54,7 +54,10 @@ const upA = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body);
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, upstream: 'A', model: parsed.model }));
+    res.end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'A' }, finish_reason: 'stop' }],
+      ok: true, upstream: 'A', model: parsed.model,
+    }));
   });
 });
 const upB = http.createServer((req, res) => {
@@ -63,7 +66,10 @@ const upB = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body);
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, upstream: 'B', model: parsed.model }));
+    res.end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'B' }, finish_reason: 'stop' }],
+      ok: true, upstream: 'B', model: parsed.model,
+    }));
   });
 });
 // dead：一直 500（触发重试与转移）
