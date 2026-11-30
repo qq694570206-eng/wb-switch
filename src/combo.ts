@@ -13,7 +13,8 @@
  */
 
 import { ConfigError, ProfileError, UsageError } from './errors.js';
-import type { ComboMember, ModelEntry, Profile } from './types.js';
+import type { ComboMember, ComboMemberBackend, ModelEntry, Profile } from './types.js';
+import { normalizeProtocols } from './sources/model-protocols.js';
 import { loadProfile, listProfileNames, profileExists, saveProfile, validateProfileName } from './profiles.js';
 import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes, validateAlias } from './gateway/routes.js';
 import { gatewayEntry } from './gateway/link.js';
@@ -75,9 +76,13 @@ export function validateMembers(root: string, members: ComboMember[]): ComboMemb
     if (!Array.isArray(m.sources) || m.sources.length === 0) {
       throw new UsageError(`成员 ${alias} 至少需要一个来源（profile + model）。`);
     }
-    const sources: { profile: string; model: string }[] = [];
+    const sources: ComboMemberBackend[] = [];
     for (const s of m.sources) {
-      sources.push({ profile: s.profile, model: s.model });
+      // 协议强覆盖：归一化后再存（去重 + 过滤非法值）。
+      // 空清单等同于「没声明」，必须落成「字段不出现」而不是 []：
+      // 网关侧 [] 会被当成「已标记但不支持任何协议」，导致该后端全 blocked。
+      const protocols = normalizeProtocols(s.protocols);
+      sources.push({ profile: s.profile, model: s.model, ...(protocols ? { protocols } : {}) });
     }
     out.push({ alias, sources });
   }

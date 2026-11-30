@@ -19,6 +19,7 @@ import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '
 import { ConfigError, ProfileError } from '../errors.js';
 import type { ModelEntry } from '../types.js';
 import type { CredentialsFile, MarkSource, Source, SourcesFile, WireProtocol } from './types.js';
+import { normalizeProtocols } from './model-protocols.js';
 
 // ─────────────────────────── 落盘 ───────────────────────────
 
@@ -103,6 +104,25 @@ function normalizeSource(s: Source): Source {
           ],
         }
       : {}),
+    /**
+     * 模型级协议声明：同样必须进白名单。
+     *
+     * 这里的过滤不是「顺手清洗」而是**语义必需**：`decide()` 把「非空清单」
+     * 当作「已标记」，把「没有清单」当作「未知 → 直试」。若把非法的空值
+     * 写成 `{ m: [] }`，该模型会被判成「什么协议都不支持」→ 全 blocked，
+     * 表现为「模型突然全挂」。所以逐项归一化，空的一律不落盘。
+     */
+    ...(() => {
+      const map = s.modelProtocols;
+      if (!map || typeof map !== 'object') return {};
+      const out: Record<string, WireProtocol[]> = {};
+      for (const [model, list] of Object.entries(map)) {
+        const key = String(model).trim();
+        const norm = normalizeProtocols(list);
+        if (key && norm) out[key] = norm;
+      }
+      return Object.keys(out).length ? { modelProtocols: out } : {};
+    })(),
   };
 }
 
@@ -613,7 +633,43 @@ export function setPreferredProtocol(id: string, protocol: WireProtocol | null):
 }
 
 /**
- * 给某源追加协议标记（幂等：已存在的协议不重复追加）。
+ * 设置某个源里**某个模型**支持的协议（v2.6）。
+ *
+ * 为什么必须到模型粒度：同一供应商内部协议并不统一——SenseNova 的
+ * SenseChat 只说 chat，推理模型只说 responses。源级清单只能表达
+ * 「这个接入点会说什么」，表达不了「哪个模型说什么」，于是网关只能按
+ * 客户端协议直试，猜错就是 404。
+ *
+ * `protocols` 传空（null / 空数组 / 全是非法值）= 删除该模型的声明，
+ * 回到源级兜底。**不能存成空数组**：网关会把 [] 当作「已标记但不支持任何协议」
+ * 从而整条 blocked。
+ */
+export function setModelProtocols(id: string, model: string, protocols: unknown): Source {
+  const data = readSources();
+  const s = data.sources.find((x) => x.id === id);
+  if (!s) {
+    const derived = derivedSourceById(id);
+    if (derived) {
+      throw new ProfileError(
+        `「${derived.label}」是从模型配置推导出的源，无法保存模型协议。`,
+        '推导源没有落盘记录。点「接管」把它转为实名源后即可标记。',
+      );
+    }
+    throw new ProfileError(`源不存在：${id}`);
+  }
+  const mid = String(model ?? '').trim();
+  if (!mid) throw new ProfileError('模型 id 不能为空。');
+  const list = normalizeProtocols(protocols);
+  const map = { ...(s.modelProtocols ?? {}) };
+  if (list) map[mid] = list;
+  else delete map[mid];
+  if (Object.keys(map).length) s.modelProtocols = map;
+  else delete s.modelProtocols;
+  writeSources(data);
+  return s;
+}
+
+/**
  *
  * 与 `setPreferredProtocol` 的区别：那个是**单一强制协议**（压过一切，
  * 只能表达「这个源只说 chat」）；这里是**能力清单**，用于表达

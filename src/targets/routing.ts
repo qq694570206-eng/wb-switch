@@ -28,6 +28,7 @@ import type { WireProtocol } from '../sources/types.js';
 import type { TranslateRule } from '../translate/rules.js';
 import { needsGatewayFor } from '../translate/gateway-need.js';
 import { effectiveProtocols, findSource } from '../sources/store.js';
+import { modelProtocolsOf } from '../sources/model-protocols.js';
 import { deriveSourceFromModel } from '../sources/store.js';
 import { inferProtocolFromUrl } from '../sources/protocol-infer.js';
 
@@ -89,6 +90,21 @@ const VALID_WIRE_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 
  * 「还有哪些模型没声明」，若把 URL 推断也算进来，它就永远无事可做。
  */
 function declaredProtocolsOf(model: ModelEntry): WireProtocol[] {
+  const sid = typeof model.sourceId === 'string' ? model.sourceId.trim() : '';
+  const named = sid ? findSource(sid) : undefined;
+
+  // 0) 源层的**模型级**声明（v2.6 权威）
+  //
+  // 必须在 wireProtocol 之前：同一个供应商内部协议并不统一（有的模型只会 chat、
+  // 有的只会 responses），模型级声明比模型条目上的单值声明更精确——后者是写给
+  // 某个 target 的、会随 target 漂移，前者跨 target 共享。
+  //
+  // 顺序必须与网关 resolveBackends 的优先级一致（模型级 > wireProtocol > 源级），
+  // 否则会出现「写入层判直连、网关判转换」的分裂：用户看到切换成功，
+  // 发消息才发现请求打到了错的端点。
+  const fromSource = modelProtocolsOf(named, String(model.id ?? ''));
+  if (fromSource) return fromSource;
+
   // 1) 模型级显式声明（'auto' 与缺省同义：等于没声明）
   const declared = typeof model.wireProtocol === 'string' ? model.wireProtocol : '';
   if (declared && declared !== 'auto' && VALID_WIRE_PROTOCOLS.includes(declared as WireProtocol)) {
@@ -96,11 +112,7 @@ function declaredProtocolsOf(model: ModelEntry): WireProtocol[] {
   }
 
   // 2) 源级声明
-  const sid = typeof model.sourceId === 'string' ? model.sourceId.trim() : '';
-  if (sid) {
-    const s = findSource(sid);
-    if (s) return effectiveProtocols(s);
-  }
+  if (named) return effectiveProtocols(named);
   // 旧数据：没有 sourceId，按 url+key 推导匿名源，再取它的协议标记
   const derived = deriveSourceFromModel(model);
   if (!derived) return [];

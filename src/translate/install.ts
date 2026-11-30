@@ -154,6 +154,22 @@ class AnthropicToChatStreamAdapter implements StreamTranslator {
 // ─────────────────────── 注册 ───────────────────────
 
 /** 幂等注册（重复调用不会重复添加） */
+/**
+ * 注册表的方向约定（所有条目必须一致，否则回程会转出空对象且不报错）：
+ *
+ *   `from` = 客户端（请求的起点）
+ *   `to`   = 上游（请求的终点）
+ *   convertRequest  : from → to
+ *   convertResponse : to → from
+ *   createStreamer  : 把 to 的 SSE 增量转成 from 的 SSE 文本
+ *
+ * 编排侧（server.convertRequestOnce）按 `hops[i] → hops[i+1]` 逐跳调 convertRequest，
+ * 所以 from/to 天然是「客户端侧 / 上游侧」，回程必须取反方向。
+ *
+ * 历史上 anthropic 这两条的 convertResponse/streamer 是**互换了方向**的
+ * （请求方向对、回程方向反）。在 chat 客户端也参与协议协商之前没人消费回程，
+ * 所以一直没暴露；v2.6 放开后会直接转出格式不对的响应体，故在此修正。
+ */
 export function installBuiltinTranslators(): void {
   registerTranslator({
     from: 'responses',
@@ -218,8 +234,9 @@ export function installBuiltinTranslators(): void {
       const r = anthropicRequestToChat(body, model);
       return { payload: r.payload, stream: r.stream };
     },
-    convertResponse: (body, model) => anthropicResponseToChat(body, model),
-    createStreamer: () => new AnthropicToChatStreamAdapter(),
+    // 客户端 anthropic / 上游 chat：回程是 chat → anthropic
+    convertResponse: (body, model) => chatToAnthropicResponse(body, model),
+    createStreamer: () => new ChatToAnthropicStreamAdapter(''),
     note: 'Claude 客户端打到 chat 源',
   });
 
@@ -230,8 +247,9 @@ export function installBuiltinTranslators(): void {
       const r = chatToAnthropic(body);
       return { payload: r.payload, stream: r.stream, headers: r.headers };
     },
-    convertResponse: (body, model) => chatToAnthropicResponse(body, model),
-    createStreamer: () => new ChatToAnthropicStreamAdapter(''),
+    // 客户端 chat / 上游 anthropic：回程是 anthropic → chat
+    convertResponse: (body, model) => anthropicResponseToChat(body, model),
+    createStreamer: () => new AnthropicToChatStreamAdapter(),
     note: 'chat 客户端打到 Anthropic 源',
   });
 }

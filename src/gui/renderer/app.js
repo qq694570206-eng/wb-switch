@@ -2749,6 +2749,7 @@
             <button class="btn btn-quiet btn-sm" data-act="sniff">嗅探</button>
             <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
             <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
+            <button class="btn btn-quiet btn-sm" data-act="models" title="同一个源里各模型可能说不同协议：在这里逐个模型指定">模型协议</button>
             <button class="btn btn-quiet btn-sm" data-act="usage" title="哪些模型在用这个源">引用</button>
             ${
               // 推导源不在源库里（由模型配置现场反推），「删除」对它永远失败 ——
@@ -2774,6 +2775,7 @@
           if (act === 'sniff') void doSniffSource(src);
           else if (act === 'edit') openSourceEditModal(src);
           else if (act === 'protocol') openProtocolModal(src);
+          else if (act === 'models') void openModelProtocolsModal(src);
           else if (act === 'usage') void openSourceUsage(src);
           else if (act === 'promote') void doAdoptSource(src);
           else if (act === 'remove') void doRemoveSource(src);
@@ -3095,6 +3097,111 @@
           },
         },
       ],
+    });
+  }
+
+  /**
+   * 「模型协议」弹窗：同一源里各模型可能说不同协议。
+   *
+   * 为什么必须到模型粒度：公共 API 源（如 SenseNova）内部协议并不统一，
+   * 有的模型只会 chat、有的只会 responses。源级只能标「这个接入点会说什么」，
+   * 标粗了就会让网关把请求打到错的端点（404）；标细了又表达不了差异。
+   *
+   * 交互：每行 4 个协议 chip 可多选，选「自动」= 清除声明、回落源级。
+   */
+  async function openModelProtocolsModal(src) {
+    await guarded(async () => {
+      const d = await call(api.sourceModels(src.id));
+      const PROTO = ['chat', 'responses', 'anthropic', 'gemini'];
+      const fallback = (d.sourceProtocols || []).join(' / ');
+
+      if (!d.models.length) {
+        openModal({
+          title: `「${src.label}」的模型协议`,
+          body: `<p class="hint-text">这个源下还没有绑定任何模型，所以没有可单独设协议的模型。</p>
+            <p class="hint-text">模型的协议默认跟随源（当前源级：${esc(fallback || '未标记')}）。等模型绑定到这个源之后，再回来就能逐个模型指定。</p>`,
+          footer: [{ label: '知道了', className: 'btn btn-primary', onClick: () => closeModal() }],
+        });
+        return;
+      }
+
+      const rows = d.models
+        .map((m, i) => {
+          const picked = m.declared || [];
+          const chips = [`<button class="proto-chip ${picked.length ? '' : 'is-on'}" data-p="auto">自动</button>`]
+            .concat(
+              PROTO.map(
+                (p) => `<button class="proto-chip ${picked.includes(p) ? 'is-on' : ''}" data-p="${p}">${p}</button>`,
+              ),
+            )
+            .join('');
+          return `<div class="mp-row" data-idx="${i}" data-orig="${esc(picked.join(','))}">
+            <div class="mp-name">
+              <span class="mono">${esc(m.modelId)}</span>
+              <span class="dim">${esc(m.profile)}</span>
+              ${m.image ? '<span class="tag tag-quiet">图片</span>' : ''}
+            </div>
+            <div class="mp-chips" data-picked="${esc(picked.join(','))}">${chips}</div>
+          </div>`;
+        })
+        .join('');
+
+      openModal({
+        title: `「${src.label}」的模型协议`,
+        body: `<p class="hint-text">声明<b>这个模型实际上游说什么协议</b>。工具侧协议是固定的（WorkBuddy=chat、Codex=responses），
+            两边不一致时网关会自动转换；转不了会在切换/请求时明确报错，不会静默打错端点。</p>
+          <p class="hint-text">留「自动」= 跟随源级（当前：${esc(fallback || '未标记，按客户端协议直试')}）。</p>
+          <div class="mp-list">${rows}</div>`,
+        footer: [
+          { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
+          {
+            label: '保存',
+            className: 'btn btn-primary',
+            onClick: () => {
+              void guarded(async () => {
+                const changed = [];
+                document.querySelectorAll('.mp-row').forEach((row) => {
+                  const idx = Number(row.dataset.idx);
+                  const orig = row.dataset.orig || '';
+                  const now = row.querySelector('.mp-chips').dataset.picked || '';
+                  if (orig !== now) changed.push({ m: d.models[idx], protocols: now ? now.split(',') : [] });
+                });
+                if (!changed.length) {
+                  toast('info', '没有改动');
+                  closeModal();
+                  return;
+                }
+                for (const c of changed) {
+                  await call(api.modelProtocols(d.sourceId, c.m.modelId, c.protocols));
+                }
+                toast('ok', `已更新 ${changed.length} 个模型的协议`, changed.map((c) => `${c.m.modelId}：${c.protocols.join('/') || '自动'}`).join('\n'));
+                closeModal();
+                await loadSources();
+              });
+            },
+          },
+        ],
+      });
+
+      // chip 交互：单选「自动」清空；协议可多选（顺序即点击顺序 = 偏好序）
+      document.querySelectorAll('.mp-row .mp-chips').forEach((box) => {
+        box.querySelectorAll('.proto-chip').forEach((chip) => {
+          chip.onclick = () => {
+            const p = chip.dataset.p;
+            const cur = box.dataset.picked ? box.dataset.picked.split(',') : [];
+            let next;
+            if (p === 'auto') next = [];
+            else if (cur.includes(p)) next = cur.filter((x) => x !== p);
+            else next = cur.concat([p]);
+            box.dataset.picked = next.join(',');
+            box.querySelectorAll('.proto-chip').forEach((c) => {
+              const cp = c.dataset.p;
+              const on = cp === 'auto' ? next.length === 0 : next.includes(cp);
+              c.classList.toggle('is-on', on);
+            });
+          };
+        });
+      });
     });
   }
 
@@ -3929,7 +4036,10 @@
                   ? `<button class="chain-btn chain-up" data-idx="${si}" title="上移（更优先）"${si === 0 ? ' disabled' : ''}>↑</button>` +
                     `<button class="chain-btn chain-rm" data-idx="${si}" title="移除该后端">✕</button>`
                   : '';
-                return `<span class="chain-hop${si === 0 ? ' is-primary' : ''}">${si > 0 ? '<span class="chain-arrow">→</span>' : ''}<span class="chain-name" title="${esc(s.profile)}/${esc(s.model)}">${esc(s.profile)}/${esc(s.model)}</span>${tools}</span>`;
+                const protoTag = s.protocols?.length
+                  ? `<span class="chain-proto" title="该后端钉死了协议：${esc(s.protocols.join(' / '))}（不跟随源设置）">${esc(s.protocols.join('/'))}</span>`
+                  : '';
+                return `<span class="chain-hop${si === 0 ? ' is-primary' : ''}">${si > 0 ? '<span class="chain-arrow">→</span>' : ''}<span class="chain-name" title="${esc(s.profile)}/${esc(s.model)}">${esc(s.profile)}/${esc(s.model)}</span>${protoTag}${tools}</span>`;
               })
               .join('');
             return `
@@ -4079,7 +4189,13 @@
                 return;
               }
               const r = rows[0];
-              await call(api.comboBackendAdd(comboName, alias, { profile: r.profile, model: r.model }));
+              await call(
+                api.comboBackendAdd(comboName, alias, {
+                  profile: r.profile,
+                  model: r.model,
+                  ...(r.sources?.[0]?.protocols?.length ? { protocols: r.sources[0].protocols } : {}),
+                }),
+              );
               toast('ok', '备用后端已追加', `${r.profile}/${r.model} · 现有 ${used.length + 1} 个后端`);
               closeModal();
               await loadCombos();
@@ -4097,7 +4213,7 @@
     wireMemberRow(row, null, comboName);
   }
 
-  /** 成员行：别名 + 源下拉 + 模型下拉（模型随源联动） */
+  /** 成员行：别名 + 源下拉 + 模型下拉（模型随源联动） + 协议（可选强覆盖） */
   function memberRowHtml(profileNames, idx) {
     const dl = `mr-models-${++modelListSeq}`;    return `
     <div class="member-row" data-idx="${idx}">
@@ -4107,8 +4223,89 @@
       </select>
       <input class="input input-sm mr-model" list="${dl}" placeholder="模型 id（可输入过滤）" spellcheck="false" autocomplete="off">
       <datalist id="${dl}"></datalist>
+      ${protoControlHtml([])}
       <button class="icon-btn mr-del" title="移除该行">✕</button>
     </div>`;
+  }
+
+  /** 成员行可覆盖的协议（与源页模型协议同一套枚举） */
+  const MEMBER_PROTOCOLS = ['chat', 'responses', 'anthropic', 'gemini'];
+
+  function protoText(list) {
+    return list && list.length ? list.join(' / ') : '自动';
+  }
+
+  /**
+   * 成员行里的「协议」控件：一个按钮 + 展开的多选 chip 面板。
+   *
+   * 为什么不给四个协议各占一列：成员行已经很挤（别名/源/模型/删除），
+   * 再摊 4 个控件会把模型输入框压到十几像素宽。收起态只显示结论
+   * （「自动」或「chat / responses」），点开才展开多选。
+   *
+   * 语义：留空 = 逐层回落（源 modelProtocols → 模型 wireProtocol → 源级标记 → URL 证据）。
+   * 只有需要「在这个组里把它钉死」时才选。
+   */
+  function protoControlHtml(picked) {
+    const list = Array.isArray(picked) ? picked.filter((p) => MEMBER_PROTOCOLS.includes(p)) : [];
+    const chips = [`<button class="proto-chip ${list.length ? '' : 'is-on'}" data-p="auto" type="button">自动</button>`]
+      .concat(
+        MEMBER_PROTOCOLS.map(
+          (p) => `<button class="proto-chip ${list.includes(p) ? 'is-on' : ''}" data-p="${p}" type="button">${p}</button>`,
+        ),
+      )
+      .join('');
+    return `<button class="input input-sm mr-proto" type="button" data-picked="${esc(list.join(','))}"
+        title="这个后端实际上游支持哪些协议。留「自动」= 按源设置逐层回落；工具侧协议固定（WorkBuddy=chat、Codex=responses），不一致时网关自动转换">协议：${esc(protoText(list))}</button>
+      <div class="mr-proto-panel" hidden>
+        <span class="dim">该后端实际上游支持的协议（可多选，顺序即偏好）：</span>
+        ${chips}
+        <span class="dim">标错会让请求打到错端点</span>
+      </div>`;
+  }
+
+  /** 把 data-picked 同步到按钮文案与 chip 选中态 */
+  function syncProtoUi(row) {
+    const btn = row.querySelector('.mr-proto');
+    const panel = row.querySelector('.mr-proto-panel');
+    if (!btn || !panel) return;
+    const list = btn.dataset.picked ? btn.dataset.picked.split(',').filter(Boolean) : [];
+    btn.textContent = `协议：${protoText(list)}`;
+    btn.classList.toggle('is-auto', list.length === 0);
+    panel.querySelectorAll('.proto-chip').forEach((c) => {
+      const p = c.dataset.p;
+      c.classList.toggle('is-on', p === 'auto' ? list.length === 0 : list.includes(p));
+    });
+  }
+
+  /** 读一行的协议覆盖（空数组 = 未声明） */
+  function pickedProtocolsOf(row) {
+    const btn = row.querySelector('.mr-proto');
+    if (!btn || !btn.dataset.picked) return [];
+    return btn.dataset.picked.split(',').filter((p) => MEMBER_PROTOCOLS.includes(p));
+  }
+
+  function wireProtoControl(row) {
+    const btn = row.querySelector('.mr-proto');
+    const panel = row.querySelector('.mr-proto-panel');
+    if (!btn || !panel) return;
+    syncProtoUi(row);
+    btn.onclick = (e) => {
+      e.preventDefault();
+      panel.hidden = !panel.hidden;
+    };
+    panel.querySelectorAll('.proto-chip').forEach((chip) => {
+      chip.onclick = (e) => {
+        e.preventDefault();
+        const p = chip.dataset.p;
+        const cur = btn.dataset.picked ? btn.dataset.picked.split(',').filter(Boolean) : [];
+        let next;
+        if (p === 'auto') next = [];
+        else if (cur.includes(p)) next = cur.filter((x) => x !== p);
+        else next = cur.concat([p]);
+        btn.dataset.picked = next.join(',');
+        syncProtoUi(row);
+      };
+    });
   }
 
   /**
@@ -4169,6 +4366,7 @@
       });
     }
     if (!opts.skipLoad) void fillModelSelect(row);
+    wireProtoControl(row);
   }
 
   function collectMemberRows(container) {
@@ -4186,7 +4384,15 @@
       } catch {
         rest = [];
       }
-      out.push({ alias, profile, model, sources: [{ profile, model }, ...rest] });
+      out.push({
+        alias,
+        profile,
+        model,
+        sources: [
+          { profile, model, ...(pickedProtocolsOf(row).length ? { protocols: pickedProtocolsOf(row) } : {}) },
+          ...rest,
+        ],
+      });
     }
     return out;
   }
@@ -4373,6 +4579,7 @@
           </select>
           <input class="input input-sm mr-model" value="${esc(first.model || '')}" list="${dl}" placeholder="模型 id（可输入过滤）" spellcheck="false" autocomplete="off">
           <datalist id="${dl}"></datalist>
+          ${protoControlHtml(first.protocols)}
           <button class="icon-btn mr-del" title="移除该行">✕</button>
           ${rest.length ? `<div class="mr-rest dim">后续后端保持不动：<span class="mono">${esc(rest.map((s) => `${s.profile}/${s.model}`).join(' → '))}</span>（在卡片上用 ↑ 调顺序）</div>` : ''}
         </div>`;
@@ -4421,6 +4628,7 @@
         void fillModelSelect(row);
       };
       row.querySelector('.mr-del').onclick = () => row.remove();
+      wireProtoControl(row);
       void fillModelSelect(row);
     });
     $('#comboAddRow').onclick = () => {

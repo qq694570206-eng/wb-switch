@@ -207,7 +207,10 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
         `无法切换到 ${target.name}：\n\n` +
           `${plan.blockedModelIds.length} 个模型的协议不匹配且没有可用的转换路径：\n` +
           `${detail}\n\n` +
-          `网关没有对应的内置协议转换能力，把这些模型从源「${profile.name}」中移除（或换一个支持该协议的源）后再切换。`,
+          `网关没有对应的内置协议转换能力。三条出路：\n` +
+          `  · 把这些模型从源「${profile.name}」中移除，或换一个支持 ${target.protocol} 的源；\n` +
+          `  · 在「源」页把这些模型的协议改成 ${target.protocol}（模型确实支持时才改）；\n` +
+          `  · 在模型组里给该成员单独指定协议，用另一个支持 ${target.protocol} 的成员兜底。`,
       );
     }
   }

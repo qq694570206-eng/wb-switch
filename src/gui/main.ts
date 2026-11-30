@@ -93,6 +93,8 @@ import {
   promoteSourceGui,
   adoptAllSourcesGui,
   setSourceProtocolGui,
+  sourceModelsGui,
+  setModelProtocolsGui,
   fillProtocolsGui,
   updateSourceGui,
   protocolDiagnostics,
@@ -662,6 +664,11 @@ function registerIpc(): void {
   );
   ipcMain.handle('wb:sourceProtocol', (_e, id: string, protocol: string | null) =>
     handle(() => setSourceProtocolGui(id, protocol as never)),
+  );
+  // ── 模型级协议（同一源里各模型协议可能不同）──
+  ipcMain.handle('wb:sourceModels', (_e, id: string) => handle(() => sourceModelsGui(id)));
+  ipcMain.handle('wb:modelProtocols', (_e, sourceId: string, model: string, protocols: string[]) =>
+    handle(() => setModelProtocolsGui(sourceId, model, protocols)),
   );
   // 按 URL 端点推断补全协议声明（可选优化：声明只用于告诉网关该转换什么）
   ipcMain.handle('wb:protocolFill', (_e, apply?: boolean) => handle(() => fillProtocolsGui(apply === true)));

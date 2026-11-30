@@ -27,6 +27,7 @@ import { readRules as readRuleTable } from '../translate/rules.js';
 import { decide, ruleAllows } from '../translate/decide.js';
 import { planPath, type ConversionPath } from '../translate/plan.js';
 import { getTranslator } from '../translate/registry.js';
+import { convertResponseChain, streamResponseChain } from './response-chain.js';
 import { chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
@@ -185,6 +186,34 @@ function convertRequestOnce(
  * 组合各成员的声明可能不同；协商以第一个后端为准，逐后端精确协商留给
  * forwardOnce 的失败回退处理（404/405 会降级到转换）。
  */
+/**
+ * 响应侧转换信封。
+ *
+ * 历史：这里曾是 responsesCtx / anthropicCtx 两个平行参数，各自绑定「客户端是
+ * responses」「客户端是 anthropic」。后果是 chat 客户端无法表达「上游 responses、
+ * 客户端 chat」——两个参数都只能是 null，响应会原样回给客户端，格式对不上。
+ *
+ * 现在只需要回答两个问题：客户端要什么、上游给什么。转换方向就是 upstream → protocol。
+ */
+interface ClientEnvelope {
+  /** 客户端协议（响应要转回的目标） */
+  protocol: WireProtocol;
+  /** 上游实际返回的协议（响应格式的真相） */
+  upstream: WireProtocol;
+  /**
+   * 请求侧实际走过的协议链：`hops[0]` = 客户端协议，末尾 = 上游协议。
+   *
+   * 响应侧必须**沿这条链倒着走回来**：responses → chat → anthropic 这种 2 跳
+   * 请求，回程要 anthropic → chat → responses，只按「首尾两个协议」查一次
+   * 转换器是查不到的（两端之间本来就没有直连转换器）。
+   */
+  hops: WireProtocol[];
+  /** 写进响应体的模型名（通常用路由 alias） */
+  model: string;
+  /** 客户端是否要流式 */
+  stream: boolean;
+}
+
 function firstDeclarationOf(route: RouteEntry, root: string): WireProtocolSetting | undefined {
   const b = route.backends?.[0];
   if (!b) return undefined;
@@ -349,21 +378,33 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       })();
 
       /** 响应侧需要转回客户端协议时非空 */
-      let responsesCtx: { model: string; stream: boolean } | null = null;
-      let anthropicCtx: { model: string; stream: boolean } | null = null;
+      let clientEnvelope: ClientEnvelope | null = null;
       /** 是否走透传（响应原样回给客户端，不做格式转换） */
       let passthroughResponses = false;
       /**
        * 透传失败后的降级副本：上游「看起来」支持该协议，实际返回 404/405
        * 或「unknown field」时改走转换重发。两份 body 都预先算好。
        */
-      let convertFallback: { body: Buffer; ctx: { model: string; stream: boolean }; target: WireProtocol } | null = null;
+      let convertFallback: { body: Buffer; envelope: ClientEnvelope; target: WireProtocol } | null = null;
       /** 客户端原始 body（per-backend 重新协商时的起点） */
       let originalClientBody: Buffer | null = null;
       /** 客户端协议（供主循环逐后端复判） */
       const needProtocol = clientProtocol;
 
-      if (isResponses || isAnthropic) {
+      /**
+       * 哪些请求要参与协议协商？
+       *
+       * v2.6 起 **chat 客户端也进协商**。此前这里写的是 `isResponses || isAnthropic`，
+       * 于是 WorkBuddy（chat）永远不会被转换：模型声明「只支持 responses」也照样直打
+       * /chat/completions，拿 404。放开后 chat 成为和其他协议一样的一等输入。
+       *
+       * 两种请求不参与：
+       *   - 图片模型的 chat 请求：它走 adaptChatToImages 改写 body，与协议无关；
+       *   - 纯 images 请求：客户端本来就在说 images 协议。
+       */
+      const negotiateProtocols = (isChat && route.kind !== 'image') || isResponses || isAnthropic;
+
+      if (negotiateProtocols) {
         const fb = (() => {
           try {
             return resolveBackends(root, route.backends)[0] ?? null;
@@ -389,7 +430,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 ...(fb?.sourceId ? { sourceId: fb.sourceId } : {}),
                 rules: readRuleTable().rules,
               })
-            : decideByEgress(clientProtocol, firstBackendUrl, decl, egressRegistry);
+            : clientProtocol === 'chat'
+              // chat 客户端 + 无任何声明 = 旧数据 → 直试（**绝不查 egress**）。
+              // 查了就会把历史上「观测到该 host 只支持 responses」的结论套到所有
+              // chat 流量上，等于给老用户凭空打开转换，属于未声明的行为变更。
+              ? decide({ clientProtocol, upstreamProtocols: [], rules: [] })
+              : decideByEgress(clientProtocol, firstBackendUrl, decl, egressRegistry);
 
         originalClientBody = body;
 
@@ -402,7 +448,19 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           );
           if (fbPath) {
             const conv = convertRequestOnce(originalClientBody, fbPath, model);
-            if (conv) convertFallback = { body: conv.body, ctx: { model, stream: conv.stream }, target: 'chat' };
+            if (conv) {
+              convertFallback = {
+                body: conv.body,
+                envelope: {
+                  protocol: clientProtocol,
+                  upstream: 'chat',
+                  hops: [...fbPath.hops],
+                  model,
+                  stream: conv.stream,
+                },
+                target: 'chat',
+              };
+            }
           }
           console.log(`[wb-gateway] ${rid} 协议协商：透传 ${clientProtocol}（${decision.reason}）`);
         } else if (decision.kind === 'convert') {
@@ -413,8 +471,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             return;
           }
           body = conv.body;
-          if (isResponses) responsesCtx = { model, stream: conv.stream };
-          else anthropicCtx = { model, stream: conv.stream };
+          clientEnvelope = {
+            protocol: clientProtocol,
+            upstream: decision.path.hops[decision.path.hops.length - 1]!,
+            hops: [...decision.path.hops],
+            model,
+            stream: conv.stream,
+          };
           console.log(`[wb-gateway] ${rid} 协议协商：${decision.reason}`);
         } else {
           // 首后端不可用 ≠ 整个路由不可用（后面可能有原生支持的源），
@@ -489,17 +552,59 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       };
 
       /**
+       * 被协议判定挡下的后端（decision=blocked）。
+       *
+       * 为什么要单独收集：这类失败与「上游挂了」性质完全不同——请求压根没发出去，
+       * 是**配置/能力不匹配**。用户看到的必须是「这个模型不会说 chat，请改协议或换模型」，
+       * 而不是笼统的「全部后端失败」。收集起来才能在终态时给出结构化错误。
+       */
+      const protocolBlocks: ProtocolBlock[] = [];
+
+      /**
        * 终态失败。已开流时不能用状态码，改用 SSE error 事件 + [DONE]，
        * 客户端据此显示错误信息（而不是「用户已取消」）。
        */
       const failFinal = (attempts: string[], reason: string, detail = ''): void => {
+        /**
+         * 全部后端都是「协议不匹配」时，返回结构化的 protocol_mismatch：
+         * 带上客户端协议与每个后端各自支持的协议，界面/CLI 可直接据此提示
+         * 「把某个成员的协议改成 X」。
+         *
+         * 判据是「有 blocked 且没有其它类型的失败」——只要有一个后端是因为
+         * 网络/限流失败的，就仍是链路问题，不该谎报成协议问题。
+         */
+        const onlyProtocolProblem =
+          protocolBlocks.length > 0 &&
+          attempts.every(a => a.endsWith(':protocol-blocked') || a === 'no-attempt');
+        const payload = onlyProtocolProblem
+          ? {
+              type: 'protocol_mismatch',
+              message:
+                `wb-gateway: 模型组「${route.alias}」没有可用后端：当前客户端是 ${needProtocol}，` +
+                protocolBlocks
+                  .map(b => `成员 ${b.profile}/${b.model} 只支持 ${b.protocols.join('/') || '未知'}（${b.reason}）`)
+                  .join('；'),
+              rid,
+              attempts,
+              details: {
+                clientProtocol: needProtocol,
+                route: route.alias,
+                backends: protocolBlocks,
+              },
+            }
+          : { type: 'gateway_error', message: `wb-gateway: ${reason}`, rid, attempts, detail };
+
         if (flow.opened && !res.writableEnded) {
           flow.stop();
           try {
-            res.write(`data: ${JSON.stringify({ error: { message: `wb-gateway: ${reason}`, type: 'gateway_error', rid, attempts, detail } })}\n\n`);
+            res.write(`data: ${JSON.stringify({ error: payload })}\n\n`);
             res.write('data: [DONE]\n\n');
           } catch { /* ignore */ }
           try { res.end(); } catch { /* ignore */ }
+          return;
+        }
+        if (onlyProtocolProblem) {
+          writeProtocolMismatch(res, payload, attempts, rid);
           return;
         }
         writeFinalFailure(res, rid, route.alias, attempts, reason);
@@ -578,8 +683,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
          * blocked 视同该后端失败，continue 走既有 fallback。
          */
         let backendBody = forwardBody;
-        let backendRespCtx = isResponses ? responsesCtx : null;
-        let backendAnthCtx = isAnthropic ? anthropicCtx : null;
+        let backendEnvelope = clientEnvelope;
         /**
          * 该后端实际要打的上游协议（决定请求打到 /chat/completions 还是 /messages）。
          * 未标记协议/透传时是 chat（backend.url 的默认形态）；
@@ -587,7 +691,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
          */
         let backendTargetProtocol: WireProtocol = 'chat';
 
-        if ((isResponses || isAnthropic) && originalClientBody) {
+        if (originalClientBody) {
           const bProtocols = backend.sourceProtocols ?? [];
           if (bProtocols.length) {
             const bDec = decide({
@@ -599,6 +703,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
             if (bDec.kind === 'blocked') {
               attemptsLog.push(`${bKey}:protocol-blocked`);
+              protocolBlocks.push({
+                profile: backend.profile,
+                model: backend.model,
+                protocols: [...bProtocols],
+                reason: bDec.reason,
+              });
               lastFailure = `protocol-blocked: ${bDec.reason}`;
               continue;
             }
@@ -606,8 +716,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             if (bDec.kind === 'passthrough') {
               // 该后端原生支持客户端协议：原始 body，响应不做格式转换
               backendBody = originalClientBody;
-              backendRespCtx = null;
-              backendAnthCtx = null;
+              backendEnvelope = null;
               // 透传到非 chat 入口时，端点也要跟着换（如 anthropic 客户端打 anthropic 源）
               backendTargetProtocol = needProtocol === 'chat' ? 'chat' : needProtocol;
             } else {
@@ -618,8 +727,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 continue;
               }
               backendBody = conv.body;
-              backendRespCtx = isResponses ? { model, stream: conv.stream } : null;
-              backendAnthCtx = isAnthropic ? { model, stream: conv.stream } : null;
+              backendEnvelope = {
+                protocol: needProtocol,
+                upstream: bDec.path.hops[bDec.path.hops.length - 1]!,
+                hops: [...bDec.path.hops],
+                model,
+                stream: conv.stream,
+              };
               // 端点按路径终点协议推导（多跳时终点可能不是 chat）
               backendTargetProtocol = bDec.path.hops[bDec.path.hops.length - 1]!;
             }
@@ -645,7 +759,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           /** 本次后端是否还有「透传 → 转换」的降级机会 */
           let canFallbackToConvert = passthroughResponses && convertFallback !== null;
           let usedBody = backendBody;
-          let usedCtx = backendRespCtx;
+          let usedEnvelope = backendEnvelope;
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             if (clientGone) break;
@@ -655,14 +769,16 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, usedCtx, flow, maxAttempts, backendAnthCtx, backendTargetProtocol);
+            }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
               attemptsLog.push(`${bKey}:ok`);
               health.releaseProbeSlot(bKey);
-              // 被动观测：记下这个上游确实会说该协议，后续请求直接命中
-              recordOutcome(hostKeyOf(backend.url), passthroughResponses && !canFallbackToConvert ? 'responses' : 'chat', 'ok');
+              // 被动观测：记录该后端**实际**说成的协议（透传=客户端协议，转换=路径终点）。
+              // 早前这里写死 'responses' : 'chat'，与实际协议脱钩，会把只支持 anthropic
+              // 的上游记成 chat，污染 egress 档案。
+              recordOutcome(hostKeyOf(backend.url), backendTargetProtocol, 'ok');
               return;
             }
             // ── 透传降级：上游虽然看起来支持 responses，实际没有该端点 ──
@@ -670,17 +786,20 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             // 改走转换重发一次（同一后端，不消耗调度额度）。
             if (canFallbackToConvert && result.failure) {
               const fc0 = result.failure;
-              const protocolish =
-                (fc0.kind === 'client' && (fc0.status === 404 || fc0.status === 405)) ||
-                (fc0.kind === 'client' && /unknown|unsupported|invalid.*(field|parameter)/i.test(fc0.detail)) ||
-                (fc0.kind === 'transient' && (fc0.status === 404 || fc0.status === 405));
-              if (protocolish && !flow.opened) {
+              if (isProtocolIshFailure(fc0) && !flow.opened) {
                 canFallbackToConvert = false;
                 usedBody = convertFallback!.body;
-                usedCtx = convertFallback!.ctx;
+                usedEnvelope = convertFallback!.envelope;
+                /**
+                 * 降级后上游协议变了：透传时是客户端协议（可能已把端点换成
+                 * /responses 之类），改走转换后终点是转换路径的末端（一般是 chat）。
+                 * 不同步这一项，重发会继续打到 /responses，第二次仍然是 404 ——
+                 * 而第一次的 404 早已写给客户端，表现为「降级等于没做」。
+                 */
+                backendTargetProtocol = convertFallback!.envelope.upstream;
                 attemptsLog.push(`${bKey}:passthrough-failed→convert`);
                 // 记录协议不可用（达到阈值后进负缓存，下次直接转换）
-                recordOutcome(hostKeyOf(backend.url), 'responses', 'protocol-unsupported');
+                recordOutcome(hostKeyOf(backend.url), convertFallback!.target, 'protocol-unsupported');
                 attempt--; // 降级不算一次瞬时重试
                 continue;
               }
@@ -752,6 +871,16 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       detail?: string;
     }
 
+    /** 一个「因协议不匹配而被挡下」的后端（终态错误里回给客户端） */
+    interface ProtocolBlock {
+      profile: string;
+      model: string;
+      /** 该后端声明支持的协议（空 = 未声明，通常不会走到 blocked） */
+      protocols: WireProtocol[];
+      /** 判定理由（来自 decide） */
+      reason: string;
+    }
+
     /** 提前开流后的状态句柄（流式请求才有） */
     interface StreamFlow {
       opened: boolean;
@@ -778,17 +907,28 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       attempt: number,
       writeLog: (l: LogLine) => void,
       imagesCtx?: ImagesContext,
-      responsesCtx?: { model: string; stream: boolean } | null,
+      /**
+       * 响应侧转换信封：非空表示『上游给的是 envelope.upstream，客户端要 envelope.protocol』。
+       * 两个协议相同时调用方应传 null（纯透传，响应零干预）。
+       */
+      clientEnvelope?: ClientEnvelope | null,
       streamFlow?: StreamFlow,
       maxAttempts = 1,
-      /** anthropic 客户端：上游返回 chat 时要转回 anthropic 格式 */
-      anthropicCtx?: { model: string; stream: boolean } | null,
       /**
        * 上游实际使用的协议（转换后的目标协议）。
        * 单跳/多跳转换后可能是 anthropic —— 此时请求要打到 /messages，
        * 而不是 backend.url 里默认的 /chat/completions。
        */
       upstreamProtocol?: WireProtocol,
+      /**
+       * 还有「降级为转换」这张牌时置 true：协议类失败（404/405/字段不认识）
+       * **不要**立刻写给客户端，交回主循环换协议重发。
+       *
+       * 为什么必须这样：最后一个后端失败时 forwardOnce 会直接把上游错误透传给客户端
+       * 并 end()，之后主循环再做降级已经无处可写 —— 客户端拿到的是 404，
+       * 而降级其实成功了。表现为「降级能力形同不存在」。
+       */
+      deferClientError = false,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -918,6 +1058,17 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                   return;
                 }
 
+                if (fc && deferClientError && isProtocolIshFailure(fc)) {
+                  // 还能降级：先别写客户端，让主循环换成转换后的 body 重发同一后端
+                  writeLog({
+                    ts: now(), rid, alias, backend: backendLabel, status,
+                    ms: Date.now() - started, bytes: 0, attempt,
+                    failed: `defer-to-convert:${fc.kind}${fc.detail ? ':' + fc.detail : ''}`,
+                  });
+                  finish({ outcome: 'retry', failure: fc });
+                  return;
+                }
+
                 if (fc) {
                   // isLast 且失败：透传原始错误 + 诊断头（已开流则改发 error 事件）
                   if (streamOpened) {
@@ -978,14 +1129,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             }
 
             // ── anthropic 客户端：把上游 chat 响应翻译回 anthropic 格式 ──
-            // 与 responsesCtx 同构，只是目标协议不同（转换器来自 translate/converters）。
-            if (anthropicCtx) {
+            // 与 responses 分支同构，只是目标协议不同（转换器来自 translate/converters）。
+            if (clientEnvelope?.protocol === 'anthropic' && clientEnvelope.upstream === 'chat') {
               const chunks: Buffer[] = [];
               upstreamRes.on('data', (c: Buffer) => chunks.push(c));
               upstreamRes.on('end', () => {
                 const raw = Buffer.concat(chunks).toString('utf8');
                 try {
-                  if (anthropicCtx.stream) {
+                  if (clientEnvelope.stream) {
                     // chat SSE chunk → anthropic SSE 事件
                     const st = createChatToAnthropicState();
                     let out = '';
@@ -1031,7 +1182,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             }
 
             // ── responses 客户端：把上游 chat 响应翻译回 responses 格式 ──
-            if (responsesCtx) {
+            if (clientEnvelope?.protocol === 'responses' && clientEnvelope.upstream === 'chat') {
               const chunks: Buffer[] = [];
               upstreamRes.on('data', (c: Buffer) => chunks.push(c));
               upstreamRes.on('end', () => {
@@ -1039,11 +1190,11 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 if (process.env.WB_GW_DEBUG) {
                   // eslint-disable-next-line no-console
                   console.error(
-                    `[responses-debug] stream=${responsesCtx.stream} bytes=${raw.length} head=${JSON.stringify(raw.slice(0, 120))}`,
+                    `[responses-debug] stream=${clientEnvelope.stream} bytes=${raw.length} head=${JSON.stringify(raw.slice(0, 120))}`,
                   );
                 }
                 try {
-                  if (responsesCtx.stream) {
+                  if (clientEnvelope.stream) {
                     // 上游是 chat SSE：逐行解析并转成 responses 事件
                     const streamer = new ChatToResponsesStreamer(String(alias));
                     let out = '';
@@ -1119,6 +1270,108 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 try {
                   res.writeHead(502, { 'Content-Type': 'application/json' });
                   res.end(JSON.stringify({ error: { message: `wb-gateway: 上游中断：${err.message}`, rid } }));
+                } catch { /* ignore */ }
+                finish({ outcome: 'ok' });
+              });
+              return;
+            }
+
+            // ── 通用回程转换：把上游响应沿协议链倒着转回客户端协议 ──
+            //
+            // 为什么需要这一段：上面两个分支是「上游 chat → 客户端非 chat」的硬编码实现。
+            // 反过来（WorkBuddy 发 chat、模型只支持 responses/anthropic）此前根本没有入口，
+            // 响应会原样回给 chat 客户端，格式对不上；2 跳路径（responses→chat→anthropic）
+            // 更是连查一次转换器都查不到。这里交给 response-chain 沿 hops 逐跳回程。
+            if (clientEnvelope && clientEnvelope.upstream !== clientEnvelope.protocol) {
+              // 先探一次「这条回程链有没有断」：没有就明确报错，别把上游格式原样喷给客户端
+              const chainOk = clientEnvelope.hops
+                .slice(0, -1)
+                .every((from, i) => Boolean(getTranslator(from, clientEnvelope!.hops[i + 1]!)));
+              if (!chainOk) {
+                const msg =
+                  `网关缺少 ${clientEnvelope.hops.join('→')} 回程所需的响应转换器，` +
+                  '无法把上游响应还原成客户端要求的格式';
+                try {
+                  if (!res.headersSent) {
+                    res.writeHead(502, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: { type: 'protocol_mismatch', message: `wb-gateway: ${msg}`, rid } }));
+                  } else {
+                    res.write(`data: ${JSON.stringify({ error: { type: 'protocol_mismatch', message: `wb-gateway: ${msg}`, rid } })}\n\ndata: [DONE]\n\n`);
+                    res.end();
+                  }
+                } catch { /* ignore */ }
+                writeLog({
+                  ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started,
+                  bytes: 0, outcome: 'final', failed: 'no-response-translator',
+                });
+                finish({ outcome: 'ok' });
+                return;
+              }
+              const chunks: Buffer[] = [];
+              upstreamRes.on('data', (c: Buffer) => chunks.push(c));
+              upstreamRes.on('end', () => {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                /**
+                 * 流式请求的 SSE 头早就发出去了（openStream：给客户端保活用），
+                 * 此时**不能**再 writeHead —— 会抛 ERR_HTTP_HEADERS_SENT，被下面的
+                 * catch 吞掉后既不写正文也不结束响应，客户端表现为「卡住不返回」。
+                 * 已开流时只需停心跳、把转换好的 SSE 文本写出去。
+                 */
+                const headersSentAlready = streamOpened || res.headersSent;
+                try {
+                  const out = clientEnvelope.stream
+                    ? streamResponseChain(raw, clientEnvelope.hops, String(alias))
+                    : JSON.stringify(
+                        convertResponseChain(
+                          JSON.parse(raw) as Record<string, unknown>,
+                          clientEnvelope.hops,
+                          String(alias),
+                        ) ?? {},
+                      );
+                  if (out === null) throw new Error(`回程链不通：${clientEnvelope.hops.join('→')}`);
+                  streamFlow?.stop();
+                  if (clientEnvelope.stream) {
+                    if (!headersSentAlready) {
+                      res.writeHead(200, {
+                        'Content-Type': 'text/event-stream; charset=utf-8',
+                        'Cache-Control': 'no-cache',
+                        Connection: 'keep-alive',
+                      });
+                    }
+                    res.end(out);
+                  } else {
+                    if (!headersSentAlready) res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(out);
+                  }
+                } catch (err) {
+                  const msg = `wb-gateway: 协议转换失败：${(err as Error).message}`;
+                  try {
+                    if (headersSentAlready) {
+                      // 头已发：只能用 SSE error 事件表达，且必须收尾
+                      res.write(`data: ${JSON.stringify({ error: { type: 'protocol_mismatch', message: msg, rid } })}\n\ndata: [DONE]\n\n`);
+                      res.end();
+                    } else {
+                      res.writeHead(502, { 'Content-Type': 'application/json' });
+                      res.end(JSON.stringify({ error: { type: 'protocol_mismatch', message: msg, rid } }));
+                    }
+                  } catch { /* ignore */ }
+                }
+                writeLog({
+                  ts: now(), rid, alias, backend: backendLabel, status,
+                  ms: Date.now() - started, bytes: Buffer.byteLength(raw), outcome: 'ok',
+                  failed: `${clientEnvelope.hops.join('→')}-converted`,
+                });
+                finish({ outcome: 'ok' });
+              });
+              upstreamRes.on('error', err => {
+                try {
+                  if (!res.headersSent) {
+                    res.writeHead(502, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: { message: `wb-gateway: 上游中断：${err.message}`, rid } }));
+                  } else {
+                    res.write(`data: ${JSON.stringify({ error: { message: `wb-gateway: 上游中断：${err.message}`, rid } })}\n\ndata: [DONE]\n\n`);
+                    res.end();
+                  }
                 } catch { /* ignore */ }
                 finish({ outcome: 'ok' });
               });
@@ -1291,6 +1544,30 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       }
     }
 
+    /**
+     * 协议不匹配的终态响应（400）。
+     *
+     * 为什么用 400 而不是 502：请求本身没问题，是「这个模型不会说你这种协议」，
+     * 属于配置错误、客户端重试也不会好。用 400 能让客户端/日志把「配错了」
+     * 与「上游挂了」区分开——这正是需求里「无法匹配时给出明确错误」的落点。
+     */
+    function writeProtocolMismatch(
+      res: http.ServerResponse,
+      error: Record<string, unknown>,
+      attempts: string[],
+      rid: string,
+    ): void {
+      if (res.headersSent) {
+        try { res.end(); } catch { /* ignore */ }
+        return;
+      }
+      try {
+        res.setHeader('x-wb-gateway', `rid=${rid},attempts=${attempts.map(a => a.replace(/,/g, ';')).join('|')}`);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error }));
+      } catch { /* ignore */ }
+    }
+
     function writeFinalFailure(
       res: http.ServerResponse,
       rid: string,
@@ -1459,9 +1736,22 @@ function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budg
 }
 export { resolveRuntimeConfig };
 
+/**
+ * 这个失败像不像「协议/端点不匹配」？
+ *
+ * 只认三类信号：404（端点不存在）、405（方法不允许）、400 带
+ * unknown/unsupported/invalid field 提示。这类失败换个协议重发有机会成功；
+ * 而限流、鉴权、网络类失败不该被当成协议问题（会白烧一次转换请求）。
+ */
+function isProtocolIshFailure(fc: FailureClass): boolean {
+  const statusIsh =
+    (fc.kind === 'client' || fc.kind === 'transient') && (fc.status === 404 || fc.status === 405);
+  if (statusIsh) return true;
+  return fc.kind === 'client' && /unknown|unsupported|invalid.*(field|parameter)/i.test(fc.detail ?? '');
+}
+
 /** 失败分类：null = 成功 */
-function classifyFailure(status: number, errBody: string, retryAfterMs?: number): FailureClass | null {
-  if (status >= 200 && status < 300) return null;
+function classifyFailure(status: number, errBody: string, retryAfterMs?: number): FailureClass | null {  if (status >= 200 && status < 300) return null;
   if (status === 429) {
     const quotaHit = /quota|balance|insufficient|exceeded_current_quota|billing|recharge|欠费|余额/i.test(errBody);
     if (quotaHit || (retryAfterMs !== undefined && retryAfterMs > 60_000)) {
@@ -1478,8 +1768,7 @@ function classifyFailure(status: number, errBody: string, retryAfterMs?: number)
   return { kind: 'client', status, detail: `upstream ${status}` };
 }
 
-function parseRetryAfter(v: string | string[] | undefined): number | undefined {
-  if (!v) return undefined;
+function parseRetryAfter(v: string | string[] | undefined): number | undefined {  if (!v) return undefined;
   const raw = (Array.isArray(v) ? v[0] : v) ?? '';
   const s = Number.parseFloat(raw);
   if (Number.isFinite(s)) return s <= 100 ? s * 1000 : s; // 秒（>100 视为已换算的 ms，兼容非标实现）

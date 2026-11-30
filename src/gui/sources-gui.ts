@@ -16,6 +16,7 @@ import {
   upsertSource,
   removeSource,
   setPreferredProtocol,
+  setModelProtocols,
   sourceSummary,
   effectiveProtocols,
   assertBaseUrlUsable,
@@ -25,6 +26,7 @@ import { judgeSource, judgeAll } from '../sources/select.js';
 import { bindModelToSource, derivedSourceUsage } from '../sources/bind.js';
 import { adoptDerivedSource, adoptAllDerived } from '../sources/adopt.js';
 import { collectAllSnapshots } from '../sources/snapshots.js';
+import { modelProtocolsOf } from '../sources/model-protocols.js';
 import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKeyGui } from './shared.js';
@@ -60,6 +62,21 @@ export interface SourcesOverview {
 }
 
 const ALL_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
+
+/** 某源下单个模型的协议状态（「模型协议」弹窗用） */
+export interface SourceModelView {
+  /** 该模型所在快照的 target（模型条目可能分散在多个 target） */
+  target: string;
+  /** 所在源快照名 */
+  profile: string;
+  modelId: string;
+  /** 源层模型级声明；缺省 = 未单独设置（回落源级） */
+  declared?: WireProtocol[];
+  /** 实际生效的协议（declared 优先，其次源级；空 = 未知，直试） */
+  effective: WireProtocol[];
+  /** 是否被标记为图片模型 */
+  image: boolean;
+}
 
 /** 源列表 + 协议判定，一次拿全（界面首屏只需一次 IPC） */
 export function getSourcesOverview(): SourcesOverview {
@@ -253,6 +270,90 @@ export function setSourceProtocolGui(id: string, protocol: WireProtocol | null):
 }
 
 /**
+ * 某源下的模型清单（含协议声明状态），用于「模型协议」弹窗。
+ *
+ * 为什么按源查模型要扫全部快照：模型 → 源的绑定是 `ModelEntry.sourceId`，
+ * 而模型条目分布在各个 target 的 profile 快照里。只查当前 target 会漏掉
+ * 其它工具下的同名源（用户切过去才发现协议没生效）。
+ *
+ * 推导源（anon-*）没有绑定关系——它正是「模型没绑源」反推出来的，
+ * 所以改走 derivedSourceUsage 的命中集合。
+ */
+export function sourceModelsGui(id: string): {
+  sourceId: string;
+  label: string;
+  anonymous: boolean;
+  sourceProtocols: WireProtocol[];
+  models: SourceModelView[];
+} {
+  const src = findSource(id);
+  if (!src) throw new Error(`源不存在：${id}`);
+  const snaps = collectAllSnapshots();
+  const sourceProtocols = effectiveProtocols(src);
+
+  /** 推导源：先算出「哪些模型反推出了这条源」 */
+  let derivedKeys: Set<string> | null = null;
+  if (src.anonymous) {
+    derivedKeys = new Set<string>();
+    for (const p of derivedSourceUsage(id, snaps).byProfile) {
+      for (const mid of p.models) derivedKeys.add(`${p.target}\u0000${p.profile}\u0000${mid}`);
+    }
+  }
+
+  const models: SourceModelView[] = [];
+  for (const snap of snaps) {
+    for (const m of snap.models) {
+      const modelId = String(m.id ?? '');
+      if (!modelId) continue;
+      const sid = typeof m.sourceId === 'string' ? m.sourceId.trim() : '';
+      const hit = derivedKeys
+        ? derivedKeys.has(`${snap.target}\u0000${snap.profile}\u0000${modelId}`)
+        : sid === id;
+      if (!hit) continue;
+      const declared = modelProtocolsOf(src, modelId);
+      models.push({
+        target: snap.target,
+        profile: snap.profile,
+        modelId,
+        ...(declared ? { declared } : {}),
+        effective: declared ?? sourceProtocols,
+        image: (src.imageModels ?? []).includes(modelId),
+      });
+    }
+  }
+
+  return {
+    sourceId: src.id,
+    label: src.label,
+    anonymous: Boolean(src.anonymous),
+    sourceProtocols,
+    models,
+  };
+}
+
+/**
+ * 设置某源里某个模型的协议（空 = 回到自动/源级兜底）。
+ *
+ * 推导源没有落盘位置，先自动接管（固化 + 绑定）再写——否则用户会看到
+ * 「设置成功但刷新就没了」。
+ */
+export function setModelProtocolsGui(
+  sourceId: string,
+  model: string,
+  protocols: unknown,
+): ReturnType<typeof sourceModelsGui> {
+  let target = findSource(sourceId);
+  if (!target) throw new Error(`源不存在：${sourceId}`);
+  if (target.anonymous) {
+    const adopted = adoptDerivedSource(sourceId);
+    target = findSource(adopted.sourceId);
+    if (!target) throw new Error('接管后读取源失败');
+  }
+  setModelProtocols(target.id, model, protocols);
+  return sourceModelsGui(target.id);
+}
+
+/**
  * 补全模型的协议声明（GUI）。
  *
  * `apply=false` 只返回计划（界面先给用户看要改哪些），
@@ -260,8 +361,6 @@ export function setSourceProtocolGui(id: string, protocol: WireProtocol | null):
  *
  * 这是可选优化而非修复：协议声明只用于告诉网关「把什么协议转成什么协议」，
  * 不转换的请求本来就走直连透传，未声明的模型照样能切换。
- * 但没绑源的旧模型在源管理里没有可标记的对象，只有「模型编辑 → 协议」
- * 一条小路，模型一多就没法用——所以界面上需要一个批量入口。
  */
 export function fillProtocolsGui(apply: boolean): {
   applied: boolean;

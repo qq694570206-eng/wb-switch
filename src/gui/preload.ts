@@ -110,6 +110,11 @@ const api = {
   sourceUpdate: (id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
     ipcRenderer.invoke('wb:sourceUpdate', id, patch),
   sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),
+  /** 某源下的模型清单（含各自的协议声明） */
+  sourceModels: (id: string) => ipcRenderer.invoke('wb:sourceModels', id),
+  /** 设置某源里某个模型的协议（空数组 = 回到自动） */
+  modelProtocols: (sourceId: string, model: string, protocols: string[]) =>
+    ipcRenderer.invoke('wb:modelProtocols', sourceId, model, protocols),
   protocolFill: (apply?: boolean) => ipcRenderer.invoke('wb:protocolFill', apply === true),
 
   // ── 协议诊断（某协议下哪些源可用）──

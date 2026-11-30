@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describeError } from '../errors.js';
 import type { ComboMember, ModelEntry, Profile, ProfileSummary, SwitchState } from '../types.js';
+import type { WireProtocol } from '../sources/types.js';
 import { startProxy, type ProtocolKind, type ProxyModelConfig } from './proxy.js';
 import { hostOf, loadModels, validateModels } from '../config.js';
 import { backupFile, exists, isDir, listFiles } from '../fsutil.js';
@@ -1098,12 +1099,21 @@ export function getProxiedModelsJson(proxyBaseUrl: string): ModelEntry[] {
 
 /** GUI 简化入参 → ComboMember（每成员单后端；多级 fallback 由多条成员或后端表单表达） */
 function toComboMembers(inputs: ComboMemberInput[]): ComboMember[] {
+  /**
+   * 协议声明必须原样带下去：GUI 的成员行「协议」写的是**强覆盖**，
+   * 如果这里丢掉，用户选了协议却静默不生效 —— 比不提供入口更糟。
+   * 空数组不落字段（网关会把 [] 当作「已标记但不支持任何协议」而全 blocked）。
+   */
+  const withProto = (s: ComboSourceView): ComboMember['sources'][number] => {
+    const protocols = Array.isArray(s.protocols) ? s.protocols.filter(Boolean) : [];
+    return { profile: s.profile, model: s.model, ...(protocols.length ? { protocols } : {}) };
+  };
   return inputs.map((m) => ({
     alias: m.alias,
     sources:
       Array.isArray(m.sources) && m.sources.length
-        ? m.sources.map((s) => ({ profile: s.profile, model: s.model }))
-        : [{ profile: m.profile, model: m.model }],
+        ? m.sources.map(withProto)
+        : [withProto({ profile: m.profile, model: m.model })],
   }));
 }
 
@@ -1207,6 +1217,12 @@ export function deleteCombo(name: string): { name: string; keptCopy: string | nu
 export interface ComboSourceView {
   profile: string;
   model: string;
+  /**
+   * 该后端实际支持的协议（强覆盖，空/缺省 = 逐层回落）。
+   * 界面上的成员行「协议」就是写在这里：同一源里两个模型协议不同时，
+   * 在组内钉死比改源配置更不容易出错。
+   */
+  protocols?: WireProtocol[];
 }
 
 /**
@@ -1247,7 +1263,8 @@ export function addComboBackend(
         '同一个源里同一个模型重复挂没有意义。',
       );
     }
-    return [...list, { profile: source.profile, model: source.model }];
+    const protocols = Array.isArray(source.protocols) ? source.protocols.filter(Boolean) : [];
+    return [...list, { profile: source.profile, model: source.model, ...(protocols.length ? { protocols } : {}) }];
   });
 }
 
@@ -1421,13 +1438,15 @@ export {
   adoptAllSourcesGui,
   updateSourceGui,
   setSourceProtocolGui,
+  sourceModelsGui,
+  setModelProtocolsGui,
   fillProtocolsGui,
   protocolDiagnostics,
   bindModelsGui,
   getBindingsGui,
   derivedSourceUsageGui,
 } from './sources-gui.js';
-export type { SourceView, SourcesOverview, AddSourceInput, SniffSummary } from './sources-gui.js';
+export type { SourceView, SourcesOverview, SourceModelView, AddSourceInput, SniffSummary } from './sources-gui.js';
 
 export {
   getSequencePanel,

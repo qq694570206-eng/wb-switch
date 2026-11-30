@@ -390,6 +390,33 @@ function modeClass(m) {
   ok('开关默认隐藏（无推导源时不占位）', /id="btnToggleDerived"[^>]*hidden/.test(html));
 }
 
+// ── 22. 模型协议映射的界面入口（v2.6）──
+{
+  // 源页：模型级协议（同一源里不同模型可能说不同协议）
+  ok('源卡片有「模型协议」入口', /data-act="models"/.test(src), '没有入口，用户只能被动等 404');
+  ok('模型协议弹窗走专用 IPC', /api\.sourceModels\(/.test(src) && /api\.modelProtocols\(/.test(src));
+  ok('模型协议弹窗说明工具侧协议固定', /工具侧协议是固定的/.test(src), '不说清楚用户不知道该标哪边');
+
+  // 组合成员行：协议可强覆盖，且是「收起态只显示结论 + 展开多选」
+  ok('成员行有协议控件', /class="input input-sm mr-proto"/.test(src));
+  ok('协议控件有展开面板', /mr-proto-panel/.test(src));
+  ok('协议控件支持多选', /MEMBER_PROTOCOLS[\s\S]{0,200}anthropic[\s\S]{0,80}gemini/.test(src));
+  ok('协议控件有同步函数（按钮文案 + chip 选中态）', /function syncProtoUi/.test(src));
+  ok('成员行绑定协议控件', /wireProtoControl\(row\)/.test(src));
+  // 收集必须回传 protocols：丢了就是「界面选了、保存没了」
+  ok('collectMemberRows 回传 protocols', /pickedProtocolsOf\(row\)/.test(src), '协议没被收集，选了也白选');
+  // 编辑弹窗要预填，否则一打开修改就把已有协议清空
+  ok('编辑组合时预填协议', /protoControlHtml\(first\.protocols\)/.test(src), '不预填会在保存时静默清空');
+  // 卡片上要能看到钉死的协议，否则用户不知道这条链为什么这么走
+  ok('后端链显示钉死协议', /chain-proto/.test(src));
+  // 追加备用后端时也要带上协议
+  ok('追加备用后端透传 protocols', /api\.comboBackendAdd\(comboName, alias, \{/.test(src) && /protocols: r\.sources\[0\]\.protocols/.test(src));
+  // 样式必须有，否则控件会挤成一团
+  const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
+  ok('成员行网格为协议列留了位置', /\.member-row \{[\s\S]{0,200}108px/.test(css), '不给列宽，协议按钮会压扁模型输入框');
+  ok('协议面板独占一行', /\.mr-proto-panel \{[\s\S]{0,120}grid-column: 1 \/ -1/.test(css));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

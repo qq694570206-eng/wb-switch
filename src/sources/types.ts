@@ -71,6 +71,20 @@ export interface Source {
   /** 是否由旧数据自动推导（匿名源）；用户可在界面「固化」成实名源 */
   derived?: boolean;
   /**
+   * 模型级协议覆盖：modelId → 该模型实际支持的协议（有序 = 偏好序）。
+   *
+   * 为什么要放到源层而不是 ModelEntry：
+   *   1. 协议能力是**上游**的属性，与「当前切到哪个工具」无关，跨 target 共享才对；
+   *   2. ModelEntry 会被原样写进客户端配置，客户端不认识该字段（虽被忽略但污染快照）；
+   *   3. 与 imageModels 的既有设计保持一致：权威在源，入口在界面。
+   *
+   * 为什么必须支持「多值」：同一供应商内部协议并不统一（有的模型只会 chat，
+   * 有的只会 responses），源级单一清单表达不了，只能落到模型粒度。
+   *
+   * 缺省（字段不出现 / 该模型不在键里）= 回落到 protocolSupport（源级兜底）。
+   */
+  modelProtocols?: Record<string, WireProtocol[]>;
+  /**
    * 该源里被标记为「图片模型」的模型 id。
    *
    * 权威副本在这里，不在 Profile 快照里。

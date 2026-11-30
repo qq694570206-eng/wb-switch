@@ -30,6 +30,7 @@ import { exists, readJson, stringifyJson, writeFileAtomic, ensureDir } from '../
 import { dataDir, gatewayDataDir, getActiveTargetId, targetsDataRoot } from '../paths.js';
 import { loadProfile, loadProfileInTarget, listProfileNames, findProfileEverywhere } from '../profiles.js';
 import { findSource, effectiveProtocols } from '../sources/store.js';
+import { modelProtocolsOf } from '../sources/model-protocols.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKey, hostOf } from '../config.js';
 import { gatewayEntry } from './link.js';
@@ -72,6 +73,16 @@ export interface RouteBackend {
   profile: string;
   /** 该源内的模型 id */
   model: string;
+  /**
+   * 该后端可接受的协议清单（**强覆盖**，来自组合成员）。
+   *
+   * 给了它就压过「模型级声明 / 源级标记 / URL 证据」，且**不与它们合并**——
+   * 合并会让「只支持 responses」的模型因源级 chat 标记被误判为原生支持 chat，
+   * 于是请求打到 /chat/completions 拿到 404。
+   *
+   * 缺省 = 按 resolveBackends 的优先级自动推断（旧数据零改动）。
+   */
+  protocols?: WireProtocol[];
 }
 
 export interface RouteEntry {
@@ -230,7 +241,14 @@ export function mergeComboIntoRoutes(root: string, comboPath: import('../types.j
   // 带上当前 target：成员引用的源在哪个 target 的目录下，网关才能精确解析
   const targetId = getActiveTargetId();
   const backends = members.flatMap(m =>
-    (m.sources ?? []).map(s => ({ target: targetId, profile: s.profile, model: s.model })),
+    (m.sources ?? []).map(s => ({
+      target: targetId,
+      profile: s.profile,
+      model: s.model,
+      // 成员级协议强覆盖：只透传「有声明」的，缺省保持字段不出现，
+      // 让网关回落到源/模型/证据推断（旧组合零改动）
+      ...(Array.isArray(s.protocols) && s.protocols.length ? { protocols: [...s.protocols] } : {}),
+    })),
   );
   if (backends.length > 0) {
     file.routes.push({ alias: comboPath.name, backends });
@@ -366,9 +384,16 @@ export interface ResolvedBackend {
   /** 解析失败原因（url/密钥缺失、协议不可用等） */
   error?: string;
   /**
-   * 该后端引用源的协议能力清单。
-   * 空数组 = 未标记（旧数据），转发时按客户端协议直试（零行为变更）。
-   * 非空 = 已标记，由转发路径据此判断能否直连/转换。
+   * 该后端可接受的协议清单（有序 = 偏好序）。
+   * 空数组 = 未声明（旧数据），转发时按客户端协议直试（零行为变更）；
+   * 非空 = 已声明，由转发路径据此判断能否直连/转换。
+   *
+   * 来源按优先级取**第一个非空**（不合并）：
+   *   ① 组合成员的 protocols 强覆盖
+   *   ② 源 modelProtocols[model]（模型级声明）
+   *   ③ ModelEntry.wireProtocol（非 'auto'）
+   *   ④ 源级 protocolSupport（effectiveProtocols）
+   *   ⑤ URL 端点证据
    */
   sourceProtocols?: WireProtocol[];
   /** 命中的源 id（有 sourceId 时才有） */
@@ -396,14 +421,20 @@ export function resolveBackends(
   return backends.map(b => {
     try {
       // ── 优先走源管理层：backend 带 sourceId 时，通过 sourceId 取地址与凭据 ──
-      // 注意：这里只做**数据解析**（拿到 url/key + 该源的协议能力清单），
+      // 注意：这里只做**数据解析**（拿到 url/key + 该后端可接受的协议清单），
       // 协议**决策**（是否可用、要不要转换）留给转发路径，由 translate 层裁决。
-      // 这样模型组层仍然不感知协议语义，只多带了一个 supported 清单。
+      // 这样模型组层仍然不感知协议语义，只多带了一个清单。
       if (b.sourceId) {
         const src = findSource(b.sourceId);
         if (!src) {
           return { profile: b.profile, model: b.model, url: '', apiKey: '', sourceId: b.sourceId, ...(b.target ? { target: b.target } : {}), error: `源 ${b.sourceId} 不存在` };
         }
+        // 这条路径没有 ModelEntry（profile/model 只是展示标签），
+        // 所以优先级只有 ① 成员 > ② 模型级 > ④ 源级。
+        const declared =
+          firstDeclared(b.protocols) ??
+          modelProtocolsOf(src, b.model) ??
+          firstDeclared(effectiveProtocols(src));
         return {
           profile: b.profile || src.label,
           model: b.model,
@@ -412,7 +443,8 @@ export function resolveBackends(
           sourceId: b.sourceId,
           // target 决定状态键（健康/冷却），缺失时按未指定处理而不是猜
           ...(b.target ? { target: b.target } : {}),
-          sourceProtocols: effectiveProtocols(src),
+          // 保持旧口径：未声明时给 []（「未知」），不是省略字段
+          sourceProtocols: declared ?? [],
         };
       }
 
@@ -438,18 +470,38 @@ export function resolveBackends(
        * 猜错就是 404，等于写入层的判断白做了。
        */
       const ev = evidenceProtocolsOf(entry);
+      // 模型级 / 源级声明：模型条目带了源引用才查得到（旧数据没有 sourceId）
+      const src = entry.sourceId ? findSource(entry.sourceId) : undefined;
+      const declared =
+        firstDeclared(b.protocols) ??
+        modelProtocolsOf(src, b.model) ??
+        // 'auto' 视同「未声明」——塞进数组会让 decide() 判成「已标记且不支持该协议」→ blocked
+        (entry.wireProtocol && entry.wireProtocol !== 'auto' ? [entry.wireProtocol] : undefined) ??
+        (src ? firstDeclared(effectiveProtocols(src)) : undefined) ??
+        (ev.evidence === 'url' ? firstDeclared(ev.protocols) : undefined);
       return {
         profile: b.profile,
         model: b.model,
         url: entry.url,
         apiKey: String(entry.apiKey ?? ''),
         ...(b.target ? { target: b.target } : {}),
-        ...(ev.evidence === 'url' ? { sourceProtocols: ev.protocols } : {}),
+        ...(declared ? { sourceProtocols: declared } : {}),
       };
     } catch (err) {
       return { profile: b.profile, model: b.model, url: '', apiKey: '', ...(b.target ? { target: b.target } : {}), error: (err as Error).message };
     }
   });
+}
+
+/**
+ * 取第一个「非空」的协议声明。
+ *
+ * 空数组一律当作「未声明」继续往下落，绝不返回 []：
+ * `decide()` 把空清单当「未知 → 直试」，而把非空清单当「已标记」——
+ * 若这里错误地返回 []，本应回落到源级标记的后端会变成「什么协议都不支持」。
+ */
+function firstDeclared(list: WireProtocol[] | undefined | null): WireProtocol[] | undefined {
+  return Array.isArray(list) && list.length ? list : undefined;
 }
 
 /**

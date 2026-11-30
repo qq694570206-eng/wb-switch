@@ -83,12 +83,31 @@ export interface Profile {
   combo?: ComboMember[];
 }
 
-/** 组合成员：一个别名 + 按序尝试的多个（源,模型）后端 */
+/**
+ * 组合成员：一个别名 + 按序尝试的多个（源,模型）后端
+ *
+ * 协议语义（v2.6）：
+ *   成员/后端本身**不携带** wireProtocol —— 协议能力是上游属性，权威在源层
+ *   （Source.modelProtocols）。成员上只保留一个可选的 `protocols` 做**强覆盖**，
+ *   用于「同一个源里两个模型协议不同，但在本组里我要显式钉死」的场景。
+ */
 export interface ComboMember {
   /** WorkBuddy 里显示的模型名（组合内唯一） */
   alias: string;
   /** 按序尝试的后端；失败（重试 10 次后）切下一个 */
-  sources: { profile: string; model: string }[];
+  sources: ComboMemberBackend[];
+}
+
+/** 组合成员里的一个后端（源快照 + 模型 id，可选协议强覆盖） */
+export interface ComboMemberBackend {
+  profile: string;
+  model: string;
+  /**
+   * 该后端只支持这些协议（有序 = 偏好序）。
+   * 缺省 = 继承 源 modelProtocols → ModelEntry.wireProtocol → 源级标记 → URL 证据。
+   * 显式给出时**压过**上面所有推断，不与其合并。
+   */
+  protocols?: import('./sources/types.js').WireProtocol[];
 }
 
 /** 当前激活源指针（state.json） */
