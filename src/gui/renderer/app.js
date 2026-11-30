@@ -2734,7 +2734,10 @@
           <div class="rc-actions">
             <button class="btn btn-quiet btn-sm" data-act="sniff">嗅探</button>
             <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
-            <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
+            ${
+              // 协议标记要落盘到源记录；推导源没有记录可写，标了也会消失
+              src.anonymous ? '' : `<button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>`
+            }
             <button class="btn btn-quiet btn-sm" data-act="usage" title="哪些模型在用这个源">引用</button>
             ${
               // 推导源不在源库里（由模型配置现场反推），「删除」对它永远失败 ——
@@ -2755,7 +2758,7 @@
       card.querySelectorAll('[data-act]').forEach((btn) => {
         btn.onclick = () => {
           const act = btn.dataset.act;
-          if (act === 'sniff') void doSniffSource(id);
+          if (act === 'sniff') void doSniffSource(src);
           else if (act === 'edit') openSourceEditModal(src);
           else if (act === 'protocol') openProtocolModal(src);
           else if (act === 'usage') void openSourceUsage(src);
@@ -2766,13 +2769,19 @@
     });
   }
 
-  async function doSniffSource(id) {
+  async function doSniffSource(src) {
     await guarded(async () => {
-      const r = await call(api.sourceSniff(id));
+      const r = await call(api.sourceSniff(src.id));
       const lines = r.probes.map((p) => {
         const mark = p.verdict === 'supported' ? '✓' : p.verdict === 'unsupported' ? '✕' : '?';
         return `${mark} ${p.protocol}  ${p.detail}`;
       });
+      // 推导源没有源记录，嗅探结果无处落盘 —— 不说明的话用户会以为
+      // 「明明探测出 chat，卡片上怎么还是未标记」是自己看错了
+      if (src.anonymous) {
+        lines.push('');
+        lines.push('（推导源不保存嗅探结果；想保留请先「固化」为实名源）');
+      }
       toast(
         r.supported.length ? 'ok' : 'info',
         r.supported.length ? `支持：${r.supported.join(' / ')}` : '无法判定协议',

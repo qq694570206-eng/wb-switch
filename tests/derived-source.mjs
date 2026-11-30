@@ -65,6 +65,8 @@ const {
   readSources,
   normalizeBaseUrl,
   anonSourceId,
+  derivedSourceById,
+  setPreferredProtocol,
 } = await import(path.join(base, 'sources', 'store.js'));
 const { derivedSourceUsageGui, promoteSourceGui } = await import(path.join(base, 'gui', 'sources-gui.js'));
 
@@ -190,6 +192,117 @@ eq('重复固化只有一条记录', readSources().sources.length, 1);
   ok('GUI 固化后 label 非空', Boolean(view.label) && view.label.length > 0);
   // 固化后列表里不再有那个推导源 id
   ok('GUI 固化后推导源从总览消失', !listAllSources().some((s) => s.id === ANON_ID));
+}
+
+// ── 10. 网关自身不是上游源 ──
+// `gateway bind` 会把 models.json 全指向网关，那些条目的 url 和普通上游
+// 一模一样，于是被反推成「上游源」——源管理里凭空多一个 127.0.0.1:7533。
+// 固化它、绑给模型再转发 = 拿网关打网关。
+{
+  const GW_PORT = 7533;
+  const gwUrl = `http://127.0.0.1:${GW_PORT}/v1/chat/completions`;
+  const localUpstream = 'http://127.0.0.1:11434/v1/chat/completions'; // 本机 ollama 之类
+  fs.writeFileSync(
+    path.join(pdir, 'p2.json'),
+    JSON.stringify(
+      {
+        models: [
+          { id: 'gw-entry', url: gwUrl, apiKey: 'wb-gateway' },
+          { id: 'local-up', url: localUpstream, apiKey: '' },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const ids = listAllSources().map((s) => s.id);
+  const gwAnonId = anonSourceId(normalizeBaseUrl(gwUrl), 'wb-gateway');
+  const localAnonId = anonSourceId(normalizeBaseUrl(localUpstream), '');
+  ok('网关自身的地址不出现在源列表', !ids.includes(gwAnonId), `却出现了：${gwAnonId}`);
+  ok('本机其它服务仍正常出现（不能一刀切排除 127.0.0.1）', ids.includes(localAnonId), `实际列表：${ids.join(', ')}`);
+
+  // 与列表保持一致：找不到 = 报「源不存在」，而不是「推导源不可删」
+  eq('网关源不能通过 derivedSourceById 找到', derivedSourceById(gwAnonId), null);
+  err = null;
+  try {
+    removeSource(gwAnonId);
+  } catch (e) {
+    err = e;
+  }
+  ok(
+    '删除网关源报「源不存在」（列表里根本没有它）',
+    typeof err?.message === 'string' && err.message.includes('源不存在'),
+    `实际：${err?.message}`,
+  );
+
+  // 端口以网关实际路由表为准：路由表说网关在 19999，就不该再排除 7533
+  const gwDir = path.join(HOME, 'gateway');
+  fs.mkdirSync(gwDir, { recursive: true });
+  fs.writeFileSync(path.join(gwDir, 'routes.json'), JSON.stringify({ version: 1, port: 19999, routes: [] }));
+  const ids2 = listAllSources().map((s) => s.id);
+  ok('路由表换端口后，7533 不再被当作网关', ids2.includes(gwAnonId), '端口判定没跟着路由表走');
+
+  // 而新端口上的条目要被排除
+  fs.writeFileSync(
+    path.join(pdir, 'p3.json'),
+    JSON.stringify({
+      models: [{ id: 'gw2', url: 'http://127.0.0.1:19999/v1/chat/completions', apiKey: 'wb-gateway' }],
+    }),
+  );
+  const ids3 = listAllSources().map((s) => s.id);
+  ok(
+    '新网关端口上的条目被排除',
+    !ids3.includes(anonSourceId('http://127.0.0.1:19999/v1', 'wb-gateway')),
+    `实际列表：${ids3.join(', ')}`,
+  );
+}
+
+// ── 11. 推导源不能标协议（与删除同一个根因）──
+// 协议标记存在 Source.protocolSupport 里，推导源没有记录可写。
+// 界面上已隐藏「协议」按钮，但 CLI 和旧入口仍会走到这里，必须给出可操作说明。
+{
+  const anonForProtocol = anonSourceId('http://127.0.0.1:11434/v1', '');
+  err = null;
+  try {
+    setPreferredProtocol(anonForProtocol, 'chat');
+  } catch (e) {
+    err = e;
+  }
+  ok('推导源标协议会抛错', err !== null);
+  ok(
+    '错误说「无法标记协议」而非「源不存在」',
+    typeof err?.message === 'string' && err.message.includes('无法标记协议'),
+    `实际：${err?.message}`,
+  );
+  ok(
+    'hint 指向固化',
+    typeof err?.hint === 'string' && err.hint.includes('固化'),
+    `实际：${err?.hint ?? '(无 hint)'}`,
+  );
+
+  // 真不存在的 id 行为不变
+  err = null;
+  try {
+    setPreferredProtocol('anon-0000000000', 'chat');
+  } catch (e) {
+    err = e;
+  }
+  ok(
+    '不存在的 id 仍报「源不存在」',
+    typeof err?.message === 'string' && err.message.includes('源不存在'),
+    `实际：${err?.message}`,
+  );
+}
+
+// ── 12. 固化时的命名清理 ──
+// 无 Key 的推导源 label 是「host（无 Key）」，那是列表里的一次性提示。
+// 写进源库后会变成永久名字，补上 Key 之后自相矛盾。
+{
+  const noKeyId = anonSourceId('http://127.0.0.1:11434/v1', '');
+  const v = promoteSourceGui(noKeyId);
+  ok('无 Key 源固化后名字不带「（无 Key）」', !v.label.includes('（无 Key）'), `实际：${v.label}`);
+  ok('无 Key 源固化后仍标为无 Key 状态', v.hasKey === false, `实际 hasKey=${v.hasKey}`);
 }
 
 // ── 收尾 ──

@@ -17,7 +17,7 @@
  */
 
 import type { ModelEntry, Profile } from '../types.js';
-import { findSource, type ResolvedSource } from './store.js';
+import { findSource, deriveSourceFromModel, type ResolvedSource } from './store.js';
 
 /** 物化结果：解析后的模型 + 物化过程中的提示 */
 export interface MaterializeResult {
@@ -130,6 +130,28 @@ export function sourceUsage(
   let total = 0;
   for (const s of snapshots) {
     const hit = s.models.filter((m) => String(m.sourceId ?? '') === sourceId).map((m) => String(m.id ?? ''));
+    if (!hit.length) continue;
+    total += hit.length;
+    byProfile.push({ target: s.target, profile: s.profile, models: hit });
+  }
+  return { total, byProfile };
+}
+
+/**
+ * 反推出某个**推导源**的模型（按 (baseUrl, Key) 指纹匹配）。
+ *
+ * 为什么不复用 `sourceUsage`：那个按 `sourceId` 绑定统计，而推导源恰恰是
+ * **没有绑定源**的模型（url/key 内联）反推出来的 —— 用绑定表查必然是 0，
+ * 界面会显示「没有模型在用」，与事实完全相反。
+ */
+export function derivedSourceUsage(
+  sourceId: string,
+  snapshots: { target: string; profile: string; models: ModelEntry[] }[],
+): { total: number; byProfile: { target: string; profile: string; models: string[] }[] } {
+  const byProfile: { target: string; profile: string; models: string[] }[] = [];
+  let total = 0;
+  for (const s of snapshots) {
+    const hit = s.models.filter((m) => deriveSourceFromModel(m)?.id === sourceId).map((m) => String(m.id ?? ''));
     if (!hit.length) continue;
     total += hit.length;
     byProfile.push({ target: s.target, profile: s.profile, models: hit });

@@ -24,11 +24,10 @@ import {
   sourceSummary,
   effectiveProtocols,
   assertBaseUrlUsable,
-  deriveSourceFromModel,
 } from '../sources/store.js';
 import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
-import { bindModelToSource } from '../sources/bind.js';
+import { bindModelToSource, derivedSourceUsage } from '../sources/bind.js';
 import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
 import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
@@ -382,14 +381,10 @@ export function derivedSourceUsageGui(id: string): {
 } {
   const src = findSource(id);
   if (!src) throw new Error(`源不存在：${id}`);
-  const rows: { target: string; profile: string; modelId: string }[] = [];
-  for (const snap of collectAllSnapshots()) {
-    for (const m of snap.models) {
-      if (deriveSourceFromModel(m)?.id === id) {
-        rows.push({ target: snap.target, profile: snap.profile, modelId: String(m.id ?? '') });
-      }
-    }
-  }
+  const u = derivedSourceUsage(id, collectAllSnapshots());
+  const rows = u.byProfile.flatMap((p) =>
+    p.models.map((modelId) => ({ target: p.target, profile: p.profile, modelId })),
+  );
   return { label: src.label, rows };
 }
 

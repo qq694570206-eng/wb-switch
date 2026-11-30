@@ -201,10 +201,46 @@ export function materialize(source: Source, creds?: CredentialsFile): ResolvedSo
 }
 
 /**
+ * 本机网关自己占用的 origin 集合。
+ *
+ * 为什么需要：`gateway bind` 会把客户端配置全部指向网关，那些条目的 url
+ * 就是 `http://127.0.0.1:<port>/v1/...`，与普通上游条目长得一模一样，
+ * 于是被反推成「上游源」—— 源管理里凭空多出一个「127.0.0.1:7533」。
+ * 但它不是上游：固化它、绑给模型再转发，等于拿网关打网关。
+ *
+ * 端口以网关实际路由表为准，读不到才用默认值（没有网关也就不会有这类条目）。
+ */
+function localGatewayOrigins(): Set<string> {
+  const out = new Set<string>();
+  let port = 7533;
+  try {
+    const r = readJson<{ port?: number }>(path.join(wbSwitchHome(), 'gateway', 'routes.json'));
+    if (typeof r?.port === 'number' && r.port > 0 && r.port < 65536) port = r.port;
+  } catch {
+    /* 没有路由表 → 默认端口 */
+  }
+  for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
+    out.add(`http://${host}:${port}`);
+    out.add(`https://${host}:${port}`);
+  }
+  return out;
+}
+
+/** url 的 origin（协议 + 主机 + 端口），解析失败返回 null */
+function urlOrigin(u: string): string | null {
+  try {
+    const x = new URL(u);
+    return `${x.protocol}//${x.host}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 列出全部源：实名源在前，匿名源（未落盘的）在后。
  *
  * 匿名源只包含「实名源里不存在的 baseUrl+apiKey 组合」——
- * 已固化成实名源的那部分不再重复出现。
+ * 已固化成实名源的那部分不再重复出现。指向本机网关的条目也不算上游源。
  */
 export function listAllSources(): ResolvedSource[] {
   const file = readSources();
@@ -213,10 +249,14 @@ export function listAllSources(): ResolvedSource[] {
 
   // 实名源的 (baseUrl, key) 指纹集合，用于去重
   const known = new Set(named.map((s) => `${s.baseUrl}\u0000${s.apiKey}`));
+  const selfOrigins = localGatewayOrigins();
   const anon: ResolvedSource[] = [];
   for (const m of collectModelsFromAllTargets()) {
     const s = deriveSourceFromModel(m);
     if (!s) continue;
+    // 网关自己的地址不是上游源（否则源管理里会出现一个指向自己的「源」）
+    const o = urlOrigin(s.baseUrl);
+    if (o && selfOrigins.has(o)) continue;
     const fp = `${s.baseUrl}\u0000${s.apiKeyInline ?? ''}`;
     if (known.has(fp)) continue;
     known.add(fp);
@@ -244,9 +284,14 @@ export function findSource(id: string): ResolvedSource | null {
  */
 export function derivedSourceById(id: string): ResolvedSource | null {
   const creds = readCredentials();
+  const selfOrigins = localGatewayOrigins();
   for (const m of collectModelsFromAllTargets()) {
     const s = deriveSourceFromModel(m);
-    if (s && s.id === id) return materialize(s, creds);
+    if (!s || s.id !== id) continue;
+    // 与 listAllSources 保持一致：列表里不出现的东西，也不能在这里被找到
+    const o = urlOrigin(s.baseUrl);
+    if (o && selfOrigins.has(o)) continue;
+    return materialize(s, creds);
   }
   return null;
 }
@@ -453,16 +498,36 @@ export function promoteSource(id: string): Source {
     return upsertSourceUnlocked({
       baseUrl: derived.baseUrl,
       ...(derived.apiKey ? { apiKey: derived.apiKey } : {}),
-      label: derived.label,
+      /**
+       * 推导源无 Key 时 label 会带「（无 Key）」后缀（见 deriveSourceFromModel），
+       * 那是列表里的一次性提示。固化进源库后这个后缀会变成永久名字，
+       * 一旦后来补了 Key 就自相矛盾 —— 源库里本来就有 hasKey 状态，不需要名字承担。
+       */
+      label: derived.label.replace(/（无 Key）$/, ''),
     });
   });
 }
 
-/** 设置/清除用户强制协议 */
+/**
+ * 设置/清除用户强制协议。
+ *
+ * 推导源同样落不了盘（它没有源记录），因此这里要和删除一样分流：
+ * 报「推导源，请先固化」而不是「源不存在」—— 后者会让用户对着列表里的
+ * 条目怀疑自己点错了。
+ */
 export function setPreferredProtocol(id: string, protocol: WireProtocol | null): Source {
   const data = readSources();
   const s = data.sources.find((x) => x.id === id);
-  if (!s) throw new ProfileError(`源不存在：${id}`);
+  if (!s) {
+    const derived = derivedSourceById(id);
+    if (derived) {
+      throw new ProfileError(
+        `「${derived.label}」是从模型配置推导出的源，无法标记协议。`,
+        '推导源没有落盘记录，协议标记无处保存。点「固化」把它转为实名源后即可标记。',
+      );
+    }
+    throw new ProfileError(`源不存在：${id}`);
+  }
   if (protocol) s.preferredProtocol = protocol;
   else delete s.preferredProtocol;
   writeSources(data);

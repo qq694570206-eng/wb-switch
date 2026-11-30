@@ -289,7 +289,20 @@ function modeClass(m) {
   // 界面若照旧渲染删除按钮，用户只会收到「源不存在」。
   ok('源卡片按 anonymous 分流动作按钮', /src\.anonymous\s*\?/.test(src), '推导源仍渲染删除按钮 → 点必失败');
   ok('推导源给「固化」入口', /data-act="promote"/.test(src), '只提示不给入口，用户被锁死');
-  ok('推导源的删除按钮被移除', !/src\.anonymous[\s\S]{0,200}data-act="remove"/.test(src));
+  // 精确匹配三元：promote 在真分支，remove 在假分支。
+  // （旧的 `src.anonymous[\s\S]{0,200}data-act="remove"` 靠字符距离，插几行就失效）
+  ok(
+    '「删除」只在非推导源分支出现',
+    /src\.anonymous\s*\?\s*`[^`]*data-act="promote"[^`]*`\s*:\s*`[^`]*data-act="remove"/.test(src),
+    '两边写反或都渲染都会导致推导源出现删除按钮',
+  );
+  // 协议标记要落盘到源记录，推导源没有记录 → 不给入口
+  ok(
+    '「协议」按钮对推导源隐藏',
+    /src\.anonymous\s*\?\s*''\s*:\s*`[^`]*data-act="protocol"/.test(src),
+    '点了会报「源不存在」或标记后消失',
+  );
+  ok('嗅探时说明推导源不保存结果', /推导源不保存嗅探结果/.test(src), '探测出 chat 却仍显示未标记，用户以为看错了');
   ok('固化前有确认', /固化为实名源/.test(src) && /confirmDialog\(/.test(src));
   ok('固化后提示可独立管理', /改名、标协议或删除|可改名/.test(src));
   // 引用视图：推导源没有 sourceId 绑定，查绑定表会得出「没有模型在用」

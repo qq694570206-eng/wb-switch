@@ -24,7 +24,7 @@ import {
 import { sniffAndPersist } from './sources/sniff.js';
 import { judgeAll, supportMatrix } from './sources/select.js';
 import { readRules, upsertRule, removeRule, isConversionImplemented } from './translate/rules.js';
-import { bindModelToSource, sourceUsage, findOrphanBindings } from './sources/bind.js';
+import { bindModelToSource, sourceUsage, derivedSourceUsage, findOrphanBindings } from './sources/bind.js';
 import { planProtocolFill, applyProtocolFill, fillProfilesWithProtocol } from './sources/protocol-fill.js';
 import { loadProfile, saveProfile } from './profiles.js';
 import { resolveRootArg, wbSwitchHome } from './paths.js';
@@ -144,6 +144,10 @@ export async function cmdSources(a: Args): Promise<number> {
         process.stdout.write(`${c.bold(s.label)} ${c.gray(s.baseUrl)}\n`);
         const res = await sniffAndPersist(s, { fingerprintOnly: has(a, 'fingerprint') });
         printSniff(res, '  ');
+        // 推导源没有源记录，嗅探结果落不了盘
+        if (s.anonymous) {
+          process.stdout.write(`  ${c.gray('（推导源不保存嗅探结果；要保留请先 sources promote）')}\n`);
+        }
       }
       return ExitCode.OK;
     }
@@ -204,7 +208,9 @@ export async function cmdSources(a: Args): Promise<number> {
       const targets = which ? [resolve(a, which)] : listAllSources().filter((s) => !s.anonymous);
       heading('源被引用情况');
       for (const s of targets) {
-        const u = sourceUsage(s.id, snaps);
+        // 推导源没有 sourceId 绑定关系 —— 它正是「没绑定源」的模型反推出来的，
+        // 用绑定表统计会得出「未被引用」，与事实相反
+        const u = s.anonymous ? derivedSourceUsage(s.id, snaps) : sourceUsage(s.id, snaps);
         process.stdout.write(`  ${c.bold(s.label)}  ${u.total ? `${u.total} 个模型` : c.gray('未被引用')}\n`);
         for (const p of u.byProfile) {
           process.stdout.write(`    ${c.gray(`${p.target}/${p.profile}`)}: ${p.models.join(', ')}\n`);
