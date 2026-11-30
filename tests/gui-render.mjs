@@ -298,6 +298,26 @@ function modeClass(m) {
   ok('不再误称「删除它不会影响任何模型」适用于推导源', /if \(src\.anonymous\)/.test(src));
 }
 
+// ── 21. 源列表默认折叠推导源 ──
+{
+  // 推导源是模型配置的投影，删不掉也管不了。默认展开会让用户面对一屏
+  // 不可操作的条目（实测真实数据：17 个源全是推导源、实名 0 个）。
+  ok('状态默认折叠推导源', /showDerived:\s*false/.test(src), '默认展开会让用户看到一屏删不掉的条目');
+  ok('列表用 visible 渲染（不是 d.sources 全量）', /\$\('#sourceList'\)\.innerHTML = visible/.test(src));
+  ok('实名源与推导源分开过滤', /filter\(\(x\) => !x\.anonymous\)/.test(src) && /filter\(\(x\) => x\.anonymous\)/.test(src));
+  ok('开关按钮带数量', /推导源（\$\{derived\.length\}）/.test(src), '不显示数量，用户不知道被藏了几个');
+  ok(
+    '只有推导源时不说「还没有登记任何源」',
+    /源库里还没有实名源/.test(src),
+    '用户明明有 17 个源在用，报「没有源」是误导',
+  );
+  ok('空态里给内联展开入口', /btnShowDerivedInline/.test(src));
+  ok('开关文案说明不能删除', /不能删除/.test(src));
+  const html = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html'), 'utf8');
+  ok('HTML 里有折叠开关', /id="btnToggleDerived"/.test(html));
+  ok('开关默认隐藏（无推导源时不占位）', /id="btnToggleDerived"[^>]*hidden/.test(html));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

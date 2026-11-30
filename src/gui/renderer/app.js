@@ -36,6 +36,14 @@
     switchError: null, // 最近一次切换失败 { name, message }（驱动详情页内联错误条）
     lastActiveSeen: null, // 上次渲染时的生效源名（变了就滚动到可见）
     sources: null, // 上游源概览（含协议判定与规则）
+    /**
+     * 是否在「源列表」里展开推导源。
+     *
+     * 推导源是从模型配置的 url + Key 反推出来的**投影**，不在源库里 ——
+     * 它删不掉、也不需要「管理」。默认折叠，否则真实用户在源管理页看到的
+     * 会是一屏不可操作的条目（实测他 17 个源全是推导源，实名 0 个）。
+     */
+    showDerived: false,
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -2625,6 +2633,12 @@
     renderSources(data);
   }
 
+  /** 展开/收起推导源（纯界面偏好，不落盘：它只影响这一屏怎么摆） */
+  function toggleDerived() {
+    state.showDerived = !state.showDerived;
+    renderSources(state.sources);
+  }
+
   function renderSources(d) {
     if (!d) return;
     const s = d.summary;
@@ -2647,8 +2661,38 @@
       ${protoCards}
     </div>`;
 
-    // 源列表
-    if (!d.sources.length) {
+    // 源列表：默认只列实名源。推导源是模型配置的投影，不是可管理的记录
+    const named = d.sources.filter((x) => !x.anonymous);
+    const derived = d.sources.filter((x) => x.anonymous);
+    const visible = state.showDerived ? d.sources : named;
+
+    // 开关按钮：数量始终显示，让用户知道「被折叠的有几个」
+    const toggle = $('#btnToggleDerived');
+    if (toggle) {
+      const hasDerived = derived.length > 0;
+      toggle.hidden = !hasDerived;
+      toggle.textContent = `${state.showDerived ? '隐藏' : '显示'}推导源（${derived.length}）`;
+      toggle.title = state.showDerived
+        ? '收起推导源'
+        : '推导源由模型的地址与 Key 反推而来，不在源库里：不能删除，也只能固化后才能管理';
+    }
+
+    if (!visible.length) {
+      // 空态要分清三件事：真的一个源都没有 / 只有推导源被折叠了 / 折叠后确实为空
+      if (derived.length && !state.showDerived) {
+        $('#sourceList').innerHTML = `<div class="empty-state">
+          <div class="empty-icon">⇄</div>
+          <h2>源库里还没有实名源</h2>
+          <p>当前有 ${derived.length} 个「推导源」，它们是各模型自己的地址与 Key 汇总出来的，
+             不属于源库，因此不能删除。</p>
+          <p>点右上角「显示推导源（${derived.length}）」可以查看并把其中常用的「固化」成实名源；
+             固化之后就能统一改名、标协议、删除。</p>
+          <button class="btn btn-quiet" id="btnShowDerivedInline">显示推导源（${derived.length}）</button>
+        </div>`;
+        const inline = $('#btnShowDerivedInline');
+        if (inline) inline.onclick = () => toggleDerived();
+        return;
+      }
       $('#sourceList').innerHTML = `<div class="empty-state">
         <div class="empty-icon">⇄</div>
         <h2>还没有登记任何源</h2>
@@ -2657,7 +2701,7 @@
       return;
     }
 
-    $('#sourceList').innerHTML = d.sources
+    $('#sourceList').innerHTML = visible
       .map((src) => {
         const protoChips = src.protocols.length
           ? src.protocols.map((p) => `<span class="proto-chip is-on">${esc(p)}</span>`).join('')
@@ -3219,12 +3263,20 @@
     $('#btnSourceRefresh').onclick = () => void loadSources();
     $('#btnSourceAdd').onclick = () => openSourceEditModal(null);
     $('#btnProtocolFill').onclick = () => void openProtocolFillModal();
+    $('#btnToggleDerived').onclick = () => toggleDerived();
     $('#btnSourceSniffAll').onclick = () => {
       void guarded(async () => {
         const list = state.sources?.sources ?? [];
+        // 推导源是投影，嗅探结果无处落盘（它没有源记录），所以批量嗅探只针对实名源。
+        // 想嗅探推导源：先展开列表，在卡片上单独嗅探，或先固化。
         const targets = list.filter((s) => !s.anonymous);
         if (!targets.length) {
-          toast('info', '没有可嗅探的实名源');
+          const n = list.filter((s) => s.anonymous).length;
+          toast(
+            'info',
+            n ? '没有可批量嗅探的实名源' : '没有可嗅探的源',
+            n ? `另有 ${n} 个推导源：展开列表可在卡片上单独嗅探，或先固化再统一管理。` : '',
+          );
           return;
         }
         // 分项统计：不要用「尝试了几个」冒充「成功了几个」。
