@@ -98,6 +98,19 @@ export interface Source {
    * 本字段为空才回退看 Profile 标记。迁移见 sources/migrate-image-marks.ts。
    */
   imageModels?: string[];
+  /**
+   * 上游 `GET /models` 拉回来的模型清单快照（缓存）。
+   *
+   * 为什么要有：源本身不持有「有哪些模型」——模型清单原先只存在于各 target 的
+   * profile 快照里，于是**新建的源在「模型协议」里是空的**，用户想先把协议标好
+   * 再去绑定模型时无处可标。这个字段补上「源知道自己有哪些模型」。
+   *
+   * 只作展示与预配置用：真正决定请求走哪条的是 profile 里的模型条目。
+   * 未绑定的模型即使标了协议也不会有流量（绑定后自动生效）。
+   */
+  models?: string[];
+  /** 最近一次拉取模型清单的时间 */
+  modelsFetchedAt?: string;
   createdAt?: string;
 }
 

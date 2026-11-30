@@ -94,7 +94,10 @@ import {
   adoptAllSourcesGui,
   setSourceProtocolGui,
   sourceModelsGui,
+  fetchSourceModelsGui,
   setModelProtocolsGui,
+  setModelProtocolsBatchGui,
+  probeSourceProtocolsGui,
   fillProtocolsGui,
   updateSourceGui,
   protocolDiagnostics,
@@ -667,8 +670,20 @@ function registerIpc(): void {
   );
   // ── 模型级协议（同一源里各模型协议可能不同）──
   ipcMain.handle('wb:sourceModels', (_e, id: string) => handle(() => sourceModelsGui(id)));
+  // 从上游 GET /models 拉清单并缓存：新源还没绑模型时也能先标协议
+  ipcMain.handle('wb:sourceModelsFetch', (_e, id: string) => handleAsync(() => fetchSourceModelsGui(id)));
   ipcMain.handle('wb:modelProtocols', (_e, sourceId: string, model: string, protocols: string[]) =>
     handle(() => setModelProtocolsGui(sourceId, model, protocols)),
+  );
+  // 批量保存：一次写盘，避免改十个模型写十次（中途失败会留下半新半旧）
+  ipcMain.handle(
+    'wb:modelProtocolsBatch',
+    (_e, sourceId: string, entries: { model: string; protocols: string[] }[]) =>
+      handle(() => setModelProtocolsBatchGui(sourceId, entries)),
+  );
+  // 探测：逐个协议打一次最小请求，问上游到底吃哪个（只读，不写盘）
+  ipcMain.handle('wb:probeProtocols', (_e, sourceId: string, model: string) =>
+    handleAsync(() => probeSourceProtocolsGui(sourceId, model)),
   );
   // 按 URL 端点推断补全协议声明（可选优化：声明只用于告诉网关该转换什么）
   ipcMain.handle('wb:protocolFill', (_e, apply?: boolean) => handle(() => fillProtocolsGui(apply === true)));

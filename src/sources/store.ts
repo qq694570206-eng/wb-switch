@@ -123,6 +123,19 @@ function normalizeSource(s: Source): Source {
       }
       return Object.keys(out).length ? { modelProtocols: out } : {};
     })(),
+    /**
+     * 上游模型清单快照。同样是白名单字段：漏了它就「拉取成功、刷新即空」。
+     * 去掉空串与重复，保留上游给出的顺序。
+     */
+    ...(() => {
+      if (!Array.isArray(s.models)) return {};
+      const list = [...new Set(s.models.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean))];
+      if (!list.length) return {};
+      return {
+        models: list,
+        ...(typeof s.modelsFetchedAt === 'string' && s.modelsFetchedAt ? { modelsFetchedAt: s.modelsFetchedAt } : {}),
+      };
+    })(),
   };
 }
 

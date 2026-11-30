@@ -1332,10 +1332,91 @@ export interface ComboTestResult {
   message: string;
   /** 网关没在跑：链路无从验证，需要先启动 */
   needsGateway?: boolean;
+  /** 实际用哪些客户端协议试过（按顺序） */
+  tried?: string[];
+  /**
+   * 网关判「协议不匹配」时，每个后端各自支持什么。
+   *
+   * 这是唯一能直接告诉用户「该把谁的协议改成什么」的信息，
+   * 只塞在一行 message 里太浪费 —— 界面要按行渲染并给操作入口。
+   */
+  blocks?: { profile: string; model: string; protocols: string[]; reason: string }[];
+}
+
+/** 单次试跑的中间结果（多一个「是不是协议问题」的判定，不对外暴露） */
+interface ComboProbeOutcome extends ComboTestResult {
+  protocolMismatch: boolean;
+}
+
+/** 按指定客户端协议打一次最小请求 */
+async function probeComboOnce(base: string, name: string, protocol: 'chat' | 'responses'): Promise<ComboProbeOutcome> {
+  const t0 = Date.now();
+  const path = protocol === 'chat' ? '/v1/chat/completions' : '/v1/responses';
+  const body =
+    protocol === 'chat'
+      ? { model: name, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false }
+      : { model: name, input: 'ping', max_output_tokens: 16, stream: false };
+
+  const fetched = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(70_000),
+  }).then(
+    (r) => ({ ok: true as const, r }),
+    (err: unknown) => ({ ok: false as const, err }),
+  );
+  if (!fetched.ok) {
+    return {
+      ok: false,
+      ms: Date.now() - t0,
+      status: 0,
+      attempts: [],
+      message: `连不上网关：${describeError(fetched.err)}`,
+      protocolMismatch: false,
+    };
+  }
+
+  const res = fetched.r;
+  const ms = Date.now() - t0;
+  const text = await res.text().catch(() => '');
+  if (res.ok) {
+    return { ok: true, ms, status: res.status, attempts: [], message: `通了（${protocol} · ${ms}ms）`, protocolMismatch: false };
+  }
+
+  let attempts: string[] = [];
+  let message = text.slice(0, 400) || `HTTP ${res.status}`;
+  let protocolMismatch = false;
+  let blocks: ComboTestResult['blocks'];
+  try {
+    const j = JSON.parse(text) as {
+      error?: {
+        type?: string;
+        message?: string;
+        attempts?: unknown;
+        details?: { backends?: { profile?: string; model?: string; protocols?: unknown; reason?: string }[] };
+      };
+    };
+    if (Array.isArray(j.error?.attempts)) attempts = j.error!.attempts!.map((a) => String(a));
+    if (typeof j.error?.message === 'string') message = j.error.message;
+    protocolMismatch = j.error?.type === 'protocol_mismatch';
+    const list = j.error?.details?.backends;
+    if (Array.isArray(list) && list.length) {
+      blocks = list.map((b) => ({
+        profile: String(b.profile ?? ''),
+        model: String(b.model ?? ''),
+        protocols: Array.isArray(b.protocols) ? b.protocols.map(String) : [],
+        reason: String(b.reason ?? ''),
+      }));
+    }
+  } catch {
+    /* 非 JSON 响应：保留原文，够定位了 */
+  }
+  return { ok: false, ms, status: res.status, attempts, message, protocolMismatch, ...(blocks ? { blocks } : {}) };
 }
 
 /**
- * 试跑一个组合：经本地网关发一次最小 chat 请求。
+ * 试跑一个组合：经本地网关发一次最小请求。
  *
  * 为什么走网关而不是逐个后端直连：组合的语义是「网关按成员顺序调度」。
  * 直连成员只能证明那个源活着，证明不了组合会选中它（还有冷却、协议协商、
@@ -1343,6 +1424,11 @@ export interface ComboTestResult {
  *
  * 先 mergeComboIntoRoutes：试跑必须针对**当前**成员，而不是上次追加时
  * 留下的旧路由（改了成员但没重新追加，也应该能试）。
+ *
+ * 协议矩阵：先 chat、遇 protocol_mismatch 再试 responses。
+ * 早前写死 chat，于是「只服务 Codex」的组合（成员全是 responses-only）
+ * 试跑必然报错，而 Codex 切过去其实是通的 —— 用错工具得出的错误结论。
+ * 只有明确是协议问题时才换协议重试；网络/鉴权/限流重试没有意义。
  */
 export async function testCombo(name: string): Promise<ComboTestResult> {
   const root = getRoot();
@@ -1360,49 +1446,40 @@ export async function testCombo(name: string): Promise<ComboTestResult> {
       message: '网关没在运行：试跑要经过网关的调度与协议协商，先启动网关',
     };
   }
-  const port = st.port ?? readRoutes(root).port;
-  const t0 = Date.now();
-  const fetched = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: name,
-      messages: [{ role: 'user', content: 'ping' }],
-      max_tokens: 1,
-      stream: false,
-    }),
-    signal: AbortSignal.timeout(70_000),
-  }).then(
-    (r) => ({ ok: true as const, r }),
-    (err: unknown) => ({ ok: false as const, err }),
-  );
-  if (!fetched.ok) {
-    return {
-      ok: false,
-      ms: Date.now() - t0,
-      status: 0,
-      attempts: [],
-      message: `连不上网关：${describeError(fetched.err)}`,
-    };
-  }
+  const base = `http://127.0.0.1:${st.port ?? readRoutes(root).port}`;
 
-  const res = fetched.r;
-  const ms = Date.now() - t0;
-  const text = await res.text().catch(() => '');
-  if (res.ok) {
-    return { ok: true, ms, status: res.status, attempts: [], message: `通了（${ms}ms）` };
+  const tried: ('chat' | 'responses')[] = [];
+  for (const proto of ['chat', 'responses'] as const) {
+    tried.push(proto);
+    const r = await probeComboOnce(base, name, proto);
+    if (r.ok) {
+      return {
+        ok: true,
+        ms: r.ms,
+        status: r.status,
+        attempts: r.attempts,
+        tried,
+        ...(tried.length > 1 ? { message: `${r.message}：chat 不通，换 responses 才通` } : { message: r.message }),
+      };
+    }
+    if (!r.protocolMismatch) {
+      // 不是协议问题（网络/鉴权/限流）：换协议重试没有意义
+      return { ok: false, ms: r.ms, status: r.status, attempts: r.attempts, message: r.message, tried, ...(r.blocks ? { blocks: r.blocks } : {}) };
+    }
+    if (proto === 'responses') {
+      return {
+        ok: false,
+        ms: r.ms,
+        status: r.status,
+        attempts: r.attempts,
+        tried,
+        message: `${r.message}（chat 与 responses 都不通，是协议问题）`,
+        ...(r.blocks ? { blocks: r.blocks } : {}),
+      };
+    }
   }
-
-  let attempts: string[] = [];
-  let message = text.slice(0, 400) || `HTTP ${res.status}`;
-  try {
-    const j = JSON.parse(text) as { error?: { message?: string; attempts?: unknown } };
-    if (Array.isArray(j.error?.attempts)) attempts = j.error!.attempts!.map((a) => String(a));
-    if (typeof j.error?.message === 'string') message = j.error.message;
-  } catch {
-    /* 非 JSON 响应：保留原文，够定位了 */
-  }
-  return { ok: false, ms, status: res.status, attempts, message };
+  /* 循环必然在上面 return，这里只为类型收敛 */
+  return { ok: false, ms: 0, status: 0, attempts: [], message: '未知结果', tried };
 }
 
 /** 当前调度策略（模型组页顶部开关的读取端） */
@@ -1439,7 +1516,10 @@ export {
   updateSourceGui,
   setSourceProtocolGui,
   sourceModelsGui,
+  fetchSourceModelsGui,
   setModelProtocolsGui,
+  setModelProtocolsBatchGui,
+  probeSourceProtocolsGui,
   fillProtocolsGui,
   protocolDiagnostics,
   bindModelsGui,

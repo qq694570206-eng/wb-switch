@@ -157,6 +157,41 @@ function decideByEgress(
  * 任何一跳缺转换器时也返回 null —— 规划阶段已经保证路径上的边都存在，
  * 这里再兜一次底（防御注册表被运行时改动）。
  */
+/**
+ * 为「透传失败」挑一条退路：起点是客户端协议，终点必须**换个协议**。
+ *
+ * 为什么不能像原来那样把终点写死成 chat：
+ *   WorkBuddy 是 chat 客户端。它透传失败时（上游其实只说 responses/anthropic），
+ *   `planPath('chat','chat')` 返回零跳路径，转换等于原样重发同一端点，
+ *   第二次必然还是 404 —— 表现成「有降级能力，但对最常用的客户端无效」。
+ *   终点必须排除客户端协议本身，才有真正的第二条路。
+ *
+ * 候选顺序：声明清单里出现的其它协议优先（那是已知的候选终点），
+ * 其余按 chat > responses > anthropic 补齐；同跳数时先出现者胜。
+ * 只返回**一条** —— 连试多个协议会让一次失败放大成三四次请求，
+ * 而全都不通时基本可判定不是协议问题。
+ */
+function planFallbackPath(
+  clientProtocol: WireProtocol,
+  declared: readonly WireProtocol[],
+  allowed?: (from: WireProtocol, to: WireProtocol) => boolean,
+): ConversionPath | null {
+  const others = (['chat', 'responses', 'anthropic', 'gemini'] as WireProtocol[]).filter(
+    p => p !== clientProtocol,
+  );
+  const ordered = [
+    ...others.filter(p => declared.includes(p)),
+    ...others.filter(p => !declared.includes(p)),
+  ];
+  let best: ConversionPath | null = null;
+  for (const to of ordered) {
+    const p = planPath(clientProtocol, to, allowed);
+    if (!p) continue;
+    if (!best || p.length < best.length) best = p;
+  }
+  return best;
+}
+
 function convertRequestOnce(
   raw: Buffer,
   path: ConversionPath,
@@ -387,13 +422,42 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
       /** 响应侧需要转回客户端协议时非空 */
       let clientEnvelope: ClientEnvelope | null = null;
-      /** 是否走透传（响应原样回给客户端，不做格式转换） */
-      let passthroughResponses = false;
       /**
        * 透传失败后的降级副本：上游「看起来」支持该协议，实际返回 404/405
        * 或「unknown field」时改走转换重发。两份 body 都预先算好。
+       *
+       * 每个后端都要重算（不同后端的协议声明可能不同），所以主循环开头会清空，
+       * 否则会拿着上一个后端的副本去打新后端。
        */
       let convertFallback: { body: Buffer; envelope: ClientEnvelope; target: WireProtocol } | null = null;
+
+      /**
+       * 准备「透传失败 → 换协议重发」的副本。
+       *
+       * 返回 null = 没有第二条路（其它协议都没转换器，或 body 不是 JSON）。
+       * 调用方据此决定是否允许降级 —— 不允许时 forwardOnce 会照常把原始错误
+       * 写给客户端，而不是先吞掉再干等着。
+       */
+      function buildFallback(
+        clientBody: Buffer | null,
+        proto: WireProtocol,
+        declared: readonly WireProtocol[],
+        sourceId?: string,
+      ): { body: Buffer; envelope: ClientEnvelope; target: WireProtocol } | null {
+        if (!clientBody) return null;
+        const convPath = planFallbackPath(proto, declared, (a, b) =>
+          ruleAllows(readRuleTable().rules, a, b, sourceId),
+        );
+        if (!convPath) return null;
+        const conv = convertRequestOnce(clientBody, convPath, model);
+        if (!conv) return null;
+        const upstream = convPath.hops[convPath.hops.length - 1]!;
+        return {
+          body: conv.body,
+          envelope: { protocol: proto, upstream, hops: [...convPath.hops], model, stream: conv.stream },
+          target: upstream,
+        };
+      }
       /** 客户端原始 body（per-backend 重新协商时的起点） */
       let originalClientBody: Buffer | null = null;
       /** 客户端协议（供主循环逐后端复判） */
@@ -449,27 +513,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
         if (decision.kind === 'passthrough') {
           // 直连：body 原样，响应原样
-          if (isResponses) passthroughResponses = true;
-          // 提前准备一份转换版，用于透传失败后降级（仅当有可用路径时）
-          const fbPath = planPath(clientProtocol, srcProtocols.includes('chat') ? 'chat' : 'chat', (a, b) =>
-            ruleAllows(readRuleTable().rules, a, b, fb?.sourceId),
-          );
-          if (fbPath) {
-            const conv = convertRequestOnce(originalClientBody, fbPath, model);
-            if (conv) {
-              convertFallback = {
-                body: conv.body,
-                envelope: {
-                  protocol: clientProtocol,
-                  upstream: 'chat',
-                  hops: [...fbPath.hops],
-                  model,
-                  stream: conv.stream,
-                },
-                target: 'chat',
-              };
-            }
-          }
+          // 降级副本不在这里准备：主循环会按**每个后端**的声明分别准备
+          // （组合成员的协议可能不同，用首后端的候选终点去试别的后端是错的）
           console.log(`[wb-gateway] ${rid} 协议协商：透传 ${clientProtocol}（${decision.reason}）`);
         } else if (decision.kind === 'convert') {
           const conv = convertRequestOnce(originalClientBody, decision.path, model);
@@ -491,7 +536,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           // 首后端不可用 ≠ 整个路由不可用（后面可能有原生支持的源），
           // 交给主循环逐后端判定。
           console.log(`[wb-gateway] ${rid} 协议协商：首后端不可用（${decision.reason}），交由 fallback 逐后端判定`);
-          if (isResponses) passthroughResponses = true;
+          // body 仍是客户端原样，属于透传语义；降级副本由主循环按每个后端的
+          // 声明分别准备（首后端 blocked 时拿不到它的候选终点）
         }
       }
 
@@ -698,6 +744,10 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
          * 转换后则是路径终点协议。
          */
         let backendTargetProtocol: WireProtocol = 'chat';
+        /** 本后端是否走透传（envelope 为空即响应原样回传） */
+        let backendPassthrough = backendEnvelope === null;
+        // 降级副本按后端单独准备：上一轮的副本终点未必适配这个后端
+        convertFallback = null;
 
         if (originalClientBody) {
           const bProtocols = backend.sourceProtocols ?? [];
@@ -725,6 +775,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               // 该后端原生支持客户端协议：原始 body，响应不做格式转换
               backendBody = originalClientBody;
               backendEnvelope = null;
+              backendPassthrough = true;
               // 透传到非 chat 入口时，端点也要跟着换（如 anthropic 客户端打 anthropic 源）
               backendTargetProtocol = needProtocol === 'chat' ? 'chat' : needProtocol;
             } else {
@@ -742,9 +793,33 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 model,
                 stream: conv.stream,
               };
+              backendPassthrough = false;
               // 端点按路径终点协议推导（多跳时终点可能不是 chat）
               backendTargetProtocol = bDec.path.hops[bDec.path.hops.length - 1]!;
             }
+          }
+
+          /**
+           * 该后端未声明协议 → 按客户端协议直试（与首轮协商同一口径）。
+           *
+           * 端点必须跟着客户端协议走：默认值 'chat' 会让 anthropic 客户端把
+           * /messages 形状的 body 发到 /chat/completions。上游要么 404，
+           * 要么按 chat 解析出一个空消息 —— 表现为「请求通了但回复是空的」。
+           */
+          {
+            if (!bProtocols.length) backendTargetProtocol = needProtocol;
+          }
+
+          /**
+           * 透传（含「该后端未声明协议」）时准备换协议退路。
+           *
+           * 这是 chat 客户端唯一的自愈机会：WorkBuddy 发 chat、上游其实只说
+           * responses，直打 /chat/completions 必然 404；有副本就能在同一次请求内
+           * 改成 chat→responses 重发，用户无感。以前副本终点被写死成 chat，
+           * chat 客户端等于没有退路。
+           */
+          if (backendPassthrough) {
+            convertFallback = buildFallback(originalClientBody, needProtocol, bProtocols, backend.sourceId);
           }
         }
 
@@ -764,8 +839,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         try {
           const maxAttempts = 1 + cfg.transientRetries;
           let attemptFailure = '';
-          /** 本次后端是否还有「透传 → 转换」的降级机会 */
-          let canFallbackToConvert = passthroughResponses && convertFallback !== null;
+          /** 本次后端是否还有「透传 → 换协议转换」的降级机会 */
+          let canFallbackToConvert = backendEnvelope === null && convertFallback !== null;
           let usedBody = backendBody;
           let usedEnvelope = backendEnvelope;
 
@@ -789,25 +864,31 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               recordOutcome(hostKeyOf(backend.url), backendTargetProtocol, 'ok');
               return;
             }
-            // ── 透传降级：上游虽然看起来支持 responses，实际没有该端点 ──
+            // ── 透传降级：端点其实不存在（或字段对不上）时换协议重发 ──
             // 404/405 或 400「unknown field」是协议类信号，不是模型/网络问题，
             // 改走转换重发一次（同一后端，不消耗调度额度）。
             if (canFallbackToConvert && result.failure) {
               const fc0 = result.failure;
               if (isProtocolIshFailure(fc0) && !flow.opened) {
                 canFallbackToConvert = false;
+                const failedProto = backendTargetProtocol;
                 usedBody = convertFallback!.body;
                 usedEnvelope = convertFallback!.envelope;
                 /**
-                 * 降级后上游协议变了：透传时是客户端协议（可能已把端点换成
-                 * /responses 之类），改走转换后终点是转换路径的末端（一般是 chat）。
-                 * 不同步这一项，重发会继续打到 /responses，第二次仍然是 404 ——
-                 * 而第一次的 404 早已写给客户端，表现为「降级等于没做」。
+                 * 降级后上游协议变了：透传时用的是客户端协议（端点也按它推导），
+                 * 改走转换后终点是路径末端（chat / responses / anthropic 都可能）。
+                 * 不同步这一项，重发会继续打旧端点，第二次仍然 404 ——
+                 * 客户端只会看到「降级等于没做」。
                  */
                 backendTargetProtocol = convertFallback!.envelope.upstream;
-                attemptsLog.push(`${bKey}:passthrough-failed→convert`);
-                // 记录协议不可用（达到阈值后进负缓存，下次直接转换）
-                recordOutcome(hostKeyOf(backend.url), convertFallback!.target, 'protocol-unsupported');
+                attemptsLog.push(`${bKey}:passthrough-failed→${convertFallback!.target}`);
+                /**
+                 * 记的是「透传实际失败的那个协议」，不是转换终点。
+                 * 记反会把上游真正支持的能力标成不可用：responses 客户端打
+                 * /responses 拿 404，却把 chat 记成不支持，之后所有 chat 请求
+                 * 都会被错误地转走。
+                 */
+                recordOutcome(hostKeyOf(backend.url), failedProto, 'protocol-unsupported');
                 attempt--; // 降级不算一次瞬时重试
                 continue;
               }

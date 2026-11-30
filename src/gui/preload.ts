@@ -112,9 +112,17 @@ const api = {
   sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),
   /** 某源下的模型清单（含各自的协议声明） */
   sourceModels: (id: string) => ipcRenderer.invoke('wb:sourceModels', id),
+  /** 从上游拉模型清单（GET /models），缓存到源上供预配置 */
+  sourceModelsFetch: (id: string) => ipcRenderer.invoke('wb:sourceModelsFetch', id),
   /** 设置某源里某个模型的协议（空数组 = 回到自动） */
   modelProtocols: (sourceId: string, model: string, protocols: string[]) =>
     ipcRenderer.invoke('wb:modelProtocols', sourceId, model, protocols),
+  /** 批量保存模型协议：一次写盘 */
+  modelProtocolsBatch: (sourceId: string, entries: { model: string; protocols: string[] }[]) =>
+    ipcRenderer.invoke('wb:modelProtocolsBatch', sourceId, entries),
+  /** 探测某模型实际上游支持哪些协议（只读，花真实额度） */
+  probeProtocols: (sourceId: string, model: string) =>
+    ipcRenderer.invoke('wb:probeProtocols', sourceId, model),
   protocolFill: (apply?: boolean) => ipcRenderer.invoke('wb:protocolFill', apply === true),
 
   // ── 协议诊断（某协议下哪些源可用）──

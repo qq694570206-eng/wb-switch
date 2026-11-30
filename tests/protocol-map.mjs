@@ -225,6 +225,7 @@ function json(text) {
 let respUp;
 let chatUp;
 let anthUp;
+let chatStrictUp;
 try {
   const seen = [];
   // 只认 /responses 的上游（模拟「只会说 responses」的推理模型）
@@ -294,6 +295,36 @@ try {
     });
   });
 
+  /**
+   * 严格 chat 上游：除 /chat/completions 一律 404。
+   *
+   * 用于验证「未声明协议 + 非 chat 客户端」的自动降级 —— 真实上游也是这样：
+   * 不存在的端点回 404，而不是回一个形状不同的 200。
+   */
+  chatStrictUp = await upstream((rq, rs) => {
+    const chunks = [];
+    rq.on('data', (c) => chunks.push(c));
+    rq.on('end', () => {
+      const b = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      seen.push({ who: 'chat-strict', shape: shapeOf(b), path: rq.url });
+      if (!rq.url?.includes('/chat/completions')) {
+        rs.writeHead(404, { 'content-type': 'application/json' });
+        rs.end(JSON.stringify({ error: { message: 'not found' } }));
+        return;
+      }
+      rs.writeHead(200, { 'content-type': 'application/json' });
+      rs.end(
+        JSON.stringify({
+          id: 'cs1',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'from-chat-strict' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          model: b.model,
+        }),
+      );
+    });
+  });
+
   const respPort = respUp.address().port;
   const chatPort = chatUp.address().port;
   const anthPort = anthUp.address().port;
@@ -310,6 +341,18 @@ try {
   const srcAnth = store.upsertSource({ baseUrl: `http://127.0.0.1:${anthPort}/v1`, apiKey: 'k', label: 'anth-only' });
   store.setModelProtocols(srcAnth.id, 'claude-m', ['anthropic']);
 
+  // 两个**完全不声明**协议的源（旧数据形态）：不设 modelProtocols，也不设 protocolSupport
+  const srcUndeclResp = store.upsertSource({
+    baseUrl: `http://127.0.0.1:${respPort}/v1`,
+    apiKey: 'k',
+    label: 'undeclared-resp',
+  });
+  const srcUndeclChat = store.upsertSource({
+    baseUrl: `http://127.0.0.1:${chatStrictUp.address().port}/v1`,
+    apiKey: 'k',
+    label: 'undeclared-chat',
+  });
+
   routes.writeRoutes(WB, {
     port: 0,
     retry: 0,
@@ -323,6 +366,9 @@ try {
         backends: [{ sourceId: srcChatOk.id, profile: 'chat-ok', model: 'plain-m', protocols: ['chat'] }],
       },
       { alias: 'anth-model', backends: [{ sourceId: srcAnth.id, profile: 'anth-only', model: 'claude-m' }] },
+      // 未声明协议 → 客户端按自己的协议直试，失败了靠降级自救
+      { alias: 'auto-resp', backends: [{ sourceId: srcUndeclResp.id, profile: 'undeclared-resp', model: 'auto-m' }] },
+      { alias: 'auto-chat', backends: [{ sourceId: srcUndeclChat.id, profile: 'undeclared-chat', model: 'auto-m' }] },
     ],
   });
 
@@ -418,7 +464,64 @@ try {
     ok('回程正文非空', String(body?.output_text || '') === 'from-anthropic', r.text.slice(0, 300));
   }
 
-  // ── 5.8 旧数据（无任何声明）→ chat 客户端直连零变更 ──
+  // ── 5.8 未声明 + chat 客户端 + 上游只说 responses：透传 404 后自动换协议救回 ──
+  //
+  // 这是最容易被漏掉、也最影响体感的一条：WorkBuddy 发 chat，源没标协议，
+  // 上游其实只有 /responses。以前直打 404 就直接失败（降级终点被写死成 chat，
+  // 等于原地重发）。现在必须在同一次请求内换成 chat→responses 拿回结果。
+  {
+    seen.length = 0;
+    const r = await post(`${base}/v1/chat/completions`, {
+      model: 'auto-resp',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    ok(
+      '未声明 + chat 客户端 + responses-only 上游：最终成功',
+      r.status === 200,
+      `${r.status} ${r.text.slice(0, 300)}`,
+    );
+    ok(
+      '先按客户端协议直试（有一次 /chat/completions）',
+      seen.some((s) => s.path?.includes('/chat/completions')),
+      JSON.stringify(seen),
+    );
+    ok(
+      '随后自动改打 /responses',
+      seen.some((s) => s.path?.includes('/responses') && s.shape === 'responses'),
+      JSON.stringify(seen),
+    );
+    const body = json(r.text);
+    eq('降级后响应已转回 chat 形状', body?.choices?.[0]?.message?.content, 'from-resp');
+  }
+
+  // ── 5.9 未声明 + anthropic 客户端 + 上游只说 chat：同样能救回 ──
+  {
+    seen.length = 0;
+    const r = await post(`${base}/anthropic/v1/messages`, {
+      model: 'auto-chat',
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    ok(
+      '未声明 + anthropic 客户端 + chat-only 上游：最终成功',
+      r.status === 200,
+      `${r.status} ${r.text.slice(0, 300)}`,
+    );
+    ok(
+      '先按客户端协议直试（有一次 /messages）',
+      seen.some((s) => s.path?.includes('/messages')),
+      JSON.stringify(seen),
+    );
+    ok(
+      '随后自动改打 /chat/completions',
+      seen.some((s) => s.path?.includes('/chat/completions')),
+      JSON.stringify(seen),
+    );
+    const body = json(r.text);
+    eq('降级后响应已转回 anthropic 形状', body?.content?.[0]?.text, 'from-chat-strict');
+  }
+
+  // ── 5.10 旧数据（无任何声明）→ chat 客户端直连零变更 ──
   {
     const srcLegacy = store.upsertSource({ baseUrl: `http://127.0.0.1:${chatPort}/v1`, apiKey: 'k', label: 'legacy-none' });
     routes.writeRoutes(WB, {
@@ -437,6 +540,7 @@ try {
   respUp?.close();
   chatUp?.close();
   anthUp?.close();
+  chatStrictUp?.close();
   fs.rmSync(TMP, { recursive: true, force: true });
 }
 

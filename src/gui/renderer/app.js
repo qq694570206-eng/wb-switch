@@ -493,7 +493,7 @@
         } else if (m.sourceId) {
           // 跟随源：源上有标记就够，不算缺失
         } else {
-          chips += `<span class="chip chip-warn" title="未声明协议：不需要转换时直接透传；若该源实际是其它协议，在 Codex/Claude 下可能被转错，可在编辑里声明">协议未声明</span>`;
+          chips += `<span class="chip chip-warn" title="没有声明协议：不需要转换时直接透传（按客户端协议直试）；若该源实际是其它协议，可在「模型协议」里声明">协议：自动（未声明）</span>`;
         }
         const spec = [];
         if (m.maxInputTokens) spec.push(`上下文 ${fmtTokens(m.maxInputTokens)}`);
@@ -3114,18 +3114,60 @@
       const d = await call(api.sourceModels(src.id));
       const PROTO = ['chat', 'responses', 'anthropic', 'gemini'];
       const fallback = (d.sourceProtocols || []).join(' / ');
+      /** 拉取上游清单后重新打开：清单变了要重画，不能拿旧的 rows 糊弄 */
+      const doFetch = () => {
+        void guarded(async () => {
+          const r = await call(api.sourceModelsFetch(src.id));
+          toast(
+            r.fetched ? 'ok' : 'warn',
+            r.fetched ? `拉到 ${r.fetched} 个模型` : '上游没有返回可识别的模型',
+            r.note ? `原始响应：${esc(r.note)}` : '可以在这里先把协议标好，模型绑定到这个源之后自动生效',
+          );
+          closeModal();
+          await openModelProtocolsModal(src);
+          await loadSources();
+        });
+      };
 
-      if (!d.models.length) {
+      /**
+       * 两类模型一起列：
+       *   bound=true  已被某个 target 引用（有流量，标错立刻会撞 404）
+       *   bound=false 只是上游列出来了（标了是预配置，绑定后生效）
+       * 不把后者列出来，「新建源 → 先标协议 → 再绑模型」这条顺序就走不通。
+       */
+      const allRows = [
+        ...d.models.map((m) => ({ ...m, bound: true })),
+        ...(d.listed || []).map((m) => ({
+          modelId: m.modelId,
+          profile: '',
+          declared: m.declared,
+          effective: d.sourceProtocols,
+          image: false,
+          bound: false,
+        })),
+      ];
+
+      const fetchBtn = {
+        label: '从上游拉取模型',
+        className: 'btn btn-quiet',
+        onClick: doFetch,
+      };
+
+      if (!allRows.length) {
         openModal({
           title: `「${src.label}」的模型协议`,
-          body: `<p class="hint-text">这个源下还没有绑定任何模型，所以没有可单独设协议的模型。</p>
-            <p class="hint-text">模型的协议默认跟随源（当前源级：${esc(fallback || '未标记')}）。等模型绑定到这个源之后，再回来就能逐个模型指定。</p>`,
-          footer: [{ label: '知道了', className: 'btn btn-primary', onClick: () => closeModal() }],
+          body: `<p class="hint-text">这个源下还没有模型：既没有客户端引用它，也还没拉过上游清单。</p>
+            <p class="hint-text">先拉一次清单，就能在这里把每个模型的协议标好；等模型绑定到这个源，声明自动生效。
+            当前源级：${esc(fallback || '未声明（按客户端协议直试）')}。</p>`,
+          footer: [
+            { label: '关闭', className: 'btn btn-quiet', onClick: () => closeModal() },
+            { label: '从上游拉取模型', className: 'btn btn-primary', onClick: doFetch },
+          ],
         });
         return;
       }
 
-      const rows = d.models
+      const rows = allRows
         .map((m, i) => {
           const picked = m.declared || [];
           const chips = [`<button class="proto-chip ${picked.length ? '' : 'is-on'}" data-p="auto">自动</button>`]
@@ -3138,10 +3180,12 @@
           return `<div class="mp-row" data-idx="${i}" data-orig="${esc(picked.join(','))}">
             <div class="mp-name">
               <span class="mono">${esc(m.modelId)}</span>
-              <span class="dim">${esc(m.profile)}</span>
+              ${m.profile ? `<span class="dim">${esc(m.profile)}</span>` : ''}
               ${m.image ? '<span class="tag tag-quiet">图片</span>' : ''}
+              ${m.bound ? '' : '<span class="tag tag-quiet" title="上游有这个模型，但还没有客户端引用它。现在标的协议会在绑定后自动生效。">未绑定</span>'}
             </div>
             <div class="mp-chips" data-picked="${esc(picked.join(','))}">${chips}</div>
+            <button class="btn btn-quiet btn-sm mp-probe" title="向这个模型逐个协议各发一个最小请求，看上游实际吃哪个。会消耗极少量额度；结果只回填、不保存。">探测</button>
           </div>`;
         })
         .join('');
@@ -3150,9 +3194,12 @@
         title: `「${src.label}」的模型协议`,
         body: `<p class="hint-text">声明<b>这个模型实际上游说什么协议</b>。工具侧协议是固定的（WorkBuddy=chat、Codex=responses），
             两边不一致时网关会自动转换；转不了会在切换/请求时明确报错，不会静默打错端点。</p>
-          <p class="hint-text">留「自动」= 跟随源级（当前：${esc(fallback || '未标记，按客户端协议直试')}）。</p>
+          <p class="hint-text">留「自动」= 跟随源级（当前：${esc(fallback || '未声明，按客户端协议直试')}）。
+            不确定时点行尾「探测」，会逐个协议问一次上游并回填结果；多选时<b>点击顺序即偏好顺序</b>。
+            清单不全就「从上游拉取模型」${d.modelsFetchedAt ? `（上次拉取：${esc(d.modelsFetchedAt.slice(0, 10))}）` : ''}。</p>
           <div class="mp-list">${rows}</div>`,
         footer: [
+          fetchBtn,
           { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
           {
             label: '保存',
@@ -3164,16 +3211,20 @@
                   const idx = Number(row.dataset.idx);
                   const orig = row.dataset.orig || '';
                   const now = row.querySelector('.mp-chips').dataset.picked || '';
-                  if (orig !== now) changed.push({ m: d.models[idx], protocols: now ? now.split(',') : [] });
+                  if (orig !== now) changed.push({ m: allRows[idx], protocols: now ? now.split(',') : [] });
                 });
                 if (!changed.length) {
                   toast('info', '没有改动');
                   closeModal();
                   return;
                 }
-                for (const c of changed) {
-                  await call(api.modelProtocols(d.sourceId, c.m.modelId, c.protocols));
-                }
+                // 一次写盘：全部成功或全部不生效，不留半新半旧的中间态
+                await call(
+                  api.modelProtocolsBatch(
+                    d.sourceId,
+                    changed.map((c) => ({ model: c.m.modelId, protocols: c.protocols })),
+                  ),
+                );
                 toast('ok', `已更新 ${changed.length} 个模型的协议`, changed.map((c) => `${c.m.modelId}：${c.protocols.join('/') || '自动'}`).join('\n'));
                 closeModal();
                 await loadSources();
@@ -3183,7 +3234,16 @@
         ],
       });
 
-      // chip 交互：单选「自动」清空；协议可多选（顺序即点击顺序 = 偏好序）
+      /** 把一串协议写成 chip 的选中态（点选与探测回填共用同一套规则） */
+      function applyPicked(box, list) {
+        box.dataset.picked = list.join(',');
+        box.querySelectorAll('.proto-chip').forEach((c) => {
+          const cp = c.dataset.p;
+          c.classList.toggle('is-on', cp === 'auto' ? list.length === 0 : list.includes(cp));
+        });
+      }
+
+      // chip 交互：单选「自动」清空；协议可多选（点击顺序 = 偏好顺序）
       document.querySelectorAll('.mp-row .mp-chips').forEach((box) => {
         box.querySelectorAll('.proto-chip').forEach((chip) => {
           chip.onclick = () => {
@@ -3193,14 +3253,43 @@
             if (p === 'auto') next = [];
             else if (cur.includes(p)) next = cur.filter((x) => x !== p);
             else next = cur.concat([p]);
-            box.dataset.picked = next.join(',');
-            box.querySelectorAll('.proto-chip').forEach((c) => {
-              const cp = c.dataset.p;
-              const on = cp === 'auto' ? next.length === 0 : next.includes(cp);
-              c.classList.toggle('is-on', on);
-            });
+            applyPicked(box, next);
           };
         });
+      });
+
+      /**
+       * 探测：问上游「你会说什么协议」。
+       *
+       * 只回填到 chip，不直接保存 —— 探测会花额度，也可能因为限流/模型名错
+       * 得到一个不准的结论，让用户看过再点保存，比自动覆盖声明安全。
+       */
+      document.querySelectorAll('.mp-row').forEach((row) => {
+        const btn = row.querySelector('.mp-probe');
+        if (!btn) return;
+        btn.onclick = () => {
+          void guarded(async () => {
+            const m = allRows[Number(row.dataset.idx)];
+            const label = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = '探测中';
+            try {
+              const rep = await call(api.probeProtocols(d.sourceId, m.modelId));
+              const detail = (rep.results || [])
+                .map((r) => `${r.protocol}：${r.status || r.detail || '无响应'}（${r.ms}ms）`)
+                .join('\n');
+              if (rep.supported && rep.supported.length) {
+                applyPicked(row.querySelector('.mp-chips'), rep.supported);
+                toast('ok', `${m.modelId}：${rep.hint}`, `${detail}\n已回填，点「保存」生效`);
+              } else {
+                toast('warn', `${m.modelId}：${rep.hint}`, detail);
+              }
+            } finally {
+              btn.disabled = false;
+              btn.textContent = label;
+            }
+          });
+        };
       });
     });
   }
@@ -3997,6 +4086,13 @@
       box.className = `combo-test-result ${r.ok ? 'is-ok' : 'is-err'}`;
       const lines = [`${r.ok ? '✓' : '✗'} ${r.message}`];
       for (const a of r.attempts || []) lines.push(`· ${a}`);
+      // 协议不匹配时把「谁只支持什么」摊开，而不是只说一句失败
+      for (const b of r.blocks || []) {
+        lines.push(`· ${b.profile}/${b.model} 只支持 ${(b.protocols || []).join('/') || '未知'}`);
+      }
+      if (r.blocks && r.blocks.length) {
+        lines.push('→ 到「源 → 模型协议」把上面的模型标成它实际支持的协议，或给组合换一个成员');
+      }
       if (r.needsGateway) lines.push('→ 先启动网关再试（图片页有「启动网关」，或命令行 wb-switch gateway start）');
       box.innerHTML = lines.map((l) => esc(l)).join('<br>');
     } catch (err) {
@@ -4284,14 +4380,43 @@
     return btn.dataset.picked.split(',').filter((p) => MEMBER_PROTOCOLS.includes(p));
   }
 
+  /**
+   * 同一时刻只允许一个成员行的协议面板展开。
+   *
+   * 不关的话，点开第二个行时第一个还开着：弹窗被撑高、滚动位置乱跳，
+   * 用户看着第二行、改的却是第一行的 chip —— 这类「改错行」很难自查，
+   * 而且保存后才发现协议被钉到了别的模型上。
+   */
+  function closeProtoPanels(except) {
+    document.querySelectorAll('.mr-proto-panel').forEach((p) => {
+      if (p !== except) p.hidden = true;
+    });
+  }
+
+  /** 点空白处收起协议面板（只注册一次，避免每行叠一个监听） */
+  let protoDismissBound = false;
+  function bindProtoDismiss() {
+    if (protoDismissBound) return;
+    protoDismissBound = true;
+    document.addEventListener('click', (e) => {
+      const t = e.target;
+      if (!(t instanceof HTMLElement)) return;
+      if (t.closest('.mr-proto-panel') || t.closest('.mr-proto')) return;
+      closeProtoPanels();
+    });
+  }
+
   function wireProtoControl(row) {
     const btn = row.querySelector('.mr-proto');
     const panel = row.querySelector('.mr-proto-panel');
     if (!btn || !panel) return;
     syncProtoUi(row);
+    bindProtoDismiss();
     btn.onclick = (e) => {
       e.preventDefault();
-      panel.hidden = !panel.hidden;
+      const willOpen = panel.hidden;
+      closeProtoPanels(panel);
+      panel.hidden = !willOpen;
     };
     panel.querySelectorAll('.proto-chip').forEach((chip) => {
       chip.onclick = (e) => {

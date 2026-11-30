@@ -274,7 +274,7 @@ function modeClass(m) {
   ok('协议写进 extra（ModelView 无此字段）', /extra\.wireProtocol = v/.test(src), '直接赋 m.wireProtocol 会被 fromModelView 丢掉');
   ok('选 auto 时删除该键', /delete extra\.wireProtocol/.test(src), '会把 wireProtocol:"" 写进配置');
   ok('select 的 change 也被接住', /tagName === 'SELECT'/.test(src), '部分环境只派发 change');
-  ok('模型卡标出协议未声明', /协议未声明/.test(src), '用户只会看到切换失败却不知为何');
+  ok('模型卡标出协议未声明', /协议：自动（未声明）/.test(src), '用户只会看到切换失败却不知为何');
   ok('跟随源的模型不误标缺失', /else if \(m\.sourceId\)/.test(src), '绑定了源就不该报缺失');
 }
 
@@ -394,8 +394,12 @@ function modeClass(m) {
 {
   // 源页：模型级协议（同一源里不同模型可能说不同协议）
   ok('源卡片有「模型协议」入口', /data-act="models"/.test(src), '没有入口，用户只能被动等 404');
-  ok('模型协议弹窗走专用 IPC', /api\.sourceModels\(/.test(src) && /api\.modelProtocols\(/.test(src));
+  ok('模型协议弹窗走专用 IPC', /api\.sourceModels\(/.test(src) && /api\.modelProtocols(Batch)?\(/.test(src));
   ok('模型协议弹窗说明工具侧协议固定', /工具侧协议是固定的/.test(src), '不说清楚用户不知道该标哪边');
+  // 保存必须一次写盘（逐条写会在中途失败时留下半新半旧）
+  ok('模型协议保存走批量 IPC', /api\.modelProtocolsBatch\(/.test(src), '逐条写盘不是「保存」该有的语义');
+  ok('模型协议弹窗有探测入口', /mp-probe/.test(src), '标错时只能靠猜，没有问上游的手段');
+  ok('探测结果只回填不直接保存', /已回填，点「保存」生效/.test(src), '探测会花额度，不该静默覆盖声明');
 
   // 组合成员行：协议可强覆盖，且是「收起态只显示结论 + 展开多选」
   ok('成员行有协议控件', /class="input input-sm mr-proto"/.test(src));
@@ -415,6 +419,17 @@ function modeClass(m) {
   const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
   ok('成员行网格为协议列留了位置', /\.member-row \{[\s\S]{0,200}108px/.test(css), '不给列宽，协议按钮会压扁模型输入框');
   ok('协议面板独占一行', /\.mr-proto-panel \{[\s\S]{0,120}grid-column: 1 \/ -1/.test(css));
+  // 同时只开一个面板 + 点空白收起：否则看着第二行改的是第一行
+  ok('协议面板互斥（打开一个关其它）', /function closeProtoPanels/.test(src) && /closeProtoPanels\(panel\)/.test(src));
+  ok('协议面板支持点空白收起', /function bindProtoDismiss/.test(src));
+  // 试跑要按协议矩阵，否则只服务 Codex 的组合会被误判成失败
+  const svcSrc = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'service.ts'), 'utf8');
+  ok(
+    '试跑按协议矩阵（chat → responses）',
+    /probeComboOnce\(base, name, proto\)/.test(svcSrc) && /'chat', 'responses'/.test(svcSrc),
+    '写死 chat 会让 responses-only 的组合误报失败',
+  );
+  ok('试跑失败展示每个后端的协议', /r\.blocks/.test(src) && /只支持 \$\{/.test(src), '只说「失败」等于没说');
 }
 
 if (fails.length) {

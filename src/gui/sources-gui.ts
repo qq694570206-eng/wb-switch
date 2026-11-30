@@ -15,18 +15,22 @@ import {
   findSource,
   upsertSource,
   removeSource,
+  readSources,
+  writeSources,
   setPreferredProtocol,
   setModelProtocols,
   sourceSummary,
   effectiveProtocols,
   assertBaseUrlUsable,
 } from '../sources/store.js';
+import { probeModelProtocols, describeProbe, type ProbeResult } from '../sources/probe.js';
+import { fetchUpstreamModels } from '../sources/model-list.js';
 import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
 import { bindModelToSource, derivedSourceUsage } from '../sources/bind.js';
 import { adoptDerivedSource, adoptAllDerived } from '../sources/adopt.js';
 import { collectAllSnapshots } from '../sources/snapshots.js';
-import { modelProtocolsOf } from '../sources/model-protocols.js';
+import { modelProtocolsOf, setModelProtocols as setModelProtocolsOn } from '../sources/model-protocols.js';
 import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKeyGui } from './shared.js';
@@ -285,6 +289,15 @@ export function sourceModelsGui(id: string): {
   anonymous: boolean;
   sourceProtocols: WireProtocol[];
   models: SourceModelView[];
+  /**
+   * 上游 `GET /models` 拉到、但还没有被任何 target 引用的模型。
+   *
+   * 这类模型可以先把协议标好（绑定后自动生效）。不列出来，
+   * 「新建源 → 先标协议 → 再绑模型」这条正常顺序就走不通。
+   */
+  listed: { modelId: string; declared?: WireProtocol[] }[];
+  /** 上次拉取清单的时间（没有就是从未拉过） */
+  modelsFetchedAt?: string;
 } {
   const src = findSource(id);
   if (!src) throw new Error(`源不存在：${id}`);
@@ -322,12 +335,54 @@ export function sourceModelsGui(id: string): {
     }
   }
 
+  // 上游列出但还没被引用的模型：允许先标协议，绑定后自动生效
+  const bound = new Set(models.map((m) => m.modelId));
+  const listed = (src.models ?? [])
+    .filter((mid) => mid && !bound.has(mid))
+    .map((mid) => {
+      const declared = modelProtocolsOf(src, mid);
+      return { modelId: mid, ...(declared ? { declared } : {}) };
+    });
+
   return {
     sourceId: src.id,
     label: src.label,
     anonymous: Boolean(src.anonymous),
     sourceProtocols,
     models,
+    listed,
+    ...(src.modelsFetchedAt ? { modelsFetchedAt: src.modelsFetchedAt } : {}),
+  };
+}
+
+/**
+ * 从上游拉模型清单并缓存到源上。
+ *
+ * 只缓存、不建模型条目：建条目意味着替用户决定「这个模型要写进哪个 target
+ * 的配置」，那是绑定环节的事。这里只回答「上游有哪些模型」，
+ * 好让用户能先把协议标好。
+ */
+export async function fetchSourceModelsGui(id: string): Promise<ReturnType<typeof sourceModelsGui> & {
+  fetched: number;
+  note?: string;
+}> {
+  const src = findSource(id);
+  if (!src) throw new Error(`源不存在：${id}`);
+  if (src.anonymous) throw new Error('这是推导源，没有落盘位置：先点「接管」再拉取');
+  if (!src.apiKey) throw new Error('这个源没有可用的 Key，拉取会被 401 拒绝');
+  const r = await fetchUpstreamModels({ baseUrl: src.baseUrl, apiKey: src.apiKey });
+
+  const data = readSources();
+  const rec = data.sources.find((s) => s.id === src.id);
+  if (!rec) throw new Error(`源记录读不到：${src.id}`);
+  rec.models = r.models;
+  rec.modelsFetchedAt = r.fetchedAt;
+  writeSources(data);
+
+  return {
+    ...sourceModelsGui(src.id),
+    fetched: r.models.length,
+    ...(r.note ? { note: r.note } : {}),
   };
 }
 
@@ -351,6 +406,64 @@ export function setModelProtocolsGui(
   }
   setModelProtocols(target.id, model, protocols);
   return sourceModelsGui(target.id);
+}
+
+/**
+ * 批量设置某源里多个模型的协议：**一次写盘**。
+ *
+ * 为什么不能继续逐条调 setModelProtocolsGui：
+ *   每调一次就 readSources + writeSources 一轮（还带备份/原子替换）。
+ *   一个源二十个模型改下来是二十次写盘，中途失败会留下一半新一半旧的
+ *   中间态 —— 而用户点的是「保存」这一个动作，语义上应该全成或全不成。
+ */
+export function setModelProtocolsBatchGui(
+  sourceId: string,
+  entries: { model: string; protocols: unknown }[],
+): ReturnType<typeof sourceModelsGui> {
+  let target = findSource(sourceId);
+  if (!target) throw new Error(`源不存在：${sourceId}`);
+  if (target.anonymous) {
+    const adopted = adoptDerivedSource(sourceId);
+    target = findSource(adopted.sourceId);
+    if (!target) throw new Error('接管后读取源失败');
+  }
+  const data = readSources();
+  const rec = data.sources.find((s) => s.id === target!.id);
+  if (!rec) throw new Error(`源记录读不到：${target.id}`);
+  for (const e of entries) {
+    if (!e || typeof e.model !== 'string' || !e.model) continue;
+    // 就地改内存副本（model-protocols 的版本），循环结束后统一写一次盘
+    setModelProtocolsOn(rec, e.model, e.protocols);
+  }
+  writeSources(data);
+  return sourceModelsGui(target.id);
+}
+
+/**
+ * 探测某模型实际上游支持哪些协议。
+ *
+ * 只探测、不写盘：探测要花真实额度，结果也可能因限流/模型名错而不可用，
+ * 让用户看过结果再决定是否采用，比自动覆盖声明安全得多。
+ */
+export async function probeSourceProtocolsGui(
+  sourceId: string,
+  model: string,
+): Promise<{
+  model: string;
+  results: ProbeResult[];
+  supported: WireProtocol[];
+  hint: string;
+}> {
+  const src = findSource(sourceId);
+  if (!src) throw new Error(`源不存在：${sourceId}`);
+  if (src.anonymous) throw new Error('这是推导源，没有落盘位置：先点「接管」再探测');
+  if (!src.apiKey) throw new Error('这个源没有可用的 Key，探测会全部 401');
+  const report = await probeModelProtocols({
+    chatUrl: src.chatUrl,
+    apiKey: src.apiKey,
+    model: String(model ?? '').trim(),
+  });
+  return { ...report, hint: describeProbe(report) };
 }
 
 /**
