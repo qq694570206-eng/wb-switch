@@ -2015,6 +2015,30 @@ body.is-busy .btn:not(.icon-btn) {
   gap: 6px;
   align-items: stretch;
 }
+/* 试跑结果：内联在组合卡片里，三态（进行中 / 通 / 不通） */
+.combo-test-result {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+.combo-test-result.is-pending {
+  color: var(--ink-3);
+  background: var(--panel-soft, var(--line-soft));
+}
+.combo-test-result.is-ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: transparent;
+}
+.combo-test-result.is-err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
 .pill.warn {
   background: color-mix(in srgb, #d97706 18%, transparent);
   color: #b45309;
@@ -2210,6 +2234,50 @@ body.is-busy .btn:not(.icon-btn) {
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1.2fr) 28px;
   gap: 6px;
   align-items: center;
+}
+
+/* ───────────── 批量加成员（选源 → 勾模型 → 一次建多行） ───────────── */
+.bulk-row {
+  display: flex;
+  gap: 8px;
+}
+.bulk-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--line-soft);
+}
+.bulk-panel[hidden] {
+  display: none;
+}
+.bulk-head {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 8px;
+}
+.bulk-list {
+  max-height: 220px;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 2px 12px;
+  padding: 4px 0;
+}
+.bulk-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bulk-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 /* ───────────── 图片页签 ───────────── */

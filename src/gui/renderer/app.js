@@ -3617,6 +3617,9 @@
   // ───────────────────────── 模型组（组合） ─────────────────────────
 
   let comboCache = [];
+  let schedulingCache = null;
+  /** datalist 的唯一 id 计数（每行一个，不能复用） */
+  let modelListSeq = 0;
 
   // ───────────────────────── 调度策略（顺序调度） ─────────────────────────
 
@@ -3627,6 +3630,7 @@
   // 上一个目标的模型组/调度状态，用户改的却是新目标（最坏情况是误删）。
   registerTargetCache(() => {
     comboCache = [];
+    schedulingCache = null;
     seqCache = null;
     seqShowAll = false;
   });
@@ -3825,7 +3829,73 @@
     } catch (err) {
       reportError(err);
     }
+    void loadScheduling();
     void loadSeqPanel();
+  }
+
+  /** 调度策略：priority（按序）/ round-robin（轮转）——写在 routes.json，网关热加载 */
+  async function loadScheduling() {
+    try {
+      schedulingCache = await call(api.schedulingGet());
+      renderScheduling();
+    } catch (err) {
+      const wrap = $('#schedulingPanel');
+      if (wrap) wrap.innerHTML = '';
+      reportError(err);
+    }
+  }
+
+  function renderScheduling() {
+    const wrap = $('#schedulingPanel');
+    if (!wrap || !schedulingCache) return;
+    const cur = schedulingCache.scheduling;
+    const isPri = cur !== 'round-robin';
+    wrap.innerHTML = `
+      <div class="row-card sched-card">
+        <div class="rc-main">
+          <div class="rc-title">调度策略</div>
+          <div class="rc-sub">${
+            isPri
+              ? '按成员顺序用：前面的连不上才换下一个（默认，最省额度）'
+              : '在可用后端之间轮转：适合多个源都稳定时分散压力'
+          }</div>
+        </div>
+        <div class="mc-actions">
+          <button class="btn btn-sm ${isPri ? 'btn-primary' : 'btn-quiet'}" data-sched="priority">按序优先</button>
+          <button class="btn btn-sm ${isPri ? 'btn-quiet' : 'btn-primary'}" data-sched="round-robin">轮转分摊</button>
+        </div>
+      </div>`;
+    wrap.querySelectorAll('[data-sched]').forEach((btn) => {
+      btn.onclick = () =>
+        void guarded(async () => {
+          const mode = btn.dataset.sched;
+          if (mode === schedulingCache.scheduling) return;
+          await call(api.schedulingSet(mode));
+          toast('ok', `调度策略已切换为${mode === 'priority' ? '按序优先' : '轮转分摊'}`, '网关热加载后立即生效');
+          await loadScheduling();
+          void loadSeqPanel();
+        });
+    });
+  }
+
+  /** 试跑：经网关发一次最小请求，结果内联在卡片里（不需要先追加进 models.json） */
+  async function doTestCombo(card, name) {
+    const box = card.querySelector('.combo-test-result');
+    if (!box) return;
+    box.hidden = false;
+    box.className = 'combo-test-result is-pending';
+    box.textContent = '试跑中…（经网关发一次最小请求）';
+    try {
+      const r = await call(api.comboTest(name));
+      box.className = `combo-test-result ${r.ok ? 'is-ok' : 'is-err'}`;
+      const lines = [`${r.ok ? '✓' : '✗'} ${r.message}`];
+      for (const a of r.attempts || []) lines.push(`· ${a}`);
+      if (r.needsGateway) lines.push('→ 先启动网关再试（图片页有「启动网关」，或命令行 wb-switch gateway start）');
+      box.innerHTML = lines.map((l) => esc(l)).join('<br>');
+    } catch (err) {
+      box.className = 'combo-test-result is-err';
+      box.textContent = `✗ 试跑失败：${err?.message || String(err)}`;
+    }
   }
 
   function renderCombos() {
@@ -3879,9 +3949,11 @@
           <div class="rc-title">${esc(c.name)} ${lintHtml}${appended ? '<span class="pill">已追加</span>' : ''}</div>
           <div class="rc-sub">${esc(c.description || '')} · ${c.members.length} 个成员 · 在 WorkBuddy 里是 1 个模型「${esc(c.name)}」</div>
           <div class="combo-members">${members}</div>
+          <div class="combo-test-result" hidden></div>
         </div>
         <div class="combo-actions">
           <button class="btn btn-primary btn-sm combo-apply">追加到当前</button>
+          <button class="btn btn-quiet btn-sm combo-test" title="经网关发一次最小请求，验证这条链路现在通不通（不需要先追加）">试跑</button>
           ${appended ? '<button class="btn btn-quiet btn-sm combo-undo">撤回追加</button>' : ''}
           <button class="btn btn-quiet btn-sm combo-edit">修改</button>
           <button class="btn btn-quiet btn-sm combo-add">添加成员</button>
@@ -3901,6 +3973,7 @@
           await loadCombos();
         });
       card.querySelector('.combo-add').onclick = () => openComboAddMemberModal(name);
+      card.querySelector('.combo-test').onclick = () => void doTestCombo(card, name);
       const undoBtn = card.querySelector('.combo-undo');
       if (undoBtn)
         undoBtn.onclick = () =>
@@ -4026,13 +4099,14 @@
 
   /** 成员行：别名 + 源下拉 + 模型下拉（模型随源联动） */
   function memberRowHtml(profileNames, idx) {
-    return `
+    const dl = `mr-models-${++modelListSeq}`;    return `
     <div class="member-row" data-idx="${idx}">
       <input class="input input-sm mr-alias" placeholder="别名（WorkBuddy 模型名）" spellcheck="false">
       <select class="input input-sm mr-profile">
         ${profileNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}
       </select>
-      <select class="input input-sm mr-model"></select>
+      <input class="input input-sm mr-model" list="${dl}" placeholder="模型 id（可输入过滤）" spellcheck="false" autocomplete="off">
+      <datalist id="${dl}"></datalist>
       <button class="icon-btn mr-del" title="移除该行">✕</button>
     </div>`;
   }
@@ -4048,20 +4122,34 @@
     aliasEl.value = model ? `${prefix}-${model}` : '';
   }
 
+  /**
+   * 模型输入框的候选：datalist 而不是 select。
+   * 源里动辄几十个模型，下拉里翻找很痛苦；datalist 支持直接打字符过滤，
+   * 同时仍能点选，且不阻止用户手填（填入不存在的模型会在保存时被后端拒绝）。
+   */
   async function fillModelSelect(row) {
     const profileSel = row.querySelector('.mr-profile');
-    const modelSel = row.querySelector('.mr-model');
-    modelSel.innerHTML = '<option value="">加载中…</option>';
+    const modelEl = row.querySelector('.mr-model');
+    const list = row.querySelector('datalist');
+    if (list) list.innerHTML = '';
+    modelEl.placeholder = '加载模型…';
     try {
       const d = await call(api.profile(profileSel.value));
-      modelSel.innerHTML = d.models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('') || '<option value="">（该源没有模型）</option>';
+      if (list) {
+        list.innerHTML = d.models.map((m) => `<option value="${esc(m.id)}"></option>`).join('');
+      }
+      modelEl.placeholder = d.models.length ? '模型 id（可输入过滤）' : '（该源没有模型）';
     } catch {
-      modelSel.innerHTML = '<option value="">（读取失败）</option>';
+      modelEl.placeholder = '读取失败：可直接手填模型 id';
     }
   }
 
-  function wireMemberRow(row, onChange, aliasPrefix) {
-    row.querySelector('.mr-profile').onchange = () => void fillModelSelect(row);
+  function wireMemberRow(row, onChange, aliasPrefix, opts = {}) {
+    // 换源后原来填的模型名属于旧源，清掉；否则会保存一个源里不存在的模型
+    row.querySelector('.mr-profile').onchange = () => {
+      row.querySelector('.mr-model').value = '';
+      void fillModelSelect(row);
+    };
     row.querySelector('.mr-del').onclick = () => {
       row.remove();
       if (onChange) onChange();
@@ -4080,7 +4168,7 @@
         autoAliasForModel(row, aliasPrefix, modelSel.value);
       });
     }
-    void fillModelSelect(row);
+    if (!opts.skipLoad) void fillModelSelect(row);
   }
 
   function collectMemberRows(container) {
@@ -4103,9 +4191,89 @@
     return out;
   }
 
+  /**
+   * 批量添加面板：选一个源 → 勾模型 → 一次生成多行成员。
+   *
+   * 建组最费时的就是「同一个源里挑十几个模型」，逐个走「一行一次下拉」很折磨。
+   * 这里是纯前端组装：勾完直接插 member-row，没勾选就不动 DOM。
+   */
+  function bulkPanelHtml(profileNames) {
+    return `
+      <div class="bulk-panel" id="comboBulk" hidden>
+        <div class="bulk-head">
+          <select class="input input-sm" id="comboBulkProfile">
+            ${profileNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}
+          </select>
+          <input class="input input-sm" id="comboBulkFilter" placeholder="过滤模型 id（可留空）" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="bulk-list" id="comboBulkList"></div>
+        <div class="bulk-foot">
+          <button class="btn btn-primary btn-sm" id="comboBulkAdd">添加勾选的模型</button>
+          <span class="dim" id="comboBulkHint"></span>
+        </div>
+      </div>`;
+  }
+
+  function wireBulkPanel({ profileNames, rowsEl, prefixOf }) {
+    const toggle = $('#comboBulkToggle');
+    const panel = $('#comboBulk');
+    const sel = $('#comboBulkProfile');
+    const filter = $('#comboBulkFilter');
+    const list = $('#comboBulkList');
+    const addBtn = $('#comboBulkAdd');
+    const hint = $('#comboBulkHint');
+    if (!toggle || !panel) return;
+    let models = [];
+
+    const render = () => {
+      const q = filter.value.trim().toLowerCase();
+      const hit = models.filter((m) => !q || m.toLowerCase().includes(q));
+      list.innerHTML = hit.length
+        ? hit.map((m) => `<label class="bulk-item"><input type="checkbox" value="${esc(m)}"><span class="mono">${esc(m)}</span></label>`).join('')
+        : '<div class="dim">没有匹配的模型（该源可能没有模型，或换个关键词）</div>';
+      hint.textContent = models.length ? `共 ${models.length} 个模型，当前显示 ${hit.length} 个` : '';
+    };
+    const load = async () => {
+      list.innerHTML = '<div class="dim">读取模型…</div>';
+      try {
+        const d = await call(api.profile(sel.value));
+        models = d.models.map((m) => m.id);
+      } catch {
+        models = [];
+      }
+      render();
+    };
+
+    toggle.onclick = () => {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) void load();
+    };
+    sel.onchange = () => void load();
+    filter.oninput = render;
+    addBtn.onclick = () => {
+      const picked = [...list.querySelectorAll('input[type=checkbox]:checked')].map((c) => c.value);
+      if (!picked.length) {
+        toast('err', '先勾要添加的模型');
+        return;
+      }
+      const profile = sel.value;
+      const pfx = prefixOf();
+      for (const model of picked) {
+        rowsEl.insertAdjacentHTML('beforeend', memberRowHtml(profileNames, rowsEl.children.length));
+        const row = rowsEl.lastElementChild;
+        row.querySelector('.mr-profile').value = profile;
+        row.querySelector('.mr-model').value = model;
+        autoAliasForModel(row, pfx, model);
+        wireMemberRow(row, null, pfx, { skipLoad: true });
+      }
+      toast('ok', `已添加 ${picked.length} 个成员`, `源：${profile}`);
+      render(); // 重绘即清空勾选，方便继续加
+    };
+    void load();
+  }
+
   function openComboNewModal() {
-    const profileNames = (state.overview?.profiles || []).map((p) => p.name);
-    if (!profileNames.length) {
+    const profileNames = (state.overview?.profiles || []).map((p) => p.name);    if (!profileNames.length) {
       toast('err', '还没有普通源', '先在「源」页创建至少一个源，再建组合');
       return;
     }
@@ -4116,7 +4284,11 @@
         <div class="rc-sub">组合会作为<b>一个独立模型</b>（名字=组合名）追加进 WorkBuddy，请求由本地网关按成员顺序调度；成员别名仅内部使用，会自动带上「组合名-」前缀。</div>
         <label class="form-label">成员（按序 fallback：前面的失败重试后切下一个）</label>
         <div id="comboMembers">${memberRowHtml(profileNames, 0)}</div>
-        <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
+        <div class="bulk-row">
+          <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
+          <button class="btn btn-quiet btn-sm" id="comboBulkToggle">批量添加</button>
+        </div>
+        ${bulkPanelHtml(profileNames)}
         <label class="form-label">描述（可选）</label>
         <input class="input" id="comboDesc" placeholder="例：聚合 183 和 131 的常用模型" spellcheck="false">
       </div>`;
@@ -4172,6 +4344,11 @@
       wireMemberRow(rows.lastElementChild, null, prefix);
     };
     wireMemberRow(rows.firstElementChild, null, nameEl.value.trim().replace(/\s+/g, '-'));
+    wireBulkPanel({
+      profileNames,
+      rowsEl: rows,
+      prefixOf: () => nameEl.value.trim().replace(/\s+/g, '-'),
+    });
   }
 
   /** 修改组合：预填现有成员，整体提交（replaceComboMembers） */
@@ -4187,13 +4364,15 @@
         const all = m.sources || [];
         const first = all[0] || {};
         const rest = all.slice(1);
+        const dl = `mr-models-${++modelListSeq}`;
         return `
         <div class="member-row" data-idx="${i}" data-rest="${esc(JSON.stringify(rest))}">
           <input class="input input-sm mr-alias" value="${esc(m.alias)}" spellcheck="false">
           <select class="input input-sm mr-profile">
             ${profileNames.map((n) => `<option value="${esc(n)}"${n === first.profile ? ' selected' : ''}>${esc(n)}</option>`).join('')}
           </select>
-          <select class="input input-sm mr-model" data-preset="${esc(first.model || '')}"></select>
+          <input class="input input-sm mr-model" value="${esc(first.model || '')}" list="${dl}" placeholder="模型 id（可输入过滤）" spellcheck="false" autocomplete="off">
+          <datalist id="${dl}"></datalist>
           <button class="icon-btn mr-del" title="移除该行">✕</button>
           ${rest.length ? `<div class="mr-rest dim">后续后端保持不动：<span class="mono">${esc(rest.map((s) => `${s.profile}/${s.model}`).join(' → '))}</span>（在卡片上用 ↑ 调顺序）</div>` : ''}
         </div>`;
@@ -4203,7 +4382,11 @@
       <div class="form-col">
         <div class="rc-sub">「${esc(comboName)}」的成员整体覆盖保存：每行可改别名/主用后端，已挂的后续后端会保留（回卡片上用「＋备用」「↑」调整整条链）</div>
         <div id="comboMembers">${rows}</div>
-        <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
+        <div class="bulk-row">
+          <button class="btn btn-quiet btn-sm" id="comboAddRow">＋ 添加成员</button>
+          <button class="btn btn-quiet btn-sm" id="comboBulkToggle">批量添加</button>
+        </div>
+        ${bulkPanelHtml(profileNames)}
       </div>`;
     openModal({
       title: `修改组合 · ${comboName}`,
@@ -4232,20 +4415,19 @@
     });
     const container = $('#comboMembers');
     container.querySelectorAll('.member-row').forEach((row) => {
-      // 预填每行的模型下拉（等 fillModelSelect 拉完列表后套用 data-preset）
-      const preset = row.querySelector('.mr-model').dataset.preset;
-      row.querySelector('.mr-profile').onchange = () => void fillModelSelect(row);
+      // 模型值已在模板里填好；这里只补候选与交互
+      row.querySelector('.mr-profile').onchange = () => {
+        row.querySelector('.mr-model').value = '';
+        void fillModelSelect(row);
+      };
       row.querySelector('.mr-del').onclick = () => row.remove();
-      void fillModelSelect(row).then(() => {
-        if (preset && row.querySelector('.mr-model').querySelector(`option[value="${CSS.escape(preset)}"]`)) {
-          row.querySelector('.mr-model').value = preset;
-        }
-      });
+      void fillModelSelect(row);
     });
     $('#comboAddRow').onclick = () => {
       container.insertAdjacentHTML('beforeend', memberRowHtml(profileNames, container.children.length));
       wireMemberRow(container.lastElementChild, null, comboName);
     };
+    wireBulkPanel({ profileNames, rowsEl: container, prefixOf: () => comboName });
   }
 
   function openComboAddMemberModal(comboName) {

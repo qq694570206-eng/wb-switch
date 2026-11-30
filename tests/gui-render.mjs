@@ -114,7 +114,27 @@ function modeClass(m) {
   ok('app.js 定义 is-unknown 分类', src.includes("'is-unknown'"));
 }
 
-// ── 4. 转换规则页已整块下线（2026-11-30 用户决定）──
+// ── 4. 建组提速：模型可输入过滤 + 批量添加 ──
+{
+  ok('模型输入用 datalist（可打字符过滤）', /class="input input-sm mr-model"[^>]*list="\$\{dl\}"/.test(src), '还在用死下拉');
+  ok('datalist id 每行唯一', /const dl = `mr-models-\$\{\+\+modelListSeq\}`/.test(src));
+  ok('有批量添加入口', src.includes('id="comboBulkToggle"'));
+  ok('批量面板可勾选', src.includes('class="bulk-item"'));
+  ok('批量添加后不再重复拉模型列表', /skipLoad: true/.test(src));
+  ok('换源会清空旧模型名', /row\.querySelector\('\.mr-model'\)\.value = ''/.test(src));
+  ok('候选模型值经过 esc()', /\$\{esc\(m\.id\)\}<\/option>/.test(src));
+}
+
+// ── 4.5 组合试跑与调度策略入口 ──
+{
+  ok('卡片有试跑按钮', src.includes('combo-test'));
+  ok('试跑结果分三态渲染', /combo-test-result \$\{r\.ok \? 'is-ok' : 'is-err'\}/.test(src));
+  ok('试跑要提示网关未启动', /needsGateway/.test(src));
+  ok('调度策略可切换', /data-sched="round-robin"/.test(src));
+  ok('调度切换写后端', /api\.schedulingSet\(mode\)/.test(src));
+}
+
+// ── 5. 转换规则页已整块下线（2026-11-30 用户决定）──
 {
   ok('不再有 loadRules / renderRules', !/function (loadRules|renderRules)\(/.test(src), '规则页代码残留');
   ok('不再调用 rule* IPC', !/api\.rule(Upsert|Enable|Remove)\(/.test(src), '规则 IPC 残留');

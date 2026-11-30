@@ -81,6 +81,9 @@ import {
   restartGateway,
   saveSequenceConfig,
   startGateway,
+  testCombo,
+  getSchedulingGui,
+  setSchedulingGui,
   updateComboGui,
   undoAppendGui,
   getSourcesOverview,
@@ -595,6 +598,11 @@ function registerIpc(): void {
     (_e, name: string, members: ComboMemberInput[]) => handle(() => updateComboGui(name, members)),
   );
   ipcMain.handle('wb:comboUndo', (_e, name: string) => handle(() => undoAppendGui(name)));
+  // 试跑：经网关发一次最小请求，回答「现在切过去会不会挂」
+  ipcMain.handle('wb:comboTest', (_e, name: string) => handleAsync(() => testCombo(name)));
+  // 调度策略（priority / round-robin）：写 routes.json，网关热加载生效
+  ipcMain.handle('wb:schedulingGet', () => handle(() => getSchedulingGui()));
+  ipcMain.handle('wb:schedulingSet', (_e, mode: string) => handle(() => setSchedulingGui(mode as never)));
   // 成员备用链（一个模型名 → 多个后端，按顺序 fallback）
   ipcMain.handle('wb:comboBackendAdd', (_e, comboName: string, alias: string, source: ComboSourceView) =>
     handle(() => addComboBackend(comboName, alias, source)),

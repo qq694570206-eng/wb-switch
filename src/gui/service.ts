@@ -74,7 +74,8 @@ import { gatewayChatUrl } from '../gateway/link.js';
 import { getRoot, maskKeyGui } from './shared.js';
 import { findSource } from '../sources/store.js';
 import { readCurrentModelsFor, isProfileInSync, findProfileBySelectedModel } from '../targets/sync.js';
-import { mergeComboIntoRoutes, removeAliasesFromRoutes } from '../gateway/routes.js';
+import { mergeComboIntoRoutes, removeAliasesFromRoutes, readRoutes, writeRoutes } from '../gateway/routes.js';
+import { getDaemonStatus } from '../gateway/daemon.js';
 
 // 启动即恢复上次选中的目标工具：GUI 进程没有命令行参数可带，
 // 不在这里同步一次的话，持久化在 current-target.json 里的 Codex 会被
@@ -1301,6 +1302,111 @@ export function updateComboGui(name: string, members: ComboMemberInput[]): { nam
 export function undoAppendGui(name: string): { name: string; removed: string[]; total: number } {
   const root = getRoot();
   return undoAppend(name, { configDir: root });
+}
+
+// ─────────────────────────── 组合：试跑 / 调度策略 ───────────────────────────
+
+export interface ComboTestResult {
+  ok: boolean;
+  ms: number;
+  status: number;
+  /** 失败时网关回传的逐后端原因（形如 `源/模型：502 …`） */
+  attempts: string[];
+  message: string;
+  /** 网关没在跑：链路无从验证，需要先启动 */
+  needsGateway?: boolean;
+}
+
+/**
+ * 试跑一个组合：经本地网关发一次最小 chat 请求。
+ *
+ * 为什么走网关而不是逐个后端直连：组合的语义是「网关按成员顺序调度」。
+ * 直连成员只能证明那个源活着，证明不了组合会选中它（还有冷却、协议协商、
+ * 协议转换在中间）。这里要回答的正是「我现在切过去发消息，会不会立刻挂」。
+ *
+ * 先 mergeComboIntoRoutes：试跑必须针对**当前**成员，而不是上次追加时
+ * 留下的旧路由（改了成员但没重新追加，也应该能试）。
+ */
+export async function testCombo(name: string): Promise<ComboTestResult> {
+  const root = getRoot();
+  const combo = loadCombo(root, name);
+  mergeComboIntoRoutes(root, combo);
+
+  const st = getDaemonStatus(root);
+  if (!st.running) {
+    return {
+      ok: false,
+      ms: 0,
+      status: 0,
+      attempts: [],
+      needsGateway: true,
+      message: '网关没在运行：试跑要经过网关的调度与协议协商，先启动网关',
+    };
+  }
+  const port = st.port ?? readRoutes(root).port;
+  const t0 = Date.now();
+  const fetched = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: name,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 1,
+      stream: false,
+    }),
+    signal: AbortSignal.timeout(70_000),
+  }).then(
+    (r) => ({ ok: true as const, r }),
+    (err: unknown) => ({ ok: false as const, err }),
+  );
+  if (!fetched.ok) {
+    return {
+      ok: false,
+      ms: Date.now() - t0,
+      status: 0,
+      attempts: [],
+      message: `连不上网关：${describeError(fetched.err)}`,
+    };
+  }
+
+  const res = fetched.r;
+  const ms = Date.now() - t0;
+  const text = await res.text().catch(() => '');
+  if (res.ok) {
+    return { ok: true, ms, status: res.status, attempts: [], message: `通了（${ms}ms）` };
+  }
+
+  let attempts: string[] = [];
+  let message = text.slice(0, 400) || `HTTP ${res.status}`;
+  try {
+    const j = JSON.parse(text) as { error?: { message?: string; attempts?: unknown } };
+    if (Array.isArray(j.error?.attempts)) attempts = j.error!.attempts!.map((a) => String(a));
+    if (typeof j.error?.message === 'string') message = j.error.message;
+  } catch {
+    /* 非 JSON 响应：保留原文，够定位了 */
+  }
+  return { ok: false, ms, status: res.status, attempts, message };
+}
+
+/** 当前调度策略（模型组页顶部开关的读取端） */
+export function getSchedulingGui(): { scheduling: 'priority' | 'round-robin'; port: number } {
+  const f = readRoutes(getRoot());
+  return { scheduling: f.scheduling === 'round-robin' ? 'round-robin' : 'priority', port: f.port };
+}
+
+/**
+ * 改调度策略：写 routes.json 即可，网关热加载后立即生效（不用重启）。
+ * priority = 按成员顺序，跳过不健康后端；round-robin = 在可用后之间轮转分摊。
+ */
+export function setSchedulingGui(mode: 'priority' | 'round-robin'): { scheduling: string } {
+  if (mode !== 'priority' && mode !== 'round-robin') {
+    throw new UsageError(`调度策略只能是 priority（按序优先）或 round-robin（轮转分摊），收到：${String(mode)}`);
+  }
+  const root = getRoot();
+  const f = readRoutes(root);
+  f.scheduling = mode;
+  writeRoutes(root, f);
+  return { scheduling: mode };
 }
 
 // ─────────────── 源管理 / 图片 / 网关面板 ───────────────

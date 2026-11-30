@@ -71,6 +71,9 @@ const api = {
   comboApply: (name: string) => ipcRenderer.invoke('wb:comboApply', name),
   comboUpdate: (name: string, members: unknown) => ipcRenderer.invoke('wb:comboUpdate', name, members),
   comboUndo: (name: string) => ipcRenderer.invoke('wb:comboUndo', name),
+  comboTest: (name: string) => ipcRenderer.invoke('wb:comboTest', name),
+  schedulingGet: () => ipcRenderer.invoke('wb:schedulingGet'),
+  schedulingSet: (mode: string) => ipcRenderer.invoke('wb:schedulingSet', mode),
   comboBackendAdd: (comboName: string, alias: string, source: unknown) =>
     ipcRenderer.invoke('wb:comboBackendAdd', comboName, alias, source),
   comboBackendRemove: (comboName: string, alias: string, index: number) =>
