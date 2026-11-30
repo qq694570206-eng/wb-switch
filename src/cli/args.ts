@@ -68,7 +68,7 @@ export const STRING_FLAGS = new Set([
   'port',
   'lines',
   'profile',
-  // 源管理与转换规则（sources / translate）
+  // 源管理（sources）
   'label',
   'protocol',
   'source',

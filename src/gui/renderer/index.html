@@ -94,7 +94,6 @@
             备份<span class="pill" id="backupBadge">0</span>
           </button>
           <button class="tab-btn" data-view="combos" title="当前目标">模型组</button>
-          <button class="tab-btn" data-view="rules" title="当前目标">转换规则</button>
           <button class="tab-btn" data-view="doctor" title="当前目标">自检</button>
           <button class="tab-btn" data-view="import" title="当前目标">导入</button>
         </nav>
@@ -258,26 +257,6 @@
           <p class="hint-text">
             提示：未标记协议的源（旧数据）按「直试」处理，连接后自动以真实结果校准。点「嗅探」可主动确认。
           </p>
-        </section>
-
-        <section class="view" id="view-rules" hidden>
-          <header class="page-head">
-            <div>
-              <h1>转换规则</h1>
-              <p class="page-sub">
-                当某个源不支持客户端所需协议时，按这里的规则把请求从 A 协议转成 B 协议。规则只影响报文形态，不改变模型组的成员与顺序。
-              </p>
-            </div>
-            <div class="detail-actions">
-              <button class="btn btn-quiet" id="btnRuleRefresh">刷新</button>
-              <button class="btn btn-primary" id="btnRuleAdd">新增规则</button>
-            </div>
-          </header>
-
-          <div class="stack" id="ruleDiagCards"></div>
-
-          <div class="section-head"><h2>规则表</h2></div>
-          <div class="stack" id="ruleList"></div>
         </section>
 
         <section class="view" id="view-image" hidden>

@@ -102,7 +102,7 @@ export function judgeSource(
         supported,
         reason:
           path.length === 1
-            ? `${need} → ${candidate}（按转换规则）`
+            ? `${need} → ${candidate}（网关内置转换）`
             : `${path.hops.join(' → ')}（${path.length} 跳转换）`,
       };
     }
@@ -114,7 +114,7 @@ export function judgeSource(
     mode: 'blocked',
     upstreamProtocol: null,
     supported,
-    reason: `源不支持 ${need}，且无启用的 ${need}→* 转换规则`,
+    reason: `源不支持 ${need}，网关也没有 ${need}→* 的内置转换`,
   };
 }
 

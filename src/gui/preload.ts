@@ -109,11 +109,7 @@ const api = {
   sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),
   protocolFill: (apply?: boolean) => ipcRenderer.invoke('wb:protocolFill', apply === true),
 
-  // ── 转换规则 ──
-  ruleUpsert: (input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>
-    ipcRenderer.invoke('wb:ruleUpsert', input),
-  ruleEnable: (id: string, enabled: boolean) => ipcRenderer.invoke('wb:ruleEnable', id, enabled),
-  ruleRemove: (id: string) => ipcRenderer.invoke('wb:ruleRemove', id),
+  // ── 协议诊断（某协议下哪些源可用）──
   protocolDiagnostics: (need: string) => ipcRenderer.invoke('wb:protocolDiagnostics', need),
 
   // ── 模型 ↔ 源 绑定 ──

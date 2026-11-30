@@ -60,7 +60,7 @@ const { WorkBuddyTarget } = await import(D('targets/workbuddy.js'));
 const { CodexTarget } = await import(D('targets/codex.js'));
 const { ClaudeTarget } = await import(D('targets/claude.js'));
 const { planRouting } = await import(D('targets/routing.js'));
-const { readRules, setRuleEnabled } = await import(D('translate/rules.js'));
+const { readRules } = await import(D('translate/rules.js'));
 const { projectEndpoint } = await import(D('gateway/endpoint.js'));
 const { materializeModels } = await import(D('sources/bind.js'));
 
@@ -176,15 +176,16 @@ try {
   }
 
   // ─────────── 4. 协议不匹配且无路可转 → 拒绝写入 ───────────
+  // 规则表锁定为内置后，构造 blocked 不再靠「禁用某条规则」，而是用一个
+  // 网关根本没有转换器的协议：chat 客户端 × gemini 源（无 chat→gemini）。
   {
-    const resp = mkSource('blocked-resp', ['responses']);
-    setRuleEnabled('builtin-chat-responses', false); // 断掉 chat → responses
+    const gem = mkSource('blocked-gem', ['gemini']);
     let threw = null;
     try {
       applyProfileToTarget({
         target: new WorkBuddyTarget(process.env.WB_CONFIG_DIR),
         root: process.env.WB_CONFIG_DIR,
-        profile: { name: 'b', models: [{ id: 'b-1', sourceId: resp.id }] },
+        profile: { name: 'b', models: [{ id: 'b-1', sourceId: gem.id }] },
         mode: 'switch',
         updateState: false,
       });
@@ -192,8 +193,7 @@ try {
       threw = e;
     }
     ok('无转换路径 → 拒绝写入', Boolean(threw), '竟然写成功了');
-    ok('拒绝信息提到转换规则', Boolean(threw && /转换/.test(threw.message)), threw?.message);
-    setRuleEnabled('builtin-chat-responses', true); // 还原，避免污染后续断言
+    ok('拒绝信息提到转换', Boolean(threw && /转换/.test(threw.message)), threw?.message);
   }
 
   // ─────────── 5. 端点投影：直连的 url 必须是目标协议的端点 ───────────

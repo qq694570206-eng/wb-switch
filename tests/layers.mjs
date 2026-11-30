@@ -142,40 +142,35 @@ try {
     ok('strict 模式下 convertible 变 blocked', v3.mode === 'blocked', JSON.stringify(v3));
   }
 
-  // ── 5. 规则：来源优先级与显式禁用 ──
+  // ── 5. 规则表：锁定为内置，只读 ──
   {
     const style = rules.readRules();
     ok('内置规则可读', style.rules.some((r) => r.id === 'builtin-responses-chat'));
+    ok(
+      '规则表只有内置 4 条',
+      style.rules.length === 4 && style.rules.every((r) => r.id.startsWith('builtin-')),
+      `${style.rules.length} 条`,
+    );
+    // 「转换规则整块去掉」后不应再有任何运行时写入口
+    ok('没有 upsertRule 写入口', typeof rules.upsertRule === 'undefined');
+    ok('没有 setRuleEnabled 写入口', typeof rules.setRuleEnabled === 'undefined');
+    ok('没有 removeRule 写入口', typeof rules.removeRule === 'undefined');
+    ok('没有 writeRules 写入口', typeof rules.writeRules === 'undefined');
 
+    ok('内置 chat→anthropic 允许', rules.canTranslate(style, 'chat', 'anthropic') === true);
+    ok('内置 responses→chat 允许', rules.canTranslate(style, 'responses', 'chat') === true);
+    ok('responses→anthropic 无内置规则 → 拒绝', rules.canTranslate(style, 'responses', 'anthropic') === false);
+
+    // 分级判定仍是 allow.pickRule 的纯函数能力（不经文件、也无用户入口）
     const src = store.upsertSource({ baseUrl: 'https://r1.example.com/v1', apiKey: 'k1' });
-    const data = store.readSources();
-    const rec = data.sources.find((s) => s.id === src.id);
-    rec.protocolSupport = [{ protocol: 'chat', source: 'sniffed', at: new Date().toISOString() }];
-    store.writeSources(data);
-
-    // 全局允许 chat→anthropic
-    rules.upsertRule({ id: 'g-chat-anth', from: 'chat', to: 'anthropic', scope: { kind: 'global' }, enabled: true });
-    const r1 = rules.readRules();
-    ok('全局规则生效', rules.canTranslate(r1, 'chat', 'anthropic') === true);
-
-    // 该源显式禁用
-    rules.upsertRule({ id: 's-deny', from: 'chat', to: 'anthropic', scope: { kind: 'source', sourceId: src.id }, enabled: false });
-    const r2 = rules.readRules();
-    ok('源级禁用覆盖全局允许', rules.canTranslate(r2, 'chat', 'anthropic', src.id) === false);
-    ok('其它源仍受全局规则允许', rules.canTranslate(r2, 'chat', 'anthropic', 'other-id') === true);
-
-    // 内置规则不能删，但能禁用
-    let threw = false;
-    try {
-      rules.removeRule('builtin-responses-chat');
-    } catch {
-      threw = true;
-    }
-    ok('内置规则禁止删除', threw);
-    rules.setRuleEnabled('builtin-responses-chat', false);
-    const r3 = rules.readRules();
-    ok('内置规则可禁用', rules.canTranslate(r3, 'responses', 'chat') === false);
-    rules.setRuleEnabled('builtin-responses-chat', true);
+    const denyRules = [
+      { id: 'g', from: 'chat', to: 'anthropic', enabled: true, scope: { kind: 'global' } },
+      { id: 's', from: 'chat', to: 'anthropic', enabled: false, scope: { kind: 'source', sourceId: src.id } },
+    ];
+    const withDeny = rules.readRules();
+    withDeny.rules = denyRules;
+    ok('源级禁用覆盖全局允许', rules.canTranslate(withDeny, 'chat', 'anthropic', src.id) === false);
+    ok('其它源不受该禁用影响', rules.canTranslate(withDeny, 'chat', 'anthropic', 'other-id') === true);
   }
 
   // ── 6. 凭据分离：源实体不存明文 ──

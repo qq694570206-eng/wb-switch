@@ -3,10 +3,10 @@
  *
  * IPC 背后就是这些函数，所以测它们等价于测了「界面点了按钮会发生什么」。
  * 重点：
- *   1. 概览一次返回全部所需数据（源 + 协议判定 + 规则摘要），界面首屏只需一次调用
+ *   1. 概览一次返回全部所需数据（源 + 协议判定），界面首屏只需一次调用
  *   2. Key 在界面上永远是脱敏的（不能把明文喷到渲染进程）
  *   3. 添加源 → 判定变化 → 删源 的完整链路
- *   4. 转换规则增删改对判定的即时影响
+ *   4. 转换规则已下线：概览不带规则，也没有写入口
  *   5. 匿名源（旧数据）在界面上的呈现，以及「改名即固化」的语义
  *
  * 用法：node tests/gui-sources.mjs
@@ -40,7 +40,6 @@ fs.writeFileSync(path.join(WB, 'models.json'), '[]\n');
 
 const svc = await import(path.join(HERE, '..', 'dist', 'gui', 'service.js'));
 const store = await import(path.join(HERE, '..', 'dist', 'sources', 'store.js'));
-const trules = await import(path.join(HERE, '..', 'dist', 'translate', 'rules.js'));
 
 try {
   // ── 1. 空状态：概览结构完整，界面不会崩 ──
@@ -48,8 +47,7 @@ try {
     const ov = svc.getSourcesOverview();
     ok('空状态返回 sources 数组', Array.isArray(ov.sources));
     ok('空状态返回 summary', Boolean(ov.summary));
-    ok('空状态仍返回内置规则', ov.rules.length >= 4, String(ov.rules.length));
-    ok('规则摘要带 implemented 标记', ov.rules.every((r) => typeof r.implemented === 'boolean'));
+    ok('概览不再携带规则表（页已下线）', ov.rules === undefined);
   }
 
   // ── 2. 添加源（跳过嗅探），Key 必须脱敏 ──
@@ -98,36 +96,16 @@ try {
     ok('诊断给出可读原因', typeof row.reason === 'string' && row.reason.length > 0, row.reason);
   }
 
-  // ── 5. 转换规则：新增后判定立刻变化 ──
+  // ── 5. 转换规则已整块移除：概览不带规则、GUI 无写入口 ──
   {
-    svc.upsertRuleGui({ from: 'chat', to: 'gemini', enabled: true });
-    // chat→gemini 的转换器没实现，所以仍应不可用（诚实拒绝）
-    let ov = svc.getSourcesOverview();
-    let v = ov.sources.find((s) => s.id === chatSrc.id);
-    ok('规则已加但转换器未实现 → 仍不可用', v.modes.gemini === '不可用', v.modes.gemini);
-
-    const rule = ov.rules.find((r) => r.from === 'chat' && r.to === 'gemini' && !r.id.startsWith('builtin-'));
-    ok('新规则出现在概览里', Boolean(rule));
-    ok('新规则被标记缺转换器', rule?.implemented === false, String(rule?.implemented));
-
-    // 禁用它
-    svc.setRuleEnabledGui(rule.id, false);
-    ov = svc.getSourcesOverview();
-    ok('禁用后 enabled=false', ov.rules.find((r) => r.id === rule.id)?.enabled === false);
-
-    // 删除它
-    svc.removeRuleGui(rule.id);
-    ov = svc.getSourcesOverview();
-    ok('删除后规则消失', !ov.rules.some((r) => r.id === rule.id));
-
-    // 内置规则不可删
-    let threw = false;
-    try {
-      svc.removeRuleGui('builtin-responses-chat');
-    } catch {
-      threw = true;
-    }
-    ok('内置规则禁止删除（界面应提示）', threw);
+    const ov = svc.getSourcesOverview();
+    ok('概览不再返回转换规则', ov.rules === undefined, JSON.stringify(Object.keys(ov)));
+    ok('GUI 无 upsertRuleGui', typeof svc.upsertRuleGui === 'undefined');
+    ok('GUI 无 setRuleEnabledGui', typeof svc.setRuleEnabledGui === 'undefined');
+    ok('GUI 无 removeRuleGui', typeof svc.removeRuleGui === 'undefined');
+    // 判定仍按内置规则：chat→gemini 没有转换器 → 不可用
+    const v = ov.sources.find((s) => s.id === chatSrc.id);
+    ok('chat→gemini 判不可用（无内置转换）', v.modes.gemini === '不可用', v.modes.gemini);
   }
 
   // ── 6. 强制协议：压过嗅探结果 ──

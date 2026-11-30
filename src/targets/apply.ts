@@ -207,7 +207,7 @@ export function applyProfileToTarget(options: ApplyOptions): ApplyResult {
         `无法切换到 ${target.name}：\n\n` +
           `${plan.blockedModelIds.length} 个模型的协议不匹配且没有可用的转换路径：\n` +
           `${detail}\n\n` +
-          `可在「转换规则」里启用对应转换，或把这些模型从源「${profile.name}」中移除后再切换。`,
+          `网关没有对应的内置协议转换能力，把这些模型从源「${profile.name}」中移除（或换一个支持该协议的源）后再切换。`,
       );
     }
   }

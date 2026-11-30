@@ -711,7 +711,6 @@
     if (view === 'combos') return void loadCombos();
     if (view === 'image') return keep ? undefined : void loadImage();
     if (view === 'upstream') return keep ? undefined : void loadSources();
-    if (view === 'rules') return void loadRules();
     // sources/import 由 reload() 与 renderAll() 负责
   }
 
@@ -2614,7 +2613,7 @@
   /** 切换主区域视图 */
   function setView(view) {
     state.view = view;
-    for (const v of ['sources', 'backups', 'combos', 'upstream', 'rules', 'image', 'doctor', 'import']) {
+    for (const v of ['sources', 'backups', 'combos', 'upstream', 'image', 'doctor', 'import']) {
       const el = $(`#view-${v}`);
       if (el) el.hidden = v !== view;
     }
@@ -3163,137 +3162,6 @@
     });
   }
 
-  // ───────────────────────── 转换规则 ─────────────────────────
-
-  async function loadRules() {
-    const data = await call(api.sourcesOverview());
-    state.sources = data;
-    renderRules(data);
-  }
-
-  function renderRules(d) {
-    if (!d) return;
-
-    // 诊断卡：四个协议各自有几个源可用
-    const diag = ['chat', 'responses', 'anthropic', 'gemini']
-      .map((p) => {
-        const usable = d.sources.filter((s) => !String(s.modes[p]).includes('不可用') && s.modes[p] !== '—');
-        const native = d.sources.filter((s) => s.modes[p] === '原生').length;
-        return `<div class="diag-item">
-          <div class="diag-name">${esc(p)}</div>
-          <div class="diag-val">${usable.length} 个源可用</div>
-          <div class="diag-sub">其中原生 ${native}</div>
-        </div>`;
-      })
-      .join('');
-    $('#ruleDiagCards').innerHTML = `<div class="diag-row">${diag}</div>`;
-
-    if (!d.rules.length) {
-      $('#ruleList').innerHTML = `<div class="empty-state"><p>还没有任何转换规则。</p></div>`;
-      return;
-    }
-
-    $('#ruleList').innerHTML = d.rules
-      .map((r) => {
-        const stateTag = !r.enabled
-          ? `<span class="tag tag-quiet">已禁用</span>`
-          : r.implemented
-            ? `<span class="tag tag-ok">生效中</span>`
-            : `<span class="tag tag-warn">缺转换器</span>`;
-        const builtin = r.id.startsWith('builtin-') ? `<span class="tag tag-quiet">内置</span>` : '';
-        return `<div class="row-card rule-card" data-id="${esc(r.id)}">
-          <div class="rc-main">
-            <div class="rc-title">${esc(r.from)} → ${esc(r.to)} ${stateTag} ${builtin}</div>
-            <div class="rc-sub">${esc(r.scopeText)}${r.note ? ` · ${esc(r.note)}` : ''}</div>
-          </div>
-          <div class="rc-actions">
-            <button class="btn btn-quiet btn-sm" data-act="toggle">${r.enabled ? '禁用' : '启用'}</button>
-            ${r.id.startsWith('builtin-') ? '' : `<button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>`}
-          </div>
-        </div>`;
-      })
-      .join('');
-
-    $('#ruleList').querySelectorAll('.rule-card').forEach((card) => {
-      const id = card.dataset.id;
-      const rule = d.rules.find((x) => x.id === id);
-      card.querySelectorAll('[data-act]').forEach((btn) => {
-        btn.onclick = () => {
-          if (btn.dataset.act === 'toggle') void doToggleRule(rule);
-          else if (btn.dataset.act === 'remove') void doRemoveRule(rule);
-        };
-      });
-    });
-  }
-
-  async function doToggleRule(rule) {
-    await guarded(async () => {
-      await call(api.ruleEnable(rule.id, !rule.enabled));
-      toast('ok', `${rule.from} → ${rule.to} 已${rule.enabled ? '禁用' : '启用'}`);
-      await loadRules();
-    });
-  }
-
-  async function doRemoveRule(rule) {
-    if (!confirm(`删除规则 ${rule.from} → ${rule.to}？`)) return;
-    await guarded(async () => {
-      await call(api.ruleRemove(rule.id));
-      toast('ok', '已删除规则');
-      await loadRules();
-    });
-  }
-
-  function openRuleAddModal() {
-    const protos = ['chat', 'responses', 'anthropic', 'gemini'];
-    const sources = (state.sources?.sources ?? []).filter((s) => !s.anonymous);
-    const html = `<div class="form-row">
-      <label>从</label>
-      <select id="ruleFrom" class="input">${protos.map((p) => `<option value="${p}">${p}</option>`).join('')}</select>
-    </div>
-    <div class="form-row">
-      <label>转成</label>
-      <select id="ruleTo" class="input">${protos.map((p) => `<option value="${p}" ${p === 'chat' ? 'selected' : ''}>${p}</option>`).join('')}</select>
-    </div>
-    <div class="form-row">
-      <label>作用范围</label>
-      <select id="ruleScope" class="input">
-        <option value="">全局（所有源）</option>
-        ${sources.map((s) => `<option value="${esc(s.id)}">仅源：${esc(s.label)}</option>`).join('')}
-      </select>
-    </div>
-    <div class="form-row">
-      <label>备注（可选）</label>
-      <input id="ruleNote" class="input" placeholder="例如：给只支持 chat 的中转用" />
-    </div>`;
-    openModal({
-      title: '新增转换规则',
-      body: html,
-      footer: [
-        { label: '取消', className: 'btn btn-quiet', onClick: () => closeModal() },
-        {
-          label: '新增',
-          className: 'btn btn-primary',
-          onClick: () => {
-            void guarded(async () => {
-              const from = $('#ruleFrom').value;
-              const to = $('#ruleTo').value;
-              if (from === to) throw new Error('「从」与「转成」不能相同');
-              const scope = $('#ruleScope').value;
-              const note = $('#ruleNote').value.trim();
-              await call(
-                api.ruleUpsert({ from, to, enabled: true, ...(scope ? { sourceId: scope } : {}), ...(note ? { note } : {}) }),
-              );
-              toast('ok', `已新增 ${from} → ${to}`);
-              closeModal();
-              await loadRules();
-            });
-          },
-        },
-      ],
-    });
-  }
-
-
   // ───────────────────────── 事件绑定 ─────────────────────────
 
   function bind() {
@@ -3405,18 +3273,6 @@
         }
         await loadSources();
       });
-    };
-    // 转换规则
-    $('#btnRuleRefresh').onclick = () => void loadRules();
-    $('#btnRuleAdd').onclick = () => {
-      if (!state.sources) {
-        void guarded(async () => {
-          state.sources = await call(api.sourcesOverview());
-          openRuleAddModal();
-        });
-      } else {
-        openRuleAddModal();
-      }
     };
     $('#btnComboRefresh').onclick = () => void loadCombos();
     $('#btnComboNew').onclick = () => openComboNewModal();

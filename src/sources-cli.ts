@@ -1,5 +1,5 @@
 /**
- * CLI：源管理与转换规则（`wb-switch sources …` / `wb-switch translate …`）。
+ * CLI：源管理（`wb-switch sources …`）。
  *
  * 这一层只做参数解析与展示，业务全在 src/sources/*、src/translate/*。
  * 保持这个薄度很重要：GUI 与未来的 MCP 工具都复用同一批函数，
@@ -23,7 +23,6 @@ import {
 import { sniffAndPersist } from './sources/sniff.js';
 import { adoptDerivedSource, adoptAllDerived } from './sources/adopt.js';
 import { judgeAll, supportMatrix } from './sources/select.js';
-import { readRules, upsertRule, removeRule, isConversionImplemented } from './translate/rules.js';
 import { bindModelToSource, sourceUsage, derivedSourceUsage, findOrphanBindings } from './sources/bind.js';
 import { planProtocolFill, applyProtocolFill, fillProfilesWithProtocol } from './sources/protocol-fill.js';
 import { loadProfile, saveProfile } from './profiles.js';
@@ -285,77 +284,9 @@ export async function cmdSources(a: Args): Promise<number> {
   }
 }
 
-/** `wb-switch translate [list|allow|deny|rm]` */
-export function cmdTranslate(a: Args): number {
-  const sub = a.positional[1] ?? 'list';
-
-  switch (sub) {
-    case 'list':
-    case 'ls': {
-      const rules = readRules();
-      if (has(a, 'json')) {
-        jsonOut(rules.rules.map((r) => ({ ...r, implemented: isConversionImplemented(r.from, r.to) })));
-        return ExitCode.OK;
-      }
-      heading(`转换规则（${rules.rules.length} 条）`);
-      for (const r of rules.rules) {
-        const impl = isConversionImplemented(r.from, r.to);
-        const state = !r.enabled ? c.gray('禁用') : impl ? c.gray('启用') : `${c.gray('启用')} ${warnTag('缺转换器')}`;
-        const scopeText =
-          r.scope.kind === 'global' ? '全局' : r.scope.kind === 'source' ? `源:${r.scope.sourceId}` : `客户端:${r.scope.clientId}`;
-        process.stdout.write(`  ${c.bold(`${r.from} → ${r.to}`)}  ${c.gray(scopeText)}  ${state}\n`);
-        process.stdout.write(`    ${c.gray(r.id)}${r.note ? c.gray(` · ${r.note}`) : ''}\n`);
-      }
-      return ExitCode.OK;
-    }
-
-    case 'allow':
-    case 'deny': {
-      const from = a.positional[2] as WireProtocol | undefined;
-      const to = a.positional[3] as WireProtocol | undefined;
-      if (!from || !to) throw new UsageError('用法：wb-switch translate allow|deny <from> <to> [--source <id>]');
-      assertProtocol(from);
-      assertProtocol(to);
-      const srcId = str(a, 'source');
-      const rule = upsertRule({
-        from,
-        to,
-        enabled: sub === 'allow',
-        scope: srcId ? { kind: 'source', sourceId: resolve(a, srcId).id } : { kind: 'global' },
-      });
-      ok(`已${rule.enabled ? '允许' : '禁止'} ${from} → ${to}${srcId ? `（仅源 ${srcId}）` : ''}`);
-      if (rule.enabled && !isConversionImplemented(from, to)) {
-        warn(`注意：${from} → ${to} 的转换器尚未实现，规则暂不生效。`);
-      }
-      return ExitCode.OK;
-    }
-
-    case 'rm': {
-      const id = a.positional[2];
-      if (!id) throw new UsageError('用法：wb-switch translate rm <规则 id>');
-      const done = removeRule(id);
-      if (done) ok(`已删除规则 ${id}`);
-      else warn(`规则不存在：${id}`);
-      return ExitCode.OK;
-    }
-
-    case 'check': {
-      // 检视「某协议下哪些源可用」，用于排查为什么某客户端用不了
-      const need = (a.positional[2] ?? 'chat') as WireProtocol;
-      assertProtocol(need);
-      const all = judgeAll(need);
-      heading(`协议 ${need} 下的源判定`);
-      for (const v of all) {
-        const mark = v.mode === 'native' ? '原生' : v.mode === 'convertible' ? `转换→${v.upstreamProtocol}` : '不可用';
-        process.stdout.write(`  ${c.bold(v.source.label)}  ${mark}  ${c.gray(v.reason)}\n`);
-      }
-      return ExitCode.OK;
-    }
-
-    default:
-      throw new UsageError(`未知子命令：translate ${sub}。可用：list / allow / deny / rm / check`);
-  }
-}
+// `translate` 子命令（list / allow / deny / rm / check）已随「转换规则整块去掉」删除：
+// 规则表只读（内置 4 条），没有运行时配置入口。
+// 协议可用性诊断改走 `sources matrix`（每个源在四个协议下的 原生/转换/不可用）。
 
 /**
  * `wb-switch protocol-fill [--apply]`

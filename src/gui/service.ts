@@ -1303,7 +1303,7 @@ export function undoAppendGui(name: string): { name: string; removed: string[]; 
   return undoAppend(name, { configDir: root });
 }
 
-// ─────────────── 源管理 / 转换规则 / 图片 / 网关面板 ───────────────
+// ─────────────── 源管理 / 图片 / 网关面板 ───────────────
 // 实现已移到 ./sources-gui.ts 与 ./image-gui.ts（service.ts 拆分，阶段⑧）。
 // 这里 re-export 保持对外契约不变：main.ts / preload.ts 无需改动。
 export {
@@ -1316,9 +1316,6 @@ export {
   updateSourceGui,
   setSourceProtocolGui,
   fillProtocolsGui,
-  upsertRuleGui,
-  setRuleEnabledGui,
-  removeRuleGui,
   protocolDiagnostics,
   bindModelsGui,
   getBindingsGui,

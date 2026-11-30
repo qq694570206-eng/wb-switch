@@ -1,5 +1,5 @@
 /**
- * GUI：源管理与转换规则（从 service.ts 拆出，阶段⑧）。
+ * GUI：源管理（从 service.ts 拆出，阶段⑧）。
  *
  * 为什么拆：service.ts 已 2100+ 行，混着「源快照 CRUD」「网关代理」
  * 「模型组」「图片」「源管理/规则」五类职责。这段是最后加的，边界最清楚：
@@ -25,7 +25,6 @@ import { judgeSource, judgeAll } from '../sources/select.js';
 import { bindModelToSource, derivedSourceUsage } from '../sources/bind.js';
 import { adoptDerivedSource, adoptAllDerived } from '../sources/adopt.js';
 import { collectAllSnapshots } from '../sources/snapshots.js';
-import { readRules, upsertRule, removeRule, setRuleEnabled, isConversionImplemented } from '../translate/rules.js';
 import { planProtocolFill, applyProtocolFill } from '../sources/protocol-fill.js';
 import type { WireProtocol } from '../sources/types.js';
 import { maskKeyGui } from './shared.js';
@@ -58,16 +57,13 @@ export interface SourcesOverview {
     anonymous: number;
     byProtocol: Record<WireProtocol, number>;
   };
-  /** 转换规则摘要（界面提示用） */
-  rules: { id: string; from: WireProtocol; to: WireProtocol; enabled: boolean; implemented: boolean; scopeText: string; note?: string }[];
 }
 
 const ALL_PROTOCOLS: WireProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
 
-/** 源列表 + 协议判定 + 规则摘要，一次拿全（界面首屏只需一次 IPC） */
+/** 源列表 + 协议判定，一次拿全（界面首屏只需一次 IPC） */
 export function getSourcesOverview(): SourcesOverview {
   const all = listAllSources();
-  const rules = readRules();
 
   const sources: SourceView[] = all.map((s) => {
     const protocols = effectiveProtocols(s);
@@ -102,20 +98,6 @@ export function getSourcesOverview(): SourcesOverview {
   return {
     sources,
     summary: sourceSummary(),
-    rules: rules.rules.map((r) => ({
-      id: r.id,
-      from: r.from,
-      to: r.to,
-      enabled: r.enabled,
-      implemented: isConversionImplemented(r.from, r.to),
-      scopeText:
-        r.scope.kind === 'global'
-          ? '全局'
-          : r.scope.kind === 'source'
-            ? `仅源 ${r.scope.sourceId}`
-            : `仅客户端 ${r.scope.clientId}`,
-      ...(r.note ? { note: r.note } : {}),
-    })),
   };
 }
 
@@ -329,35 +311,6 @@ export function updateSourceGui(
   const v = getSourcesOverview().sources.find((s) => s.id === id);
   if (!v) throw new Error('更新后读取源失败');
   return v;
-}
-
-/** 新增/更新转换规则 */
-export function upsertRuleGui(input: {
-  from: WireProtocol;
-  to: WireProtocol;
-  enabled: boolean;
-  sourceId?: string;
-  note?: string;
-}): { id: string } {
-  const r = upsertRule({
-    from: input.from,
-    to: input.to,
-    enabled: input.enabled,
-    ...(input.sourceId ? { scope: { kind: 'source', sourceId: input.sourceId } } : {}),
-    ...(input.note ? { note: input.note } : {}),
-  });
-  return { id: r.id };
-}
-
-/** 启用/禁用规则 */
-export function setRuleEnabledGui(id: string, enabled: boolean): { id: string; enabled: boolean } {
-  const r = setRuleEnabled(id, enabled);
-  return { id: r.id, enabled: r.enabled };
-}
-
-/** 删除规则 */
-export function removeRuleGui(id: string): { removed: boolean } {
-  return { removed: removeRule(id) };
 }
 
 /** 某协议下每个源的可用性（排查「某客户端为什么用不了」） */

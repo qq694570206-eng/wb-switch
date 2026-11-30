@@ -92,9 +92,6 @@ import {
   setSourceProtocolGui,
   fillProtocolsGui,
   updateSourceGui,
-  upsertRuleGui,
-  setRuleEnabledGui,
-  removeRuleGui,
   protocolDiagnostics,
   bindModelsGui,
   getBindingsGui,
@@ -661,12 +658,7 @@ function registerIpc(): void {
   // 按 URL 端点推断补全协议声明（可选优化：声明只用于告诉网关该转换什么）
   ipcMain.handle('wb:protocolFill', (_e, apply?: boolean) => handle(() => fillProtocolsGui(apply === true)));
 
-  // ── 转换规则 ──
-  ipcMain.handle('wb:ruleUpsert', (_e, input: { from: string; to: string; enabled: boolean; sourceId?: string; note?: string }) =>
-    handle(() => upsertRuleGui(input as never)),
-  );
-  ipcMain.handle('wb:ruleEnable', (_e, id: string, enabled: boolean) => handle(() => setRuleEnabledGui(id, enabled)));
-  ipcMain.handle('wb:ruleRemove', (_e, id: string) => handle(() => removeRuleGui(id)));
+  // ── 协议诊断（某协议下哪些源可用）──
   ipcMain.handle('wb:protocolDiagnostics', (_e, need: string) => handle(() => protocolDiagnostics(need as never)));
 
   // ── 模型 ↔ 源 绑定 ──

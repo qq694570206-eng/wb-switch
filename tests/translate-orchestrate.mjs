@@ -229,45 +229,24 @@ try {
   } finally {
     anthUp?.close();
   }
-  // ── 6. 修掉的两个 bug 的回归测试 ──
+  // ── 6. 规则表只读：写入口已移除（原「禁用内置规则无法落盘」两个 bug 的宿主不存在了）──
   {
-    // bug①：内置规则被禁用后无法持久化（writeRules 一律过滤 builtin）
-    //        症状：setRuleEnabled 返回 false，重启后变回 true
-    const before = rules.readRules().rules.find((r) => r.id === 'builtin-chat-anthropic');
-    ok('内置规则初始为启用', before?.enabled === true, String(before?.enabled));
+    const R = rules.readRules();
+    ok('内置规则全部为启用', R.rules.every((r) => r.enabled === true), JSON.stringify(R.rules.map((r) => [r.id, r.enabled])));
+    ok(
+      '没有 upsertRule / setRuleEnabled / removeRule 写入口',
+      typeof rules.upsertRule === 'undefined' &&
+        typeof rules.setRuleEnabled === 'undefined' &&
+        typeof rules.removeRule === 'undefined',
+    );
+    ok('不再读写 translate/rules.json', !fs.existsSync(path.join(HOME, 'translate', 'rules.json')));
 
-    rules.setRuleEnabled('builtin-chat-anthropic', false);
-    const afterMem = rules.readRules().rules.find((r) => r.id === 'builtin-chat-anthropic');
-    ok('禁用后内存生效', afterMem?.enabled === false, String(afterMem?.enabled));
-
-    // 关键：磁盘上必须有覆盖记录（否则重启就丢）
-    const rulesPath = path.join(HOME, 'translate', 'rules.json');
-    const onDisk = fs.existsSync(rulesPath) ? JSON.parse(fs.readFileSync(rulesPath, 'utf8')) : { rules: [] };
-    const override = onDisk.rules.find((r) => r.id === 'builtin-chat-anthropic');
-    ok('禁用内置规则会落盘（重启不丢）', override?.enabled === false, JSON.stringify(onDisk.rules));
-    ok('落盘只存差异，不存整份内置定义', !override?.note, JSON.stringify(override));
-
-    // 恢复
-    rules.setRuleEnabled('builtin-chat-anthropic', true);
-    const restored = fs.existsSync(rulesPath) ? JSON.parse(fs.readFileSync(rulesPath, 'utf8')) : { rules: [] };
-    ok('恢复默认后不再占用文件条目', !restored.rules.some((r) => r.id === 'builtin-chat-anthropic'), JSON.stringify(restored.rules));
-
-    // bug②：deny 同 scope 时应就地覆盖，而不是并列新增一条（导致内置 allow 仍胜出）
-    const n0 = rules.readRules().rules.length;
-    rules.upsertRule({ from: 'chat', to: 'anthropic', enabled: false, scope: { kind: 'global' } });
-    const after = rules.readRules();
-    const sameScope = after.rules.filter((r) => r.from === 'chat' && r.to === 'anthropic' && r.scope.kind === 'global');
-    ok('同 scope 不产生重复规则', sameScope.length === 1, JSON.stringify(sameScope.map((r) => r.id)));
-    ok('deny 覆盖了内置的启用状态', sameScope[0]?.enabled === false, JSON.stringify(sameScope[0]));
-    ok('规则总数未增加', after.rules.length === n0, `${n0} → ${after.rules.length}`);
-
-    // 此时多跳路径应当断开
-    const R2 = after.rules;
-    const p2 = plan.planPath('responses', 'anthropic', (a, b) => ruleAllows(R2, a, b));
-    ok('deny 中间边后多跳路径断开', p2 === null, JSON.stringify(p2));
-
-    // 恢复
-    rules.setRuleEnabled('builtin-chat-anthropic', true);
+    // 判定语义仍然完整：内存里禁用中间边，多跳必须断开
+    const noMid = R.rules.map((r) => (r.from === 'chat' && r.to === 'anthropic' ? { ...r, enabled: false } : r));
+    const p = plan.planPath('responses', 'anthropic', (a, b) => ruleAllows(noMid, a, b));
+    ok('内存禁用中间边后多跳路径断开', p === null, JSON.stringify(p));
+    const dup = noMid.filter((r) => r.from === 'chat' && r.to === 'anthropic' && r.scope.kind === 'global');
+    ok('同 (from,to,scope) 只有一条规则', dup.length === 1, JSON.stringify(dup.map((r) => r.id)));
   }
 
   // ── 7. canTranslate 严格只判单跳（不被多跳绕过）──

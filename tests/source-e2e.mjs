@@ -41,7 +41,6 @@ fs.writeFileSync(path.join(WB, 'models.json'), '[]\n');
 const { startGatewayServer } = await import(path.join(HERE, '..', 'dist', 'gateway', 'server.js'));
 const { writeRoutes } = await import(path.join(HERE, '..', 'dist', 'gateway', 'routes.js'));
 const store = await import(path.join(HERE, '..', 'dist', 'sources', 'store.js'));
-const trules = await import(path.join(HERE, '..', 'dist', 'translate', 'rules.js'));
 
 function upstream(handler) {
   return new Promise((res) => {
@@ -149,15 +148,43 @@ try {
     ok('未误打到 resp-native', !seen.some((s) => s.who === 'resp'), JSON.stringify(seen));
   }
 
-  // ── 2. 禁用 responses→chat 规则 → 首后端 blocked → 落第二个后端（既有 fallback）──
+  // ── 2. 首后端没有任何可转路径 → 该后端失败 → 落第二个后端（既有 fallback）──
   {
-    trules.setRuleEnabled('builtin-responses-chat', false);
+    // 规则表锁定为内置后不再能「禁用某条规则」来制造 blocked，
+    // 改用网关根本没有转换器的协议：responses 客户端 × gemini-only 源。
+    const srcGem = store.upsertSource({ baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k3', label: 'gemini-only' });
+    const d2 = store.readSources();
+    d2.sources.find((s) => s.id === srcGem.id).protocolSupport = [
+      { protocol: 'gemini', source: 'declared', at: new Date().toISOString() },
+    ];
+    store.writeSources(d2);
+
+    writeRoutes(WB, {
+      port: 0,
+      routes: [
+        {
+          alias: 'dual',
+          backends: [
+            { sourceId: srcChat.id, profile: 'chat-only', model: 'm1' },
+            { sourceId: srcResp.id, profile: 'resp-native', model: 'm2' },
+          ],
+        },
+        {
+          alias: 'gem-first',
+          backends: [
+            { sourceId: srcGem.id, profile: 'gemini-only', model: 'g1' },
+            { sourceId: srcResp.id, profile: 'resp-native', model: 'm2' },
+          ],
+        },
+      ],
+    });
+
     seen.length = 0;
-    const r = await post(`http://127.0.0.1:${gport}/v1/responses`, { model: 'dual', input: 'hi' });
-    ok('禁用转换后仍成功（落到原生 responses 后端）', r.status === 200, `${r.status} ${r.text.slice(0, 300)}`);
+    const r = await post(`http://127.0.0.1:${gport}/v1/responses`, { model: 'gem-first', input: 'hi' });
+    ok('首后端无可转路径仍成功（落到原生 responses 后端）', r.status === 200, `${r.status} ${r.text.slice(0, 300)}`);
     ok('确实打到了 resp-native（fallback 生效）', seen.some((s) => s.who === 'resp'), JSON.stringify(seen));
     ok('打到 resp 后端时是 responses 形状', seen.find((s) => s.who === 'resp')?.shape === 'responses', JSON.stringify(seen));
-    trules.setRuleEnabled('builtin-responses-chat', true);
+    ok('blocked 后端没有被发出请求', !seen.some((s) => s.who === 'gem'), JSON.stringify(seen));
   }
 
   // ── 3. 旧数据（无标记）→ 直连，零行为变更 ──

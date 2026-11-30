@@ -131,11 +131,6 @@ export function credentialsFile(): string {
   return path.join(sourcesDataDir(), 'credentials.json');
 }
 
-/** 转换规则表文件（跨 target 共享，规则与客户端无关） */
-export function translateRulesFile(): string {
-  return path.join(wbSwitchHome(), 'translate', 'rules.json');
-}
-
 /** 源快照目录 */
 export function profilesDir(root = resolveConfigRoot()): string {
   return path.join(dataDir(root), 'profiles');

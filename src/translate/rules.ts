@@ -1,5 +1,9 @@
 /**
- * 转换规则表（translate rules）—— 明确声明「A 协议转成 B 协议」。
+ * 转换规则表（translate rules）—— 网关内置的「A 协议能转成 B 协议」清单。
+ *
+ * **只读**：规则表恒等于 BUILTIN_RULES，没有用户可编辑的规则文件、界面或命令
+ * （2026-11-30 按用户决定整块移除）。要新增转换能力，是在 converters/ 里实现
+ * 转换器 + 在 BUILTIN_RULES 里声明，走代码评审。
  *
  * 设计边界（这是本模块存在的意义，请勿破坏）：
  *   本模块**只回答一个问题**：「从 A 到 B 该怎么转，允许吗？」
@@ -12,10 +16,6 @@
  * 由模型组**既有**的 fallback 机制接管——不新增任何调度逻辑。
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { translateRulesFile } from '../paths.js';
-import { exists, readJson, writeFileAtomic, stringifyJson, withFileLock } from '../fsutil.js';
 import { hasTranslator, listTranslators } from './registry.js';
 import { planPath } from './plan.js';
 import { pickRule } from './allow.js';
@@ -23,7 +23,8 @@ import { pickRule } from './allow.js';
 import './install.js';
 import type { WireProtocol } from '../sources/types.js';
 
-/** 规则作用范围 */
+/** 规则作用范围。当前只有 global 会被生产代码用到（内置规则全是全局）；
+ *  source / client 两维保留在判定层（allow.ts 的分级语义与测试），但没有用户入口。 */
 export type RuleScope =
   /** 全局默认（兜底） */
   | { kind: 'global' }
@@ -33,7 +34,7 @@ export type RuleScope =
   | { kind: 'client'; clientId: string };
 
 export interface TranslateRule {
-  /** 唯一的规则标识（便于界面增删改） */
+  /** 唯一的规则标识（内置规则用它解释「谁说了算」） */
   id: string;
   from: WireProtocol;
   to: WireProtocol;
@@ -105,84 +106,21 @@ export function implementedConversions(): { from: WireProtocol; to: WireProtocol
 
 // ─────────────────────────── 读写 ───────────────────────────
 
-/** 读规则表（含内置规则；文件里的同 id 规则覆盖内置） */
-export function readRules(): RulesFile {
-  const file = translateRulesFile();
-  let userRules: TranslateRule[] = [];
-  if (exists(file)) {
-    try {
-      const raw = readJson<Partial<RulesFile>>(file);
-      userRules = Array.isArray(raw.rules) ? raw.rules.filter(isValidRule) : [];
-    } catch {
-      /* 规则文件坏了：回落到只有内置规则，不影响主流程 */
-      userRules = [];
-    }
-  }
-  const byId = new Map<string, TranslateRule>();
-  // 深拷贝内置规则：绝不能把常量对象的引用交出去。
-  // 否则调用方就地改 enabled 会污染 BUILTIN_RULES 常量本身，
-  // 导致 writeRules 比较「默认值」时两边已被同化 → 差异消失 → 永不落盘。
-  for (const r of BUILTIN_RULES) byId.set(r.id, { ...r, scope: { ...r.scope } });
-  for (const r of userRules) byId.set(r.id, r);
-  return { version: 1, rules: [...byId.values()] };
-}
-
 /**
- * 只写用户规则（内置规则不重复存一份完整定义，但**状态覆盖要存**）。
+ * 规则表 = 内置规则，**只读**。
  *
- * 关键修正：早前这里把所有 builtin id 的规则一律过滤掉，导致
- * `setRuleEnabled('builtin-xxx', false)` 写不进磁盘 —— 内存里改了，
- * 重启就还原，用户以为禁用成功实际没有。
+ * 2026-11-30 按用户决定「转换规则整块去掉」：界面、CLI、用户规则写入全部移除。
+ * 现在规则表恒等于 BUILTIN_RULES，磁盘上的旧 `translate/rules.json` 不再读取
+ * （也不会出现「界面删了、文件还在」的两套真相）。
  *
- * 现在的规则：
- *   - 与内置定义**完全一致**的规则 → 不写（避免固化历史包袱）
- *   - 与内置定义**有差异**（enabled/scope/note 变了）→ 只写差异部分
- * 读取时用 id 覆盖内置定义，因此文件里只需要存「改了什么」。
+ * 返回值仍保留 RulesFile 结构而不是直接给数组：planRouting / canTranslate /
+ * 网关都按 `{ rules }` 取值，改签名会扩散到转发核心，收益为零。
+ *
+ * 深拷贝是必须的：内置常量绝不能把对象引用交出去，否则某处就地改 enabled
+ * 会污染后续所有读取（早前踩过这个坑，整个进程的判定一起漂）。
  */
-export function writeRules(data: RulesFile): void {
-  const file = translateRulesFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-
-  const overrides = data.rules
-    .map((r) => {
-      const base = BUILTIN_RULES.find((b) => b.id === r.id);
-      if (!base) return r; // 用户自己的规则，全部落盘
-      // 内置规则：只有偏离默认值时才落盘，且只存**差异字段**
-      // （from/to/note 来自内置定义，不必重复；id 是覆盖的锚点必须留）
-      const diff: TranslateRule = {
-        id: r.id,
-        from: r.from,
-        to: r.to,
-        enabled: r.enabled,
-        scope: r.scope,
-      };
-      return diff;
-    })
-    .filter((r) => {
-      const base = BUILTIN_RULES.find((b) => b.id === r.id);
-      if (!base) return true;
-      return (
-        r.enabled !== base.enabled ||
-        r.from !== base.from ||
-        r.to !== base.to ||
-        JSON.stringify(r.scope) !== JSON.stringify(base.scope)
-      );
-    });
-
-  writeFileAtomic(file, stringifyJson({ version: 1, rules: overrides }, { indent: 2, trailingNewline: true, eol: '\n' }));
-}
-
-function isValidRule(r: unknown): r is TranslateRule {
-  if (!r || typeof r !== 'object') return false;
-  const o = r as Partial<TranslateRule>;
-  return (
-    typeof o.id === 'string' &&
-    typeof o.from === 'string' &&
-    typeof o.to === 'string' &&
-    typeof o.enabled === 'boolean' &&
-    Boolean(o.scope) &&
-    typeof (o.scope as RuleScope).kind === 'string'
-  );
+export function readRules(): RulesFile {
+  return { version: 1, rules: BUILTIN_RULES.map((r) => ({ ...r, scope: { ...r.scope } })) };
 }
 
 // ─────────────────────────── 查询 ───────────────────────────
@@ -237,110 +175,21 @@ export function explainNoTranslation(
   sourceId?: string,
 ): string {
   const candidates = rules.rules.filter((r) => r.from === from && r.to === to);
-  if (!candidates.length) return `没有 ${from}→${to} 的转换规则；可在「转换规则」里添加并启用。`;
+  if (!candidates.length) {
+    return `网关没有 ${from}→${to} 的内置转换能力，只能换一个支持该协议的源。`;
+  }
   const disabled = candidates.filter((r) => !r.enabled);
   if (disabled.length === candidates.length) {
-    return `${from}→${to} 的规则全部被显式禁用（${disabled.map((r) => r.id).join(', ')}）。`;
+    return `${from}→${to} 的内置转换不可用（${disabled.map((r) => r.id).join(', ')}）。`;
   }
   const scoped = candidates.filter((r) => r.scope.kind === 'source');
   if (scoped.length) {
-    return `${from}→${to} 只对特定源启用，未包含 ${sourceId ?? '该源'}。`;
+    return `${from}→${to} 只对特定源生效，未包含 ${sourceId ?? '该源'}。`;
   }
   return `${from}→${to} 当前不可用。`;
 }
 
-// ─────────────────────── 增删改 ───────────────────────
+// 增删改（upsertRule / removeRule / setRuleEnabled）已随「转换规则整块去掉」删除。
+// 规则表只读，没有用户入口；需要新转换能力时在 converters/ 里实现 +
+// 在 BUILTIN_RULES 里声明，走代码评审而不是运行时配置。
 
-export interface AddRuleInput {
-  from: WireProtocol;
-  to: WireProtocol;
-  scope?: RuleScope;
-  enabled?: boolean;
-  note?: string;
-  /** 指定 id（更新时用） */
-  id?: string;
-}
-
-/**
- * 添加或更新规则。
- *
- * 关键语义：同一 (from, to, scope) 组合**只有一条规则**。
- * 之前用 `id ?? 生成新 id` 的做法会导致：
- *   translate deny chat anthropic → 新增一条 enabled=false，
- *   但内置的 enabled=true 仍在，两条同 scope，判定取「并列最优」里的第一条
- *   （内置那条），于是 deny 静默失效。
- * 现在改为：同 scope 已存在规则时就地改写它的 enabled，而不是并列新增。
- */
-export function upsertRule(input: AddRuleInput): TranslateRule {
-  return withFileLock(translateRulesFile(), () => upsertRuleUnlocked(input));
-}
-
-function upsertRuleUnlocked(input: AddRuleInput): TranslateRule {
-  if (input.from === input.to) {
-    throw new Error('from 与 to 不能相同：同协议无需转换。');
-  }
-  const data = readRules();
-  const scope: RuleScope = input.scope ?? { kind: 'global' };
-
-  const sameScope = (r: TranslateRule): boolean => {
-    if (r.from !== input.from || r.to !== input.to) return false;
-    if (r.scope.kind !== scope.kind) return false;
-    if (r.scope.kind === 'source' && scope.kind === 'source') return r.scope.sourceId === scope.sourceId;
-    if (r.scope.kind === 'client' && scope.kind === 'client') return r.scope.clientId === scope.clientId;
-    return r.scope.kind === 'global';
-  };
-
-  // 1) 指定了 id → 按 id 更新
-  // 2) 未指定 id 但同 scope 已有规则 → 就地更新（deny 才能真正覆盖内置 allow）
-  const idx = input.id
-    ? data.rules.findIndex((r) => r.id === input.id)
-    : data.rules.findIndex(sameScope);
-
-  const id = idx >= 0 ? data.rules[idx]!.id : `rule-${input.from}-${input.to}-${Date.now().toString(36)}`;
-
-  const next: TranslateRule = {
-    id,
-    from: input.from,
-    to: input.to,
-    enabled: input.enabled ?? true,
-    scope,
-    ...(input.note ? { note: input.note } : {}),
-    createdAt: idx >= 0 ? data.rules[idx]!.createdAt : new Date().toISOString(),
-  };
-  if (idx >= 0) data.rules[idx] = next;
-  else data.rules.push(next);
-
-  writeRules(data);
-  return next;
-}
-
-/** 删除规则（内置规则不可删，只能禁用） */
-export function removeRule(id: string): boolean {
-  return withFileLock(translateRulesFile(), () => removeRuleUnlocked(id));
-}
-
-function removeRuleUnlocked(id: string): boolean {
-  if (BUILTIN_RULES.some((b) => b.id === id)) {
-    throw new Error(`内置规则 ${id} 不能删除，可改成 enabled:false 禁用。`);
-  }
-  const data = readRules();
-  const before = data.rules.length;
-  data.rules = data.rules.filter((r) => r.id !== id);
-  if (data.rules.length === before) return false;
-  writeRules(data);
-  return true;
-}
-
-/** 启用/禁用规则 */
-export function setRuleEnabled(id: string, enabled: boolean): TranslateRule {
-  return withFileLock(translateRulesFile(), () => setRuleEnabledUnlocked(id, enabled));
-}
-
-function setRuleEnabledUnlocked(id: string, enabled: boolean): TranslateRule {
-  const data = readRules();
-  const r = data.rules.find((x) => x.id === id);
-  if (!r) throw new Error(`规则不存在：${id}`);
-  r.enabled = enabled;
-  writeRules(data);
-  return r;
-}

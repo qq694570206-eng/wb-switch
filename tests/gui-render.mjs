@@ -1,5 +1,5 @@
 /**
- * 渲染层校验：确保 app.js 里的源管理/规则渲染真的能产出正确 HTML。
+ * 渲染层校验：确保 app.js 里的源管理渲染真的能产出正确 HTML。
  *
  * 为什么不用 Electron/jsdom：
  *   本项目不引入 jsdom 依赖（避免为测试污染生产依赖），Electron 在沙箱里
@@ -9,9 +9,8 @@
  * 验证重点（都是真实会踩的坑）：
  *   1. 协议标签的 class 分类正确（原生/可转换/不可用 不能互相串色）
  *   2. 匿名源显示「推导」标签、stale 显示「协议待确认」
- *   3. 内置规则不渲染删除按钮（不可删）
- *   4. 缺转换器的规则必须显示警示，不能假装生效
- *   5. 所有用户可控字符串都经过 esc()（XSS 防线）
+ *   3. 转换规则页已整块下线（代码与 IPC 都不得残留）
+ *   4. 所有用户可控字符串都经过 esc()（XSS 防线）
  *
  * 用法：node tests/gui-render.mjs
  */
@@ -39,23 +38,22 @@ const src = fs.readFileSync(APP_JS, 'utf8');
 {
   // 视图切换列表必须覆盖新视图，否则 setView 时新页永远不显示
   ok('setView 的视图列表含 upstream', /for \(const v of \[[^\]]*'upstream'[^\]]*\]/.test(src), '未在 setView 列表中');
-  ok('setView 的视图列表含 rules', /for \(const v of \[[^\]]*'rules'[^\]]*\]/.test(src), '未在 setView 列表中');
+  ok('setView 的视图列表不含 rules（页签已下线）', !/for \(const v of \[[^\]]*'rules'[^\]]*\]/.test(src), 'rules 仍在 setView 列表中');
 
   // 必须有视图加载钩子。
-  // 刷新规则收敛到 activateView 单一入口（切页签与切目标共用一条路径），
+  // 刷新收敛到 activateView 单一入口（切页签与切目标共用一条路径），
   // 所以断言从「setView 内直接调 loadX」改为「setView 委托 activateView + 钩子在 activateView 里」。
-  ok('setView 委托 activateView', /void activateView\(view\)/.test(src), '刷新规则又出现第二套');
+  ok('setView 委托 activateView', /void activateView\(view\)/.test(src), '刷新又出现第二套');
   ok('activateView 会触发 loadSources', /view === 'upstream'\) return keep \? undefined : void loadSources\(\)/.test(src));
-  ok('activateView 会触发 loadRules', /view === 'rules'\) return void loadRules\(\)/.test(src));
-  ok('setView 不再各自写刷新规则', !/if \(view === 'rules'\) void loadRules\(\);\s*\n\s*\}/.test(src), '两套刷新规则并存');
+  ok('activateView 不再有 rules 分支', !/view === 'rules'\)/.test(src), '规则页分支残留');
 
   // 按钮绑定
-  for (const id of ['btnSourceRefresh', 'btnSourceAdd', 'btnSourceSniffAll', 'btnRuleRefresh', 'btnRuleAdd']) {
+  for (const id of ['btnSourceRefresh', 'btnSourceAdd', 'btnSourceSniffAll']) {
     ok(`按钮 #${id} 已绑定 onclick`, new RegExp(`\\$\\(['"]#${id}['"]\\)\\.onclick`).test(src), '未绑定');
   }
 
   // IPC 调用必须用 preload 暴露的名字
-  for (const m of ['sourcesOverview', 'sourceAdd', 'sourceSniff', 'sourceRemove', 'sourceUpdate', 'sourceProtocol', 'ruleUpsert', 'ruleEnable', 'ruleRemove']) {
+  for (const m of ['sourcesOverview', 'sourceAdd', 'sourceSniff', 'sourceRemove', 'sourceUpdate', 'sourceProtocol']) {
     ok(`调用了 api.${m}`, src.includes(`api.${m}(`), `未调用 api.${m}`);
   }
 }
@@ -80,7 +78,7 @@ const src = fs.readFileSync(APP_JS, 'utf8');
   ok('目标区不含图片页签', !(divider > 0 && nav.slice(divider).includes('data-view="image"')));
 
   // 每个视图都必须有且只有一个入口，漏一个就点不到
-  const views = ['sources', 'backups', 'combos', 'upstream', 'rules', 'image', 'doctor', 'import'];
+  const views = ['sources', 'backups', 'combos', 'upstream', 'image', 'doctor', 'import'];
   for (const v of views) {
     ok(`页签 ${v} 有唯一入口`, (nav.match(new RegExp(`data-view="${v}"`, 'g')) ?? []).length === 1);
   }
@@ -116,30 +114,21 @@ function modeClass(m) {
   ok('app.js 定义 is-unknown 分类', src.includes("'is-unknown'"));
 }
 
-// ── 4. 内置规则不渲染删除按钮 ──
+// ── 4. 转换规则页已整块下线（2026-11-30 用户决定）──
 {
-  ok(
-    '内置规则隐藏删除按钮',
-    /r\.id\.startsWith\('builtin-'\)\s*\?\s*''\s*:\s*`[^`]*data-act="remove"/.test(src),
-    '未找到 builtin 判断',
-  );
-}
-
-// ── 5. 缺转换器必须显示警示 ──
-{
-  ok("缺转换器渲染为「缺转换器」标签", src.includes('缺转换器'), '未找到警示文案');
-  ok('生效中/缺转换器是互斥分支', /r\.implemented\s*\?\s*`<span class="tag tag-ok">生效中/.test(src), '未找到 implemented 判断');
+  ok('不再有 loadRules / renderRules', !/function (loadRules|renderRules)\(/.test(src), '规则页代码残留');
+  ok('不再调用 rule* IPC', !/api\.rule(Upsert|Enable|Remove)\(/.test(src), '规则 IPC 残留');
+  ok('不再有新增规则弹窗', !src.includes('新增转换规则'), '弹窗残留');
+  ok('不再渲染规则空状态', !src.includes('还没有任何转换规则'), '空状态残留');
 }
 
 // ── 6. XSS：用户可控字段都经过 esc() ──
 {
-  // 源标签、地址、Key 掩码、规则备注
+  // 源标签、地址、Key 掩码
   const checks = [
     ['源标签', /\$\{esc\(src\.label\)\}/],
     ['源地址', /\$\{esc\(src\.baseUrl\)\}/],
     ['Key 掩码', /\$\{esc\(src\.maskedKey\)\}/],
-    ['规则备注', /\$\{esc\(r\.note\)\}/],
-    ['规则范围', /\$\{esc\(r\.scopeText\)\}/],
   ];
   for (const [name, re] of checks) {
     ok(`${name}经过 esc()`, re.test(src), '可能存在 XSS');
@@ -172,7 +161,6 @@ function modeClass(m) {
 // ── 8. 空状态有渲染（不能白屏）──
 {
   ok('源列表空状态有文案', src.includes('还没有登记任何源'), '空状态缺失');
-  ok('规则空状态有文案', src.includes('还没有任何转换规则'), '空状态缺失');
 }
 
 // ── 9. 模型 ↔ 源 绑定的界面呈现 ──
