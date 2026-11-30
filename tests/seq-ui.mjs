@@ -67,6 +67,10 @@ try {
   const shared = panel.backends.find((b) => b.key === '131/deepseek-flash');
   check('同一后端被两条路由引用', shared.aliases, ['mix-fast', 'mix-long']);
   check('初始无异常', shared.consecutive, 0);
+  check('调度模式默认按序', panel.scheduling, 'priority');
+  // health 快照缺省时不能是 undefined：前端状态徽标要靠它判断「正常/熔断」
+  check('未接网关时熔断状态为 unknown', shared.circuit, 'unknown');
+  check('未接网关时手动停用为 false', shared.blocked, false);
 
   // ───────────── 2. 保存配置 ─────────────
 
@@ -105,6 +109,8 @@ try {
           consecutive: 4,
           groups: 2,
           cooldownUntil: 0,
+          // 手动停用：与自动冷却分开存，界面要能区分
+          blockedUntil: now + 10 * 60_000,
           enterCount: 1,
           lastCooldownAt: now - 3600_000,
           lastFailAt: now - 120_000,
@@ -132,6 +138,8 @@ try {
   check('异常组数读到', counting.groups, 2);
   check('连续异常读到', counting.consecutive, 4);
   check('累计停用次数读到', counting.enterCount, 1);
+  check('手动停用状态读到', counting.blocked, true);
+  ok('手动停用剩余时间 > 0', counting.blockedRemainMs > 0);
   const orphan = panel.backends.find((b) => b.key === 'old/gone-model');
   ok('残留状态也列出', Boolean(orphan));
   check('残留状态标记 inRoutes=false', orphan.inRoutes, false);

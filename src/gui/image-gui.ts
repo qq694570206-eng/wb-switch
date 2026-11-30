@@ -10,7 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { exists, readJson, listFiles, removeQuietly } from '../fsutil.js';
+import { exists, readJson, writeFileAtomic, stringifyJson, listFiles, removeQuietly } from '../fsutil.js';
 import { gatewayDataDir } from '../paths.js';
 import { readRoutes, writeRoutes, addRoute, removeRoute, validateAlias, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
 import { gatewayBase, gatewayChatUrl } from '../gateway/link.js';
@@ -76,6 +76,28 @@ export interface SequenceBackendView {
   okCount: number;
   /** 最近一次成功时间（空串 = 从未） */
   lastOkAt: string;
+
+  // ── 以下来自 BackendHealthTable（单后端熔断/统计），与组级 seq 是两套状态 ──
+  /** 熔断器状态；unknown = 该后端还没有任何健康记录 */
+  circuit: 'closed' | 'open' | 'half-open' | 'cooldown' | 'unknown';
+  /** 熔断/确定性冷却剩余毫秒（0 = 不在冷却） */
+  circuitRemainMs: number;
+  /** 连续瞬时失败次数（熔断计数，与 consecutive 不是同一个） */
+  consecutiveFails: number;
+  /** health 判定是否可调度 */
+  available: boolean;
+  /** 当前在途请求数 */
+  inflight: number;
+  /** 近 64 次延迟的 p95（ms；null = 无样本） */
+  p95: number | null;
+  /** 成功率 0–1（null = 无样本） */
+  successRate: number | null;
+  /** 最近一次错误摘要 */
+  lastError: string;
+  /** 是否处于手动停用（区别于自动冷却） */
+  blocked: boolean;
+  /** 手动停用剩余毫秒 */
+  blockedRemainMs: number;
 }
 
 export interface SequencePanelView {
@@ -92,6 +114,8 @@ export interface SequencePanelView {
   /** 状态来源：gateway = 实时内存；file = 网关没跑，读上次落盘；none = 无状态 */
   source: 'gateway' | 'file' | 'none';
   stateSavedAt: string;
+  /** 当前调度模式（priority = 按成员顺序 / round-robin = 轮转） */
+  scheduling: 'priority' | 'round-robin';
   /** 传输层时间预算（routes.json 顶层，与调度参数分开存） */
   timeouts: GatewayTimeouts;
   timeoutDefaults: GatewayTimeouts;
@@ -136,16 +160,42 @@ interface RawSeqStats {
   }[];
 }
 
-/** 拉网关 /wb-gateway/stats 的 sequence 段；网关没跑/超时返回 null */
-async function fetchSeqStats(port: number): Promise<RawSeqStats | null> {
+/** health 快照里我们关心的字段（熔断/冷却/统计） */
+interface RawHealth {
+  key: string;
+  circuit?: string;
+  available?: boolean;
+  cooldownRemainMs?: number;
+  consecutiveFails?: number;
+  ok?: number;
+  fail?: number;
+  inflight?: number;
+  p95?: number | null;
+  successRate?: number | null;
+  lastError?: string;
+  lastOkAt?: string | null;
+}
+
+interface RawStats {
+  sequence?: RawSeqStats;
+  backends?: RawHealth[];
+}
+
+/**
+ * 拉网关 /wb-gateway/stats：**同时取 sequence 与 health 两段**。
+ *
+ * 早期只取了 sequence，把 `backends: health.snapshot()` 整段丢弃，
+ * 结果模型状态表看不到熔断：一个后端连续 5 次瞬时失败、已被熔断 30s，
+ * 界面仍显示「正常」。两套状态本来就在同一个响应里，没理由只显示一半。
+ */
+async function fetchStats(port: number): Promise<RawStats | null> {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1200);
     const res = await fetch(`${gatewayBase(port)}/wb-gateway/stats`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!res.ok) return null;
-    const body = (await res.json()) as { sequence?: RawSeqStats };
-    return body.sequence ?? null;
+    return (await res.json()) as RawStats;
   } catch {
     return null;
   }
@@ -187,12 +237,24 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       failCount: 0,
       okCount: 0,
       lastOkAt: '',
+      circuit: 'unknown',
+      circuitRemainMs: 0,
+      consecutiveFails: 0,
+      available: true,
+      inflight: 0,
+      p95: null,
+      successRate: null,
+      lastError: '',
+      blocked: false,
+      blockedRemainMs: 0,
     };
   };
 
   const status = getDaemonStatus(root);
   const port = status.port ?? file.port ?? null;
-  const live = port ? await fetchSeqStats(port) : null;
+  const live = port ? await fetchStats(port) : null;
+  const liveSeq = live?.sequence ?? null;
+  const liveHealth = live?.backends ?? null;
 
   const byKey = new Map<string, SequenceBackendView>();
   for (const key of aliasMap.keys()) byKey.set(key, base(key));
@@ -200,9 +262,9 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
   let source: SequencePanelView['source'] = 'none';
   let stateSavedAt = '';
 
-  if (live?.backends?.length) {
+  if (liveSeq?.backends?.length) {
     source = 'gateway';
-    for (const s of live.backends) {
+    for (const s of liveSeq.backends) {
       if (!s?.key) continue;
       const v = byKey.get(s.key) ?? base(s.key);
       v.consecutive = Number(s.consecutive) || 0;
@@ -223,7 +285,7 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
     try {
       const raw = readJson<{
         savedAt?: string;
-        states?: Record<string, { consecutive?: number; groups?: number; cooldownUntil?: number; enterCount?: number; lastFailAt?: number; lastCooldownAt?: number; failCount?: number; okCount?: number; lastOkAt?: number }>;
+        states?: Record<string, { consecutive?: number; groups?: number; cooldownUntil?: number; blockedUntil?: number; enterCount?: number; lastFailAt?: number; lastCooldownAt?: number; failCount?: number; okCount?: number; lastOkAt?: number }>;
       }>(seqStateFile());
       source = 'file';
       stateSavedAt = typeof raw.savedAt === 'string' ? raw.savedAt : '';
@@ -231,11 +293,15 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
         const v = byKey.get(key) ?? base(key);
         const until = Number(s?.cooldownUntil) || 0;
         const remain = until > 0 ? Math.max(0, until - Date.now()) : 0;
+        const blockUntil = Number(s?.blockedUntil) || 0;
+        const blockRemain = blockUntil > 0 ? Math.max(0, blockUntil - Date.now()) : 0;
         v.consecutive = Number(s?.consecutive) || 0;
         v.groups = Number(s?.groups) || 0;
         v.cooling = remain > 0;
         v.cooldownRemainMs = remain;
-        v.skipped = remain > 0;
+        v.blocked = blockRemain > 0;
+        v.blockedRemainMs = blockRemain;
+        v.skipped = remain > 0 || blockRemain > 0;
         v.enterCount = Number(s?.enterCount) || 0;
         v.lastFailAt = s?.lastFailAt ? new Date(Number(s.lastFailAt)).toISOString() : '';
         v.lastCooldownAt = s?.lastCooldownAt ? new Date(Number(s.lastCooldownAt)).toISOString() : '';
@@ -249,12 +315,35 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
     }
   }
 
-  const config = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
-  const effective = live?.config ? normalizeSeqConfig({ ...config, ...live.config }) : config;
+  // health 快照合并：熔断状态、冷却剩余、在途数、p95、成功率
+  if (liveHealth) {
+    for (const h of liveHealth) {
+      if (!h?.key) continue;
+      const v = byKey.get(h.key) ?? base(h.key);
+      const circuit = h.circuit === 'open' || h.circuit === 'half-open' || h.circuit === 'cooldown' ? h.circuit : 'closed';
+      v.circuit = circuit;
+      v.circuitRemainMs = Math.max(0, Number(h.cooldownRemainMs) || 0);
+      v.consecutiveFails = Math.max(0, Number(h.consecutiveFails) || 0);
+      v.available = h.available !== false;
+      v.inflight = Math.max(0, Number(h.inflight) || 0);
+      v.p95 = typeof h.p95 === 'number' && Number.isFinite(h.p95) ? h.p95 : null;
+      v.successRate = typeof h.successRate === 'number' && Number.isFinite(h.successRate) ? h.successRate : null;
+      v.lastError = typeof h.lastError === 'string' ? h.lastError : '';
+      byKey.set(h.key, v);
+    }
+  }
 
-  // 有问题的排前面：更符合「一打开就想看谁被停用了」
+  const config = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
+  const effective = liveSeq?.config ? normalizeSeqConfig({ ...config, ...liveSeq.config }) : config;
+
+  // 有问题的排前面：停用/冷却 > 熔断 > 计数中 > 正常
   const backends = [...byKey.values()].sort((a, b) => {
-    const rank = (v: SequenceBackendView) => (v.skipped ? 0 : v.consecutive > 0 || v.groups > 0 ? 1 : 2);
+    const rank = (v: SequenceBackendView) => {
+      if (v.blocked || v.skipped) return 0;
+      if (v.circuit === 'open' || v.circuit === 'cooldown' || v.circuit === 'half-open') return 1;
+      if (v.consecutive > 0 || v.groups > 0 || v.consecutiveFails > 0) return 2;
+      return 3;
+    };
     const d = rank(a) - rank(b);
     return d !== 0 ? d : a.key.localeCompare(b.key);
   });
@@ -263,6 +352,7 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
     config: effective,
     defaults: DEFAULT_SEQ_CONFIG,
     configured: !!file.scheduler,
+    scheduling: file.scheduling === 'round-robin' ? 'round-robin' : 'priority',
     gatewayRunning: !!live,
     port,
     routeCount: file.routes.length,
@@ -339,8 +429,15 @@ export function saveSequenceConfig(
   return { config: next, changed, timeouts: nextT, rate: nextR };
 }
 
-/** 手动解除停用：清空所有后端的异常计数与冷却 */
-export async function resetSequenceState(): Promise<{ via: 'gateway' | 'file' | 'none'; cleared: number; message: string }> {
+/**
+ * 手动解除停用：清空所有后端的异常计数与冷却（传 key 只恢复这一条）。
+ *
+ * 注意必须**同时清 health 熔断**：界面上「全部恢复」以前只发 seq reset，
+ * 用户看到表清了，实际请求仍被 health 的 open/cooldown 跳过 —— 按钮等于失效。
+ */
+export async function resetSequenceState(
+  key?: string,
+): Promise<{ via: 'gateway' | 'file' | 'none'; cleared: number; healthCleared: number; message: string }> {
   const root = getRoot();
   const file = readRoutes(root);
   const status = getDaemonStatus(root);
@@ -349,27 +446,102 @@ export async function resetSequenceState(): Promise<{ via: 'gateway' | 'file' | 
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 1500);
-      const res = await fetch(`${gatewayBase(port)}/wb-gateway/sequence/reset`, {
+      const suffix = key ? `?key=${encodeURIComponent(key)}` : '';
+      const res = await fetch(`${gatewayBase(port)}/wb-gateway/sequence/reset${suffix}`, {
         method: 'POST',
         signal: ctrl.signal,
       });
       clearTimeout(timer);
       if (res.ok) {
-        const body = (await res.json()) as { cleared?: number };
+        const body = (await res.json()) as { cleared?: number; healthCleared?: number };
         const cleared = Number(body.cleared) || 0;
-        return { via: 'gateway', cleared, message: cleared ? `已清空 ${cleared} 条调度状态` : '当前没有异常/冷却记录' };
+        const healthCleared = Number(body.healthCleared) || 0;
+        if (key) {
+          const hit = cleared + healthCleared;
+          return {
+            via: 'gateway',
+            cleared,
+            healthCleared,
+            message: hit ? `已恢复 ${key}（清调度状态 + 熔断）` : `${key} 当前没有异常记录`,
+          };
+        }
+        return {
+          via: 'gateway',
+          cleared,
+          healthCleared,
+          message: cleared || healthCleared
+            ? `已清空 ${cleared} 条调度状态、${healthCleared} 条熔断记录`
+            : '当前没有异常/冷却记录',
+        };
       }
     } catch {
       /* 落到下面删文件 */
     }
   }
-  // 网关没跑：直接删落盘状态（下次启动即空表）
+  // 网关没跑：直接改落盘状态（下次启动即生效）
+  if (key) {
+    try {
+      const raw = readJson<{ states?: Record<string, unknown> }>(seqStateFile());
+      if (raw?.states && key in raw.states) {
+        delete raw.states[key];
+        writeFileAtomic(seqStateFile(), stringifyJson({ ...raw, savedAt: new Date().toISOString() }));
+        return { via: 'file', cleared: 1, healthCleared: 0, message: `已在落盘状态里移除 ${key}` };
+      }
+    } catch {
+      /* 文件损坏当没有 */
+    }
+    return { via: 'none', cleared: 0, healthCleared: 0, message: `网关未运行，落盘状态里也没有 ${key}` };
+  }
   const had = exists(seqStateFile());
   removeQuietly(seqStateFile());
   return {
     via: had ? 'file' : 'none',
     cleared: 0,
+    healthCleared: 0,
     message: had ? '网关未运行，已清除落盘状态（重启后从零开始）' : '网关未运行，也没有落盘状态',
+  };
+}
+
+/**
+ * 手动停用/启用单个后端。
+ *
+ * @param minutes 停用分钟数；0 = 立即解除停用
+ */
+export async function blockSequenceBackend(
+  key: string,
+  minutes: number,
+): Promise<{ via: 'gateway' | 'file' | 'none'; ok: boolean; message: string }> {
+  const root = getRoot();
+  const file = readRoutes(root);
+  const status = getDaemonStatus(root);
+  const port = status.port ?? file.port;
+  if (port) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const q = new URLSearchParams({ key });
+      if (minutes > 0) q.set('minutes', String(minutes));
+      else q.set('off', '1');
+      const res = await fetch(`${gatewayBase(port)}/wb-gateway/sequence/block?${q.toString()}`, {
+        method: 'POST',
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        return {
+          via: 'gateway',
+          ok: true,
+          message: minutes > 0 ? `已停用 ${key}（${minutes} 分钟后自动恢复）` : `已解除 ${key} 的停用`,
+        };
+      }
+    } catch {
+      /* 落到下面提示 */
+    }
+  }
+  return {
+    via: port ? 'gateway' : 'none',
+    ok: false,
+    message: '网关未运行，无法手动停用（停用状态需要网关进程持有）',
   };
 }
 

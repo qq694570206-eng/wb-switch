@@ -2067,6 +2067,33 @@ body.is-busy .btn:not(.icon-btn) {
   gap: 14px;
   margin-top: 12px;
 }
+/* 卡片标题行：标题 + 右侧模式切换（合并两个「调度策略」卡片后新增） */
+.seq-card .rc-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.seq-card .rc-head .rc-title {
+  flex: 1;
+  min-width: 0;
+}
+.sched-switch {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+/* 状态表行内的恢复/停用按钮，避免把操作列撑开 */
+.seq-ops {
+  white-space: nowrap;
+}
+.seq-ops .btn {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+/* 冷却倒计时用等宽数字，避免每秒跳动时宽度抖动 */
+[data-remain] {
+  font-variant-numeric: tabular-nums;
+}
 .seq-field {
   display: flex;
   flex-direction: column;
@@ -2189,6 +2216,20 @@ body.is-busy .btn:not(.icon-btn) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 成员链上的当下状态点：红 = 被停用/冷却跳过，黄 = 单后端熔断 */
+.chain-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-block;
+}
+.chain-dot.is-err {
+  background: var(--danger);
+}
+.chain-dot.is-warn {
+  background: var(--warn);
 }
 .chain-btn {
   border: none;

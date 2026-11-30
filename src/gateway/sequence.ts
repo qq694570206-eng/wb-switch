@@ -36,6 +36,14 @@ interface SeqState {
   groups: number;
   /** 冷却截止时间戳（0 = 未在冷却） */
   cooldownUntil: number;
+  /**
+   * 手动停用截止时间戳（0 = 未手动停用）。
+   *
+   * 与自动冷却刻意分开存：自动冷却背后是「攒够异常证据」，手动停用是运营判断
+   * （源欠费、要下线），两者解除条件不同 —— 手动恢复不该顺手抹掉自动冷却的证据，
+   * 自动冷却到期也不该把人工停用的模型放回来。
+   */
+  blockedUntil: number;
   /** 累计进入冷却次数（仅观测，不参与判定） */
   enterCount: number;
   /** 最近一次进入冷却的时间戳（0 = 从未） */
@@ -79,8 +87,14 @@ export interface SeqSnapshot {
   groups: number;
   cooling: boolean;
   cooldownRemainMs: number;
-  /** 本模型是否应被调度跳过 */
+  /** 本模型是否应被调度跳过（自动冷却 或 手动停用） */
   skipped: boolean;
+  /** 是否处于手动停用（区别于自动冷却） */
+  blocked: boolean;
+  /** 手动停用剩余毫秒（0 = 未手动停用） */
+  blockedRemainMs: number;
+  /** 当前跳过原因：auto = 异常累积冷却，manual = 手动停用 */
+  skipReason: 'auto' | 'manual' | '';
   /** 累计进入冷却次数 */
   enterCount: number;
   /** 最近一次进入冷却的时间（ISO，空串 = 从未） */
@@ -144,23 +158,63 @@ export class SequenceScheduler {
     return { ...this.cfg };
   }
 
-  /** 该模型当前是否必须被跳过（冷却中 / 已判定限流） */
+  /** 该模型当前是否必须被跳过（自动冷却 / 手动停用，两者任一未到期即跳过） */
   isSkipped(key: string): boolean {
     const s = this.states.get(key);
-    if (!s || s.cooldownUntil === 0) return false;
-    if (Date.now() >= s.cooldownUntil) {
-      this.reclaimOne(s); // 到期：重置并重新纳入（惰性回收，无定时器）
-      this.scheduleSave();
-      return false;
+    if (!s) return false;
+    const t = Date.now();
+    let changed = false;
+    // 手动停用到期：只清自身，不动异常计数
+    if (s.blockedUntil > 0 && t >= s.blockedUntil) {
+      s.blockedUntil = 0;
+      changed = true;
     }
+    if (s.cooldownUntil > 0 && t >= s.cooldownUntil) {
+      this.reclaimOne(s); // 到期：重置并重新纳入（惰性回收，无定时器）
+      changed = true;
+    }
+    if (changed) this.scheduleSave();
+    return s.blockedUntil > t || s.cooldownUntil > t;
+  }
+
+  /** 跳过剩余毫秒（0 = 可调度）：自动冷却与手动停用取较大者 */
+  cooldownRemainMs(key: string): number {
+    const s = this.states.get(key);
+    if (!s) return 0;
+    const now = Date.now();
+    const auto = s.cooldownUntil > 0 ? Math.max(0, s.cooldownUntil - now) : 0;
+    const manual = s.blockedUntil > 0 ? Math.max(0, s.blockedUntil - now) : 0;
+    return Math.max(auto, manual);
+  }
+
+  /**
+   * 手动停用一个后端：运营介入用（某源欠费/要下线，不必等它攒够 50 次失败）。
+   * 到期自动解除，不影响自动冷却与异常计数。
+   */
+  block(key: string, durationMs: number): number {
+    const s = this.ensure(key);
+    s.blockedUntil = Date.now() + Math.max(1000, Math.floor(durationMs));
+    this.scheduleSave();
+    return s.blockedUntil;
+  }
+
+  /** 解除手动停用（刻意不动自动冷却：那是另一套证据） */
+  unblock(key: string): boolean {
+    const s = this.states.get(key);
+    if (!s || s.blockedUntil === 0) return false;
+    s.blockedUntil = 0;
+    this.scheduleSave();
     return true;
   }
 
-  /** 冷却剩余毫秒（0 = 不在冷却） */
-  cooldownRemainMs(key: string): number {
+  /** 恢复单个后端：清手动停用 + 自动冷却 + 异常计数（只保留历史统计） */
+  resetKey(key: string): boolean {
     const s = this.states.get(key);
-    if (!s || s.cooldownUntil === 0) return 0;
-    return Math.max(0, s.cooldownUntil - Date.now());
+    if (!s) return false;
+    this.reclaimOne(s);
+    s.blockedUntil = 0;
+    this.scheduleSave();
+    return true;
   }
 
   /**
@@ -283,7 +337,10 @@ export class SequenceScheduler {
   snapshot(): SeqSnapshot[] {
     this.reclaim();
     const out: SeqSnapshot[] = [];
+    const t = Date.now();
     for (const [key, s] of this.states) {
+      const manual = s.blockedUntil > t;
+      const auto = s.cooldownUntil > t;
       out.push({
         key,
         consecutive: s.consecutive,
@@ -291,6 +348,9 @@ export class SequenceScheduler {
         cooling: s.cooldownUntil > Date.now(),
         cooldownRemainMs: this.cooldownRemainMs(key),
         skipped: this.isSkipped(key),
+        blocked: manual,
+        blockedRemainMs: manual ? s.blockedUntil - t : 0,
+        skipReason: manual ? 'manual' : auto ? 'auto' : '',
         enterCount: s.enterCount,
         lastCooldownAt: s.lastCooldownAt ? new Date(s.lastCooldownAt).toISOString() : '',
         lastFailAt: s.lastFailAt ? new Date(s.lastFailAt).toISOString() : '',
@@ -319,6 +379,7 @@ export class SequenceScheduler {
         consecutive: 0,
         groups: 0,
         cooldownUntil: 0,
+        blockedUntil: 0,
         enterCount: 0,
         lastCooldownAt: 0,
         lastReq: '',
@@ -396,6 +457,7 @@ export class SequenceScheduler {
           consecutive: num(v.consecutive),
           groups: num(v.groups),
           cooldownUntil: num(v.cooldownUntil),
+          blockedUntil: num((v as { blockedUntil?: unknown }).blockedUntil),
           enterCount: num(v.enterCount),
           lastCooldownAt: num(v.lastCooldownAt),
           lastReq: '',
@@ -407,10 +469,20 @@ export class SequenceScheduler {
         };
         // 冷却已过期：等同于到期重置，直接丢弃
         if (st.cooldownUntil > 0 && now >= st.cooldownUntil) continue;
+        // 手动停用已过期：只清停用，其余状态照常恢复
+        if (st.blockedUntil > 0 && now >= st.blockedUntil) st.blockedUntil = 0;
         // 陈旧的非冷却计数（> 24h 没失败）也丢弃，避免重启后带着远古计数
         if (st.cooldownUntil === 0 && st.lastFailAt > 0 && now - st.lastFailAt > 24 * 3600_000) continue;
         // 无异常且无冷却：若还有成功/失败统计则保留（观测数据），否则丢弃空状态
-        if (st.cooldownUntil === 0 && st.consecutive === 0 && st.groups === 0 && st.okCount === 0 && st.failCount === 0) continue;
+        if (
+          st.cooldownUntil === 0 &&
+          st.blockedUntil === 0 &&
+          st.consecutive === 0 &&
+          st.groups === 0 &&
+          st.okCount === 0 &&
+          st.failCount === 0
+        )
+          continue;
         this.states.set(key, st);
       }
     } catch {

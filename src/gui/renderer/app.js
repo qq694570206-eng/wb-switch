@@ -3813,7 +3813,6 @@
   // ───────────────────────── 模型组（组合） ─────────────────────────
 
   let comboCache = [];
-  let schedulingCache = null;
   /** datalist 的唯一 id 计数（每行一个，不能复用） */
   let modelListSeq = 0;
 
@@ -3826,7 +3825,6 @@
   // 上一个目标的模型组/调度状态，用户改的却是新目标（最坏情况是误删）。
   registerTargetCache(() => {
     comboCache = [];
-    schedulingCache = null;
     seqCache = null;
     seqShowAll = false;
   });
@@ -3846,6 +3844,8 @@
     try {
       seqCache = await call(api.seqPanel());
       renderSeqPanel();
+      // 组合卡片的成员状态点依赖这份数据，跟着一起刷新
+      if (comboCache.length) renderCombos();
     } catch (err) {
       if (wrap)
         wrap.innerHTML =
@@ -3869,20 +3869,78 @@
           : '网关未运行 · 还没有任何异常记录';
 
     const all = d.backends || [];
-    const hot = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0 || v.enterCount > 0 || v.okCount > 0 || v.failCount > 0);
-    const attention = all.filter((v) => v.skipped || v.consecutive > 0 || v.groups > 0).length;
+    /** 熔断/冷却中的也算「需关注」：只有 seq 计数时，被熔断的模型会显示成正常 */
+    const isCircuitHot = (v) => v.circuit === 'open' || v.circuit === 'cooldown' || v.circuit === 'half-open';
+    const hot = all.filter(
+      (v) =>
+        v.blocked ||
+        v.skipped ||
+        isCircuitHot(v) ||
+        v.consecutive > 0 ||
+        v.groups > 0 ||
+        v.consecutiveFails > 0 ||
+        v.enterCount > 0,
+    );
+    const attention = all.filter(
+      (v) => v.blocked || v.skipped || isCircuitHot(v) || v.consecutive > 0 || v.groups > 0 || v.consecutiveFails > 0,
+    ).length;
     const rows = seqShowAll ? all : hot;
+
+    const fmtPct = (x) => (typeof x === 'number' ? `${Math.round(x * 100)}%` : '—');
+    const fmtMs = (x) => (typeof x === 'number' && x > 0 ? `${Math.round(x)}ms` : '—');
+    const remainSpan = (ms, kind) =>
+      `<span data-remain="${Math.max(0, Math.round(ms))}" data-kind="${kind}">${durText(ms)}</span>`;
 
     const tableRows = rows.length
       ? rows
           .map((v) => {
-            const stateBadge = v.skipped
-              ? `<span class="pill err">跳过 · 剩 ${durText(v.cooldownRemainMs)}</span>`
-              : v.consecutive > 0
-                ? '<span class="pill warn">异常计数中</span>'
-                : v.inRoutes
-                  ? '<span class="pill ok">正常</span>'
-                  : '<span class="pill">路由已删</span>';
+            const circ = v.circuit || 'unknown';
+            /**
+             * 状态优先级：手动停用 > 组级冷却 > 限流冷却 > 熔断 > 半开探测 > 计数中 > 正常。
+             * 两套状态（seq 组级 / health 单后端）都可能让人「用不了」，必须合并成一个结论，
+             * 否则用户要自己对照两列才知道这个模型现在到底能不能用。
+             */
+            let stateBadge;
+            if (v.blocked) {
+              stateBadge = `<span class="pill err">手动停用 · 剩 ${remainSpan(v.blockedRemainMs, 'manual')}</span>`;
+            } else if (v.skipped) {
+              stateBadge = `<span class="pill err">冷却 · 剩 ${remainSpan(v.cooldownRemainMs, 'cooldown')}</span>`;
+            } else if (circ === 'cooldown') {
+              stateBadge = `<span class="pill err">限流冷却 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
+            } else if (circ === 'open') {
+              stateBadge = `<span class="pill warn">熔断 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
+            } else if (circ === 'half-open') {
+              stateBadge = '<span class="pill warn">半开探测</span>';
+            } else if (v.consecutive > 0 || v.consecutiveFails > 0) {
+              stateBadge = '<span class="pill warn">异常计数中</span>';
+            } else if (v.inRoutes) {
+              stateBadge = '<span class="pill ok">正常</span>';
+            } else {
+              stateBadge = '<span class="pill">路由已删</span>';
+            }
+
+            const circuitCell =
+              circ === 'closed' || circ === 'unknown'
+                ? '<span class="dim">—</span>'
+                : `${v.consecutiveFails} <span class="dim">次</span>`;
+
+            const tip = [
+              `成功率 ${fmtPct(v.successRate)}`,
+              `p95 ${fmtMs(v.p95)}`,
+              `在途 ${v.inflight || 0}`,
+              `累计停用 ${v.enterCount || 0} 次`,
+              v.lastOkAt ? `最近成功 ${fmtTime(v.lastOkAt)}` : '',
+              v.lastError ? `最近错误：${v.lastError}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+
+            const busy =
+              v.blocked || v.skipped || circ === 'open' || circ === 'cooldown' || circ === 'half-open';
+            const actions = busy
+              ? `<button class="btn btn-quiet btn-xs" data-act="reset" data-key="${esc(v.key)}" title="清掉这一条的异常计数、冷却与熔断">恢复</button>`
+              : `<button class="btn btn-quiet btn-xs" data-act="block" data-key="${esc(v.key)}" title="手动停用 30 分钟（到期自动恢复，不用等它攒够失败次数）">停 30 分</button>`;
+
             const aliasText = v.aliases.length
               ? esc(v.aliases.slice(0, 2).join('、')) + (v.aliases.length > 2 ? ` 等 ${v.aliases.length} 个` : '')
               : '—';
@@ -3891,23 +3949,33 @@
               <td class="dim seq-alias" title="${esc((v.aliases || []).join('\n'))}">${aliasText}</td>
               <td class="num">${v.consecutive} <span class="dim">/ ${cfg.groupSize}</span></td>
               <td class="num">${v.groups} <span class="dim">/ ${cfg.groupThreshold}</span></td>
-              <td>${stateBadge}</td>
-              <td class="num">${v.okCount || 0}</td>
-              <td class="num">${v.failCount || 0}</td>
-              <td class="dim">${v.lastOkAt ? fmtTime(v.lastOkAt) : '—'}</td>
-              <td class="num">${v.enterCount || 0}</td>
+              <td class="num">${circuitCell}</td>
+              <td title="${esc(tip)}">${stateBadge}</td>
+              <td class="num">${v.okCount || 0} <span class="dim">/ ${v.failCount || 0}</span></td>
               <td class="dim">${v.lastFailAt ? fmtTime(v.lastFailAt) : '—'}</td>
+              <td class="seq-ops">${actions}</td>
             </tr>`;
           })
           .join('')
-      : '<tr><td colspan="10" class="dim seq-empty">还没有任何调度记录 —— 全部后端都在正常顺序调度</td></tr>';
+      : '<tr><td colspan="9" class="dim seq-empty">还没有任何调度记录 —— 全部后端都在正常顺序调度</td></tr>';
+
+    const isPri = (d.scheduling || 'priority') !== 'round-robin';
+    const schedHint = isPri
+      ? '按成员顺序用：前面的连不上才换下一个（默认，最省额度）'
+      : '在可用后端之间轮转：适合多个源都稳定时分散压力（熔断/冷却中的仍排最后）';
 
     wrap.innerHTML = `
       <div class="row-card seq-card">
         <div class="rc-main">
-          <div class="rc-title">调度策略 <span class="pill">${d.routeCount} 条路由 · ${d.backendCount} 个后端</span></div>
+          <div class="rc-head">
+            <div class="rc-title">调度策略 <span class="pill">${d.routeCount} 条路由 · ${d.backendCount} 个后端</span></div>
+            <div class="sched-switch">
+              <button class="btn btn-sm ${isPri ? 'btn-primary' : 'btn-quiet'}" data-sched="priority">按序优先</button>
+              <button class="btn btn-sm ${isPri ? 'btn-quiet' : 'btn-primary'}" data-sched="round-robin">轮转分摊</button>
+            </div>
+          </div>
           <div class="rc-sub">
-            组内严格按配置顺序请求：顺序就是每个成员的备用链（卡片上用「＋备用」加后端、↑ 调优先），改完点「追加到当前」写进路由表。
+            ${schedHint}。顺序就是每个成员的备用链（卡片上用「＋备用」加后端、↑ 调优先），改完点「追加到当前」写进路由表。
             失败先累计「连续异常」，满 <b>${cfg.groupSize}</b> 次记 1 组；组数到 <b>${cfg.groupThreshold}</b> 就停用该后端，冷却结束后自动归位。
             成功调用会清零连续异常，但不清已攒的组。
             遇到 <b>429</b> 限流时，后面还有成员就零延迟切换；走到最后一位才按 Retry-After 等一次再重试（欠费/配额型不重试）。
@@ -3951,13 +4019,16 @@
       <div class="row-card seq-card">
         <div class="rc-main">
           <div class="rc-title">模型状态 <span class="pill ${attention ? 'warn' : ''}">${attention ? `${attention} 个需关注` : '全部正常'}</span></div>
-          <div class="rc-sub">只列有异常或冷却记录的模型，「显示全部」可看完整后端清单</div>
+          <div class="rc-sub">只列有异常、冷却或熔断记录的模型，「显示全部」可看完整后端清单。熔断计数是单后端的瞬时失败累计（满 5 次熔断 30 秒），与左侧的组级异常是两套独立状态。</div>
           <div class="seq-table-wrap">
             <table class="seq-table">
               <thead><tr>
                 <th>模型（源/模型）</th><th>被哪些路由用</th>
                 <th class="num">连续异常</th><th class="num">异常组</th>
-                <th>状态</th><th class="num" title="累计成功请求数（同请求多轮重试只计一次）">成功</th><th class="num" title="累计失败请求数（同请求多轮重试只计一次；冷却中的失败不计）">失败</th><th>最近成功</th><th class="num">累计停用</th><th>最近失败</th>
+                <th class="num" title="单后端瞬时失败计数，连续 5 次进入熔断（30 秒起，探测失败翻倍至 5 分钟）">熔断</th>
+                <th>状态</th>
+                <th class="num" title="成功 / 失败（按请求去重）">成 / 败</th>
+                <th>最近失败</th><th>操作</th>
               </tr></thead>
               <tbody>${tableRows}</tbody>
             </table>
@@ -4017,7 +4088,7 @@
       void guarded(async () => {
         if (
           !window.confirm(
-            '把全部模型的异常计数和冷却状态清零？\n冷却中的模型会立刻回到调度顺序（上游若仍限流，会重新累计）。',
+            '把全部模型的异常计数、冷却与熔断状态清零？\n冷却/熔断中的模型会立刻回到调度顺序（上游若仍限流，会重新累计）。',
           )
         )
           return;
@@ -4030,62 +4101,74 @@
       seqShowAll = e.target.checked;
       renderSeqPanel();
     };
+
+    // 调度模式：即点即生效（写 routes.json 顶层，网关下一个请求就按新策略）
+    wrap.querySelectorAll('[data-sched]').forEach((btn) => {
+      btn.onclick = () =>
+        void guarded(async () => {
+          const mode = btn.dataset.sched;
+          if (mode === (d.scheduling || 'priority')) return;
+          await call(api.schedulingSet(mode));
+          toast('ok', `已切换为${mode === 'priority' ? '按序优先' : '轮转分摊'}`, '下一个请求即生效，不用重启网关');
+          await loadSeqPanel();
+        });
+    });
+
+    // 行内操作：单条恢复 / 手动停用 30 分钟
+    wrap.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.onclick = () =>
+        void guarded(async () => {
+          const key = btn.dataset.key;
+          if (btn.dataset.act === 'reset') {
+            const r = await call(api.seqReset(key));
+            toast('ok', '已恢复', r.message);
+          } else {
+            const r = await call(api.seqBlock(key, 30));
+            toast(r.ok ? 'ok' : 'err', r.ok ? '已停用' : '停用失败', r.message);
+          }
+          await loadSeqPanel();
+        });
+    });
+
+    startSeqTicker();
+  }
+
+  /**
+   * 冷却倒计时：纯前端每秒递减，不请求网关。
+   * 以前要手动刷新才看得到剩余时间变化，而 2.5 小时的冷却几乎没人会去刷新。
+   */
+  let seqTicker = null;
+  function startSeqTicker() {
+    if (seqTicker) return;
+    seqTicker = setInterval(() => {
+      if (document.hidden) return;
+      let expired = false;
+      document.querySelectorAll('[data-remain]').forEach((el) => {
+        const old = Number(el.dataset.remain);
+        if (!Number.isFinite(old)) return;
+        const left = old - 1000;
+        el.dataset.remain = String(Math.max(0, left));
+        if (left <= 0) {
+          if (old > 0) expired = true;
+          el.textContent = '即将恢复';
+        } else {
+          el.textContent = durText(left);
+        }
+      });
+      // 有倒计时走完：重新拉一次状态，让该后端回到正常/重新计时
+      if (expired) void loadSeqPanel();
+    }, 1000);
   }
 
   async function loadCombos() {
     try {
       comboCache = await call(api.comboList());
-      renderCombos();
     } catch (err) {
       reportError(err);
     }
-    void loadScheduling();
-    void loadSeqPanel();
-  }
-
-  /** 调度策略：priority（按序）/ round-robin（轮转）——写在 routes.json，网关热加载 */
-  async function loadScheduling() {
-    try {
-      schedulingCache = await call(api.schedulingGet());
-      renderScheduling();
-    } catch (err) {
-      const wrap = $('#schedulingPanel');
-      if (wrap) wrap.innerHTML = '';
-      reportError(err);
-    }
-  }
-
-  function renderScheduling() {
-    const wrap = $('#schedulingPanel');
-    if (!wrap || !schedulingCache) return;
-    const cur = schedulingCache.scheduling;
-    const isPri = cur !== 'round-robin';
-    wrap.innerHTML = `
-      <div class="row-card sched-card">
-        <div class="rc-main">
-          <div class="rc-title">调度策略</div>
-          <div class="rc-sub">${
-            isPri
-              ? '按成员顺序用：前面的连不上才换下一个（默认，最省额度）'
-              : '在可用后端之间轮转：适合多个源都稳定时分散压力'
-          }</div>
-        </div>
-        <div class="mc-actions">
-          <button class="btn btn-sm ${isPri ? 'btn-primary' : 'btn-quiet'}" data-sched="priority">按序优先</button>
-          <button class="btn btn-sm ${isPri ? 'btn-quiet' : 'btn-primary'}" data-sched="round-robin">轮转分摊</button>
-        </div>
-      </div>`;
-    wrap.querySelectorAll('[data-sched]').forEach((btn) => {
-      btn.onclick = () =>
-        void guarded(async () => {
-          const mode = btn.dataset.sched;
-          if (mode === schedulingCache.scheduling) return;
-          await call(api.schedulingSet(mode));
-          toast('ok', `调度策略已切换为${mode === 'priority' ? '按序优先' : '轮转分摊'}`, '网关热加载后立即生效');
-          await loadScheduling();
-          void loadSeqPanel();
-        });
-    });
+    // 先拿调度状态：组合卡片的成员链要按状态点标出「谁在冷却」
+    await loadSeqPanel();
+    renderCombos();
   }
 
   /** 试跑：经网关发一次最小请求，结果内联在卡片里（不需要先追加进 models.json） */
@@ -4113,6 +4196,13 @@
       box.className = 'combo-test-result is-err';
       box.textContent = `✗ 试跑失败：${err?.message || String(err)}`;
     }
+  }
+
+  /** 组合成员在调度状态表里的对应行（没有记录返回 null） */
+  function findSeqState(profile, model) {
+    const list = seqCache?.backends;
+    if (!list) return null;
+    return list.find((v) => v.profile === profile && v.model === model) || null;
   }
 
   function renderCombos() {
@@ -4149,7 +4239,15 @@
                 const protoTag = s.protocols?.length
                   ? `<span class="chain-proto" title="该后端钉死了协议：${esc(s.protocols.join(' / '))}（不跟随源设置）">${esc(s.protocols.join('/'))}</span>`
                   : '';
-                return `<span class="chain-hop${si === 0 ? ' is-primary' : ''}">${si > 0 ? '<span class="chain-arrow">→</span>' : ''}<span class="chain-name" title="${esc(s.profile)}/${esc(s.model)}">${esc(s.profile)}/${esc(s.model)}</span>${protoTag}${tools}</span>`;
+                // 当下状态点：看组合时要能判断「这条链现在第几个还能用」
+                const st = findSeqState(s.profile, s.model);
+                const dot =
+                  st && (st.blocked || st.skipped)
+                    ? `<span class="chain-dot is-err" title="${st.blocked ? '手动停用中' : '异常冷却中'}，调度会跳过它"></span>`
+                    : st && (st.circuit === 'open' || st.circuit === 'cooldown')
+                      ? `<span class="chain-dot is-warn" title="单后端熔断/限流冷却中"></span>`
+                      : '';
+                return `<span class="chain-hop${si === 0 ? ' is-primary' : ''}">${si > 0 ? '<span class="chain-arrow">→</span>' : ''}<span class="chain-name" title="${esc(s.profile)}/${esc(s.model)}">${esc(s.profile)}/${esc(s.model)}</span>${dot}${protoTag}${tools}</span>`;
               })
               .join('');
             return `

@@ -432,6 +432,28 @@ function modeClass(m) {
   ok('试跑失败展示每个后端的协议', /r\.blocks/.test(src) && /只支持 \$\{/.test(src), '只说「失败」等于没说');
 }
 
+// ── 调度面板：一张卡、状态完整、可单条操作 ──
+{
+  const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
+  // 两个卡片都叫「调度策略」曾让用户以为有两套独立配置（截图反馈过）
+  const titleCount = (src.match(/rc-title">调度策略/g) || []).length;
+  ok('调度策略标题只出现一次（模式与参数已合并）', titleCount === 1, `出现 ${titleCount} 次`);
+  ok('模式切换渲染在调度卡标题行', /class="sched-switch"/.test(src) && /data-sched="priority"/.test(src));
+  ok(
+    '模型状态表接入 health 熔断',
+    /v\.circuit/.test(src) && /v\.consecutiveFails/.test(src) && /熔断 · 剩/.test(src),
+    '只显示 seq 计数会把熔断中的模型标成「正常」',
+  );
+  ok(
+    '两套状态合并成一个结论',
+    /手动停用 · 剩/.test(src) && /限流冷却 · 剩/.test(src) && /半开探测/.test(src),
+  );
+  ok('行内支持单条恢复/停用', /data-act="reset"/.test(src) && /data-act="block"/.test(src) && /seqBlock/.test(src));
+  ok('冷却倒计时前端每秒递减', /function startSeqTicker/.test(src) && /data-remain/.test(src));
+  ok('组合成员链显示当下状态点', /chain-dot/.test(src) && /\.chain-dot\.is-err/.test(css));
+  ok('「全部恢复」明确包含熔断', /熔断状态清零/.test(src));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

@@ -78,6 +78,7 @@ import {
   removeComboMemberGui,
   removeImageRoute,
   resetSequenceState,
+  blockSequenceBackend,
   restartGateway,
   saveSequenceConfig,
   startGateway,
@@ -624,7 +625,10 @@ function registerIpc(): void {
   ipcMain.handle('wb:seqSave', (_e, patch: unknown) =>
     handle(() => saveSequenceConfig((patch ?? {}) as Partial<SeqConfig>)),
   );
-  ipcMain.handle('wb:seqReset', () => handleAsync(() => resetSequenceState()));
+  ipcMain.handle('wb:seqReset', (_e, key?: string) => handleAsync(() => resetSequenceState(key || undefined)));
+  ipcMain.handle('wb:seqBlock', (_e, key: string, minutes: number) =>
+    handleAsync(() => blockSequenceBackend(key, Number(minutes) || 0)),
+  );
 
   // ── 图片模型 ──
   ipcMain.handle('wb:imageOverview', () => handleAsync(() => getImageOverview()));

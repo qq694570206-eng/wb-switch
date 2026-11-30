@@ -248,6 +248,25 @@ export class BackendHealthTable {
     }
   }
 
+  // ─────────────────────────── 手动解除 ───────────────────────────
+
+  /**
+   * 清空全部熔断/冷却（界面「全部恢复」）。
+   *
+   * 只清 circuits，**不动 stats**：成功/失败计数与 p95 是历史观测，
+   * 一起清掉会让「成功率」瞬间变好看，掩盖真实的源质量。
+   */
+  reset(): number {
+    const n = this.circuits.size;
+    this.circuits.clear();
+    return n;
+  }
+
+  /** 恢复单个后端的熔断/冷却（统计同样保留）；返回是否原本就有异常记录 */
+  resetKey(key: string): boolean {
+    return this.circuits.delete(key);
+  }
+
   // ─────────────────────────── 快照 ───────────────────────────
 
   snapshot(): BackendSnapshot[] {

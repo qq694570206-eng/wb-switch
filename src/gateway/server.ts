@@ -97,6 +97,28 @@ const RATE_RETRY_RESERVE_MS = 1_500;
 const DEFAULT_MAX_INFLIGHT = 6;
 const QUEUE_TIMEOUT_MS = 30_000;
 
+/**
+ * 429 等待窗口（key = profile/model）。
+ *
+ * 没有它，N 个并发请求同时撞 429 会各自等到 Retry-After 结束、在同一秒一起重发，
+ * 把刚恢复的窗口再次打满（典型惊群）。这里让「第一个决定等待的请求」占住窗口：
+ * 窗口内的其它请求不再排队，直接按失败处理（切下一个成员或返回 429）。
+ */
+const rateWindows = new Map<string, number>();
+
+function rateWindowBusy(key: string): boolean {
+  return (rateWindows.get(key) ?? 0) > Date.now();
+}
+
+function markRateWindow(key: string, waitMs: number): void {
+  if (rateWindows.size > 512) {
+    const t = Date.now();
+    for (const [k, until] of rateWindows) if (until <= t) rateWindows.delete(k);
+  }
+  // +1s 缓冲：覆盖醒来后重发的那一小段时间，避免窗口刚开就被下一批填满
+  rateWindows.set(key, Date.now() + waitMs + 1_000);
+}
+
 /** 失败分类结果 */
 type FailureClass =
   | { kind: 'transient'; status: number; detail: string }
@@ -875,6 +897,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               deadline,
               // 上游没给 Retry-After 时的兜底等待：1s → 2s → 4s，±20% 抖动防惊群
               prepWaitMs: Math.round(RATE_BACKOFF_BASE_MS * 2 ** rateWaits * (1 + (Math.random() * 2 - 1) * 0.2)),
+              key: bKey,
             };
             const result = await forwardOnce(req, usedBody, backend, res, isLast, rid, route.alias, started, attempt, writeLog, {
               imagesMode,
@@ -1067,7 +1090,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
        * 全局预算还剩多少，都只有主循环知道；forwardOnce 只负责在闸门允许时
        * 把等待毫秒数交回去（`waitMs`），真正 sleep 由主循环做。
        */
-      rateGate?: { allow: boolean; maxWaitMs: number; deadline: number; prepWaitMs: number },
+      rateGate?: { allow: boolean; maxWaitMs: number; deadline: number; prepWaitMs: number; key: string },
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -1198,11 +1221,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                  * quota 型 429（余额不足 / Retry-After > 60s）在 classifyFailure
                  * 里已经归为 'quota'，进不到这里 —— 欠费等待是纯浪费。
                  */
-                if (fc && fc.kind === 'rate' && rateGate?.allow) {
+                if (fc && fc.kind === 'rate' && rateGate?.allow && !rateWindowBusy(rateGate.key)) {
                   const want = fc.retryAfterMs !== undefined && fc.retryAfterMs > 0
                     ? fc.retryAfterMs
                     : rateGate.prepWaitMs;
                   if (want <= rateGate.maxWaitMs && Date.now() + want + RATE_RETRY_RESERVE_MS <= rateGate.deadline) {
+                    // 占住窗口：并发请求看到它就直接按失败处理，不再排队一起醒来
+                    markRateWindow(rateGate.key, want);
                     writeLog({
                       ts: now(), rid, alias, backend: backendLabel, status,
                       ms: Date.now() - started, bytes: 0, attempt,
@@ -1685,22 +1710,36 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       // v3 顺序调度：严格按组内配置顺序；冷却中/限流的模型剔除，避免反复打不可用源
       const seqOrdered = seq.order(usable, b => backendStateKey(b));
       if (seqOrdered.length === 0) return []; // 全部冷却：调用方快速失败
-      if (scheduling === 'round-robin') {
-        const cur = cursors.get(route.alias) ?? 0;
-        cursors.set(route.alias, cur + 1);
-        const start = cur % seqOrdered.length;
-        return [...seqOrdered.slice(start), ...seqOrdered.slice(0, start)];
-      }
-      // priority：健康优先；熔断中的后端仅在「无健康后端可用」时兜底
+      // 先按熔断状态分层，两种调度模式共用这一层：
+      //   - healthy：可正常调度（closed，或 half-open 还有探测名额）
+      //   - degraded：熔断/冷却中，不打头阵，但保留为队尾兜底
+      //
+      // 以前 round-robin 分支完全跳过这一步，熔断 open 的后端照样被轮到，
+      // 等于「轮转模式没有熔断保护」；priority 分支则把 degraded 整批剔除，
+      // 3 个成员里 1 个熔断时，前两个都挂了也不会补第 3 个，直接 failFinal。
       const healthy: ResolvedBackend[] = [];
-      const cooling: ResolvedBackend[] = [];
+      const degraded: ResolvedBackend[] = [];
       for (const b of seqOrdered) {
         const key = backendStateKey(b);
         ht.tryEnterHalfOpen(key);
         if (ht.isAvailable(key)) healthy.push(b);
-        else cooling.push(b);
+        else degraded.push(b);
       }
-      return healthy.length > 0 ? healthy : cooling;
+
+      let lead: ResolvedBackend[];
+      if (scheduling === 'round-robin') {
+        const cur = cursors.get(route.alias) ?? 0;
+        cursors.set(route.alias, cur + 1);
+        const start = healthy.length ? cur % healthy.length : 0;
+        lead = healthy.length ? [...healthy.slice(start), ...healthy.slice(0, start)] : [];
+      } else {
+        // priority：成员配置顺序即优先级，不再重排
+        lead = healthy;
+      }
+
+      // degraded 永远排在健康后端之后：前面全失败时才轮到它们试一次。
+      // 冷却中的源虽然大概率还是失败，但「试一次」比直接对客户端报错有用。
+      return [...lead, ...degraded];
     }
 
     async function acquireInflight(ht: BackendHealthTable, key: string, deadline: number): Promise<boolean> {

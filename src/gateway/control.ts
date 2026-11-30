@@ -33,6 +33,12 @@ export interface ControlDeps {
   seq: SequenceScheduler;
 }
 
+/** 只取 query 部分（控制端点的 URL 不含 host，不能直接 new URL） */
+function queryOf(url: string): URLSearchParams {
+  const i = url.indexOf('?');
+  return new URLSearchParams(i < 0 ? '' : url.slice(i + 1));
+}
+
 /**
  * 尝试把请求当作控制端点处理。
  *
@@ -71,14 +77,51 @@ export function tryHandleControl(
     return { handled: true };
   }
 
-  // ── 手动解禁：清空异常计数与冷却 ──
-  if (req.method === 'POST' && url === '/wb-gateway/sequence/reset') {
-    const before = seq.snapshot().length;
-    seq.reset();
+  // ── 手动解禁：清空异常计数与冷却（?key=profile/model 只恢复这一条）──
+  if (
+    req.method === 'POST' &&
+    (url === '/wb-gateway/sequence/reset' || url.startsWith('/wb-gateway/sequence/reset?'))
+  ) {
+    const key = queryOf(url).get('key') || '';
+    let seqCleared = 0;
+    let healthCleared = 0;
+    if (key) {
+      if (seq.resetKey(key)) seqCleared = 1;
+      if (health.resetKey(key)) healthCleared = 1;
+    } else {
+      seqCleared = seq.snapshot().length;
+      seq.reset();
+      healthCleared = health.reset();
+    }
     // 排空 body，避免 keep-alive 连接上残留字节影响下一个请求
     req.resume();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, cleared: before, ts: now() }));
+    res.end(JSON.stringify({ ok: true, key: key || null, cleared: seqCleared, healthCleared, ts: now() }));
+    return { handled: true };
+  }
+
+  // ── 手动停用 / 解除停用单条后端（运营介入：源欠费、要下线）──
+  // 用 query 而不是 body：控制端点保持同步处理，不需要解析 JSON 流。
+  if (req.method === 'POST' && url.startsWith('/wb-gateway/sequence/block')) {
+    const q = queryOf(url);
+    const key = q.get('key') || '';
+    req.resume();
+    if (!key) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'missing key' }));
+      return { handled: true };
+    }
+    if (q.get('off') === '1') {
+      const changed = seq.unblock(key);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, key, blocked: false, changed, ts: now() }));
+      return { handled: true };
+    }
+    const minutes = Number(q.get('minutes'));
+    const span = Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 24 * 60) : 30;
+    const until = seq.block(key, span * 60_000);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, key, blocked: true, until, minutes: span, ts: now() }));
     return { handled: true };
   }
 

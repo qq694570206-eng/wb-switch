@@ -83,7 +83,8 @@ const api = {
   // 顺序调度（模型组页的调度策略面板）
   seqPanel: () => ipcRenderer.invoke('wb:seqPanel'),
   seqSave: (patch: unknown) => ipcRenderer.invoke('wb:seqSave', patch),
-  seqReset: () => ipcRenderer.invoke('wb:seqReset'),
+  seqReset: (key?: string) => ipcRenderer.invoke('wb:seqReset', key),
+  seqBlock: (key: string, minutes: number) => ipcRenderer.invoke('wb:seqBlock', key, minutes),
   // 图片模型
   imageOverview: () => ipcRenderer.invoke('wb:imageOverview'),
   imageMark: (profile: string, model: string, on: boolean) =>

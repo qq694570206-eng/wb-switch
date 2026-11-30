@@ -1532,6 +1532,7 @@ export {
   getSequencePanel,
   saveSequenceConfig,
   resetSequenceState,
+  blockSequenceBackend,
   startGateway,
   restartGateway,
   getImageOverview,
