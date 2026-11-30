@@ -2269,15 +2269,29 @@ body.is-busy .btn:not(.icon-btn) {
 .mr-proto-panel .dim {
   font-size: 11.5px;
 }
+/* 面板底色是 line-soft，chip 必须自带底色与描边，否则五个 chip 看起来一模一样 */
+.mr-proto-panel .proto-chip {
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+.mr-proto-panel .proto-chip.is-on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
 /* 后端链上的协议钉标 */
 .chain-proto {
   font-size: 10px;
   line-height: 1;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border-radius: 999px;
-  background: var(--accent-soft, rgba(90, 120, 250, 0.14));
-  color: var(--accent-ink, var(--ink));
-  border: 1px solid var(--line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  font-family: var(--mono);
+  font-weight: 600;
 }
 
 /* ───────────── 批量加成员（选源 → 勾模型 → 一次建多行） ───────────── */
@@ -2658,14 +2672,16 @@ body.is-busy .btn:not(.icon-btn) {
   flex-shrink: 0;
 }
 /* 弹窗里的 chip 是按钮：必须看起来可点（源卡片上的同名 class 只是展示） */
-.mp-chips .proto-chip {
+.mp-chips .proto-chip,
+.mr-proto-panel .proto-chip {
   border: 1px solid transparent;
   cursor: pointer;
   font-size: 11px;
   padding: 2px 8px;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
-.mp-chips .proto-chip:hover {
+.mp-chips .proto-chip:hover,
+.mr-proto-panel .proto-chip:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
