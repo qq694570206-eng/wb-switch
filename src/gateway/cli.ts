@@ -432,10 +432,11 @@ function cmdLogs(args: Args, root: string): number {
   for (const line of tail) {
     try {
       const e = JSON.parse(line) as {
-        ts: string; alias: string; backend: string; status: number; ms: number; bytes: number; failed?: string;
+        ts: string; alias: string; backend: string; status: number; ms: number; bytes: number; failed?: string; via?: string;
       };
       const time = e.ts.slice(11, 19);
-      const stat = e.failed ? c.red(`FAIL(${e.failed})`) : c.green(String(e.status));
+      const via = e.via ? c.gray(` · via ${e.via}`) : '';
+      const stat = e.failed ? c.red(`FAIL(${e.failed})`) : c.green(String(e.status)) + via;
       const size = e.bytes > 1024 ? `${(e.bytes / 1024).toFixed(1)}KB` : `${e.bytes}B`;
       process.stdout.write(`${c.gray(time)} ${c.cyan(e.alias)} → ${e.backend} ${stat} ${c.gray(`${e.ms}ms ${size}`)}\n`);
     } catch {

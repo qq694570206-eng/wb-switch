@@ -54,7 +54,15 @@ interface LogLine {
   bytes: number;
   attempt?: number;
   outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown';
+  /** 失败原因（**仅失败时写**；成功但经过协议转换请用 via） */
   failed?: string;
+  /**
+   * 本次请求经过的协议转换链（如 chat→responses）。
+   *
+   * 为什么不能塞进 failed：日志渲染把 failed 非空一律显示成红色 FAIL()，
+   * 转换成功也会被读成失败 —— 用户看到「协议转换生效了」却以为出错。
+   */
+  via?: string;
 }
 
 const LOG_NAME = 'gateway.log';
@@ -1262,7 +1270,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 writeLog({
                   ts: now(), rid, alias, backend: backendLabel, status,
                   ms: Date.now() - started, bytes: Buffer.byteLength(raw),
-                  outcome: 'ok', failed: 'responses-converted',
+                  outcome: 'ok', via: 'responses',
                 });
                 finish({ outcome: 'ok' });
               });
@@ -1359,7 +1367,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 writeLog({
                   ts: now(), rid, alias, backend: backendLabel, status,
                   ms: Date.now() - started, bytes: Buffer.byteLength(raw), outcome: 'ok',
-                  failed: `${clientEnvelope.hops.join('→')}-converted`,
+                  via: clientEnvelope.hops.join('→'),
                 });
                 finish({ outcome: 'ok' });
               });
