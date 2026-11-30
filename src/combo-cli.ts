@@ -12,9 +12,10 @@
  *   append <源名...>    追加普通源（--on-conflict error|skip|suffix）
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { c, fail, heading, ok, warn } from './ui.js';
-import type { ComboMember } from './types.js';
+import type { ComboMember, ComboStrategy, SmartRule } from './types.js';
 import {
   addComboMember,
   assertMembersResolvable,
@@ -23,6 +24,7 @@ import {
   listComboNames,
   loadCombo,
   removeComboMember,
+  setComboStrategy,
 } from './combo.js';
 import { listProfileNames, deleteProfile, profileExists } from './profiles.js';
 import { mergeComboIntoRoutes, removeAliasesFromRoutes } from './gateway/routes.js';
@@ -88,9 +90,12 @@ export function cmdCombo(args: Args): number | Promise<number> {
     case 'remove':
     case 'rm':
       return cmdRemove(args, root);
+    case 'strategy':
+    case 'policy':
+      return cmdStrategy(args, root);
     default:
       fail(`未知 combo 子命令：${sub ?? '(空)'}`);
-      process.stderr.write('可用：create add rm-member list show lint remove\n');
+      process.stderr.write('可用：create add rm-member list show lint remove strategy\n');
       return 2;
   }
 }
@@ -352,6 +357,121 @@ function cmdRemove(args: Args, root: string): number {
 }
 
 // ─────────────────────────── append（追加源） ───────────────────────────
+
+/**
+ * combo strategy <名>：查看 / 设置组合策略。
+ *
+ * 无参数 = 打印当前策略（JSON，便于脚本读取）。
+ * --clear = 回到「按成员顺序」（字段整个消失，零行为变更）。
+ *
+ * 规则用 --rules 传 JSON 数组或 JSON 文件路径：一条规则的可读表达
+ * （意图 + 关键词 + 目标 + 类型 + 优先级）在命令行里用 flag 拼会很别扭，
+ * JSON 反而是最不容易出错的形式。
+ */
+function cmdStrategy(args: Args, root: string): number {
+  const name = args.positional[2];
+  if (!name) {
+    fail(
+      '用法：combo strategy <组合名> [--mode sequential|smart] [--classifier <路由别名>] ' +
+        '[--default <目标>] [--on-error default|first|fail] [--timeout <ms>] [--rules <JSON或文件>] [--clear]',
+    );
+    return 2;
+  }
+
+  let combo;
+  try {
+    combo = loadCombo(root, name);
+  } catch (err) {
+    fail((err as Error).message);
+    return 2;
+  }
+
+  const changing =
+    has(args, 'clear') ||
+    str(args, 'mode') !== undefined ||
+    str(args, 'classifier') !== undefined ||
+    str(args, 'default') !== undefined ||
+    str(args, 'on-error') !== undefined ||
+    str(args, 'timeout') !== undefined ||
+    str(args, 'rules') !== undefined;
+
+  if (!changing) {
+    jsonOut(combo.strategy ?? { mode: 'sequential' });
+    return 0;
+  }
+
+  if (has(args, 'clear')) {
+    setComboStrategy(root, name, null);
+    ok(`已清除「${name}」的组合策略，回到按成员顺序调度。`);
+    return 0;
+  }
+
+  // ── 规则表：内联 JSON 或文件 ──
+  let rules: SmartRule[] | undefined;
+  const rulesArg = str(args, 'rules');
+  if (rulesArg !== undefined) {
+    let raw = rulesArg;
+    if (!raw.trim().startsWith('[')) {
+      try {
+        raw = fs.readFileSync(raw, 'utf8');
+      } catch {
+        fail(`读不到规则文件：${rulesArg}`);
+        return 2;
+      }
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      fail(`规则不是合法 JSON：${(err as Error).message}`);
+      return 2;
+    }
+    if (!Array.isArray(parsed)) {
+      fail('--rules 必须是规则数组，如 [{"intent":"image","target":"nano-banana","kind":"image"}]');
+      return 2;
+    }
+    rules = parsed as SmartRule[];
+  }
+
+  const base = combo.strategy;
+  const prevSmart = base?.smart;
+  const modeArg = str(args, 'mode');
+  const mode: ComboStrategy['mode'] =
+    modeArg === 'smart' ? 'smart' : modeArg === 'sequential' ? 'sequential' : (base?.mode ?? 'sequential');
+
+  const timeoutArg = Number(str(args, 'timeout'));
+  const onErrorArg = str(args, 'on-error');
+  const next: ComboStrategy = {
+    mode,
+    smart: {
+      classifier: str(args, 'classifier') ?? prevSmart?.classifier ?? '',
+      timeoutMs: Number.isFinite(timeoutArg) && timeoutArg > 0 ? timeoutArg : (prevSmart?.timeoutMs ?? 2000),
+      onError:
+        onErrorArg === 'first' || onErrorArg === 'fail' || onErrorArg === 'default'
+          ? onErrorArg
+          : (prevSmart?.onError ?? 'default'),
+      defaultTarget: str(args, 'default') ?? prevSmart?.defaultTarget ?? combo.combo[0]?.alias ?? '',
+      rules: rules ?? prevSmart?.rules ?? [],
+    },
+    ...(base?.policy ? { policy: base.policy } : {}),
+  };
+
+  setComboStrategy(root, name, next);
+
+  const issues = lintCombo(root, name).find(p => p.alias === '(策略)');
+  if (issues) {
+    // 只有「错误」才算配置失败：警告（如某条规则没有显式条件）是提示，
+    // 不该让脚本因为一句提示就拿到非零退出码
+    const errors = issues.problems.filter(p => p.startsWith('错误：'));
+    for (const p of issues.problems) warn(p);
+    if (errors.length) {
+      warn(`策略已写入，但有 ${errors.length} 个错误需要修：修好前这些规则不会生效。`);
+      return 1;
+    }
+  }
+  ok(`「${name}」策略已保存：${mode === 'smart' ? `智能分流（分类模型 ${next.smart!.classifier}，${next.smart!.rules.length} 条规则）` : '按成员顺序'}`);
+  return 0;
+}
 
 export function cmdAppend(args: Args): number {
   const names = args.positional.slice(1);

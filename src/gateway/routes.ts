@@ -31,7 +31,9 @@ import { dataDir, gatewayDataDir, getActiveTargetId, targetsDataRoot } from '../
 import { loadProfile, loadProfileInTarget, listProfileNames, findProfileEverywhere } from '../profiles.js';
 import { findSource, effectiveProtocols } from '../sources/store.js';
 import { modelProtocolsOf } from '../sources/model-protocols.js';
+import { normalizeStrategy } from '../combo-strategy.js';
 import type { WireProtocol } from '../sources/types.js';
+import type { ComboMemberBackend } from '../types.js';
 import { maskKey, hostOf } from '../config.js';
 import { gatewayEntry } from './link.js';
 import { evidenceProtocolsOf } from '../targets/routing.js';
@@ -85,6 +87,21 @@ export interface RouteBackend {
   protocols?: WireProtocol[];
 }
 
+/**
+ * 路由里的一个「成员」（组合的展开形态）。
+ *
+ * 与顶层 backends 的关系：backends 是全体成员链的扁平化（顺序调度用），
+ * members 保留了**成员边界**（智能路由要按成员整条链切换，而不是只挑一个后端）。
+ */
+export interface RouteMember {
+  /** 成员别名（组内唯一） */
+  alias: string;
+  /** 该成员的端点类型；缺省 chat */
+  kind?: 'chat' | 'image';
+  /** 该成员的完整备用链 */
+  backends: RouteBackend[];
+}
+
 export interface RouteEntry {
   /** WorkBuddy 里看到的模型名（全局唯一） */
   alias: string;
@@ -97,6 +114,18 @@ export interface RouteEntry {
   kind?: 'chat' | 'image';
   /** 有序后端列表，按顺序尝试 */
   backends: RouteBackend[];
+  /**
+   * 成员边界（仅组合路由）。智能模式按成员整条链切换时用；
+   * 普通路由没有这个字段，行为不变。
+   */
+  members?: RouteMember[];
+  /**
+   * 组合策略（仅组合路由，v2.7）。
+   *
+   * 网关**只读这里**，不去读 profile：路由表是唯一事实来源，
+   * 避免「profile 改了但路由没同步」导致执行与配置不一致。
+   */
+  strategy?: import('../types.js').ComboStrategy;
 }
 
 export interface RoutesFile {
@@ -180,7 +209,27 @@ export function readRoutes(root: string): RoutesFile {
     if (!alias || seen.has(alias)) continue; // 重复 / 空 alias 直接忽略
     const backends = Array.isArray(obj.backends) ? obj.backends : [];
     const kind = obj.kind === 'image' ? 'image' : 'chat';
-    entries.push({ alias, kind, backends: backends.filter(b => b && typeof b === 'object') as RouteBackend[] });
+    // 成员边界：只保留结构完整的条目；缺字段就当作没有（退回扁平顺序调度）
+    const members: RouteMember[] = Array.isArray(obj.members)
+      ? (obj.members as unknown[])
+          .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
+          .map(m => ({
+            alias: typeof m.alias === 'string' ? m.alias.trim() : '',
+            ...(m.kind === 'image' ? { kind: 'image' as const } : {}),
+            backends: (Array.isArray(m.backends) ? m.backends : []).filter(
+              b => !!b && typeof b === 'object',
+            ) as RouteBackend[],
+          }))
+          .filter(m => m.alias && m.backends.length > 0)
+      : [];
+    const strategy = normalizeStrategy(obj.strategy);
+    entries.push({
+      alias,
+      kind,
+      backends: backends.filter(b => b && typeof b === 'object') as RouteBackend[],
+      ...(members.length ? { members } : {}),
+      ...(strategy ? { strategy } : {}),
+    });
     seen.add(alias);
   }
   // v3 调度参数（原样透传；校验交给 SequenceScheduler 归一化）
@@ -253,18 +302,32 @@ export function mergeComboIntoRoutes(root: string, comboPath: import('../types.j
   file.routes = file.routes.filter(r => !legacy.has(r.alias) && r.alias !== comboPath.name);
   // 带上当前 target：成员引用的源在哪个 target 的目录下，网关才能精确解析
   const targetId = getActiveTargetId();
-  const backends = members.flatMap(m =>
-    (m.sources ?? []).map(s => ({
-      target: targetId,
-      profile: s.profile,
-      model: s.model,
-      // 成员级协议强覆盖：只透传「有声明」的，缺省保持字段不出现，
-      // 让网关回落到源/模型/证据推断（旧组合零改动）
-      ...(Array.isArray(s.protocols) && s.protocols.length ? { protocols: [...s.protocols] } : {}),
-    })),
-  );
+  const toBackend = (s: ComboMemberBackend): RouteBackend => ({
+    target: targetId,
+    profile: s.profile,
+    model: s.model,
+    // 成员级协议强覆盖：只透传「有声明」的，缺省保持字段不出现，
+    // 让网关回落到源/模型/证据推断（旧组合零改动）
+    ...(Array.isArray(s.protocols) && s.protocols.length ? { protocols: [...s.protocols] } : {}),
+  });
+  /**
+   * 同时写两份视图：
+   *   - members：保留成员边界，智能模式按「成员整条链」切换
+   *   - backends：扁平化，顺序调度与旧逻辑完全一致
+   * 两份都由同一组 source 生成，不会漂移。
+   */
+  const memberRoutes: RouteMember[] = members
+    .map(m => ({ alias: m.alias, backends: (m.sources ?? []).map(toBackend) }))
+    .filter(m => m.backends.length > 0);
+  const backends = memberRoutes.flatMap(m => m.backends);
+  const strategy = normalizeStrategy(comboPath.strategy);
   if (backends.length > 0) {
-    file.routes.push({ alias: comboPath.name, backends });
+    file.routes.push({
+      alias: comboPath.name,
+      backends,
+      ...(memberRoutes.length ? { members: memberRoutes } : {}),
+      ...(strategy ? { strategy } : {}),
+    });
   }
   file.routes.sort((a, b) => a.alias.localeCompare(b.alias, 'zh-CN'));
   writeRoutes(root, file);

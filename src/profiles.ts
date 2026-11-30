@@ -28,6 +28,7 @@ import {
   writeFileAtomic,
 } from './fsutil.js';
 import { backupsDir, profilesDir, safeFileName, targetsDataRoot } from './paths.js';
+import { normalizeStrategy } from './combo-strategy.js';
 import { canonical, modelsEqual, summarize, validateModels } from './config.js';
 
 /** 源名称合法性校验 */
@@ -164,6 +165,9 @@ function readProfileFile(file: string, name: string): Profile {
   const models = validateModels(data.models, `源「${name}」`);
   const type =
     data.type === 'combo' || data.type === 'gateway' || data.type === 'normal' ? data.type : undefined;
+  // 策略必须过同一套归一化：手改的 routes.json / 旧版本文件里的脏字段
+  // 不能让网关拿到半截配置（写盘成功但读回为空也是这个白名单的经典坑）
+  const strategy = normalizeStrategy((data as { strategy?: unknown }).strategy);
   return {
     name: typeof data.name === 'string' && data.name ? data.name : name,
     description: typeof data.description === 'string' ? data.description : undefined,
@@ -171,6 +175,7 @@ function readProfileFile(file: string, name: string): Profile {
     origin: data.origin,
     models,
     ...(Array.isArray(data.combo) ? { combo: data.combo } : {}),
+    ...(strategy ? { strategy } : {}),
   };
 }
 

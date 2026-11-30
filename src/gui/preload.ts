@@ -61,6 +61,9 @@ const api = {
     ipcRenderer.invoke('wb:ccsImport', appTypes, overwrite, onlyNames),
   // 组合（模型组）
   comboList: () => ipcRenderer.invoke('wb:comboList'),
+  comboStrategySet: (name: string, strategy: unknown) =>
+    ipcRenderer.invoke('wb:comboStrategySet', name, strategy),
+  routeAliases: () => ipcRenderer.invoke('wb:routeAliases'),
   comboCreate: (name: string, members: unknown[], description?: string) =>
     ipcRenderer.invoke('wb:comboCreate', name, members, description),
   comboAddMember: (comboName: string, member: unknown) =>

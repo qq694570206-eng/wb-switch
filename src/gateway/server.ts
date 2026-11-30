@@ -39,6 +39,7 @@ import { deriveProtocolUrl } from './endpoint.js';
 import { tryHandleControl } from './control.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
 import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
+import { decideSmartRoute, extractFacts, type ClassifierInvoker } from './smart.js';
 
 export interface GatewayOptions {
   root: string;
@@ -66,6 +67,13 @@ interface LogLine {
    * 转换成功也会被读成失败 —— 用户看到「协议转换生效了」却以为出错。
    */
   via?: string;
+  /**
+   * 智能路由决策摘要（如 `smart:explicit/image→nano-banana`）。
+   *
+   * 单独字段而不是塞进 via：via 是协议转换链，二者会同时出现
+   * （智能选了图片模型 + 该模型协议不同），混在一起就没法分别展示。
+   */
+  smart?: string;
 }
 
 const LOG_NAME = 'gateway.log';
@@ -382,6 +390,72 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const started = Date.now();
       const url = req.url ?? '/';
       const { routeMap, cfg } = loadRouteMap();
+      /**
+       * 智能路由递归深度：分类请求由网关**发给自己**，带 `x-wb-smart-depth: 1`。
+       *
+       * 只允许深度 0（真正的外部请求）做智能决策。否则「分类模型本身也是个
+       * 智能组合」时会无限自调用 —— 一个请求打爆整个进程。
+       */
+      const smartDepth = Number(req.headers['x-wb-smart-depth']) || 0;
+
+      /**
+       * 调前置分类模型：把请求发回本网关。
+       *
+       * 为什么不直接构造上游请求：分类同样需要协议协商、429 重试、熔断、
+       * 并发槽这些能力，重写一套必然与主链路逐渐分叉。发回自己等于
+       * 把分类请求变成一条普通请求，所有策略自动生效。
+       *
+       * 代价是多一次 HTTP 回环（本机 <1ms）和一条独立日志。
+       */
+      async function invokeClassifier(args: {
+        alias: string;
+        system: string;
+        user: string;
+        timeoutMs: number;
+      }): Promise<{ text: string; ms: number } | { error: string }> {
+        const t0 = Date.now();
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), Math.max(200, args.timeoutMs));
+        try {
+          const r = await fetch(`http://127.0.0.1:${actualPort}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-wb-smart-depth': '1' },
+            body: JSON.stringify({
+              model: args.alias,
+              messages: [
+                { role: 'system', content: args.system },
+                { role: 'user', content: args.user },
+              ],
+              stream: false,
+              temperature: 0,
+              max_tokens: 256,
+            }),
+            signal: ctrl.signal,
+          });
+          const raw = await r.text();
+          if (!r.ok) {
+            // 只保留一行摘要：分类失败的原因要能看出是 404（alias 不存在）
+            // 还是 401（key 不对），但不该把整个上游错误体塞进主请求日志
+            return { error: `HTTP ${r.status}${r.status === 404 ? '（分类模型 alias 不存在）' : ''}` };
+          }
+          let content = '';
+          try {
+            const j = JSON.parse(raw) as { choices?: Array<{ message?: { content?: unknown } }> };
+            const c = j.choices?.[0]?.message?.content;
+            if (typeof c === 'string') content = c;
+          } catch {
+            /* 非 JSON：交给解析器当纯文本处理 */
+          }
+          return { text: content || raw, ms: Date.now() - t0 };
+        } catch (err) {
+          const aborted = (err as Error).name === 'AbortError';
+          return { error: aborted ? `超时 ${args.timeoutMs}ms` : (err as Error).message };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       // ── 控制端点（healthz / stats / sequence-reset / models）──
       // 已抽到 gateway/control.ts：同步返回、不碰上游、不写转发日志，
       // 与代理转发是两类东西。
@@ -421,7 +495,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         return;
       }
 
-      const route = routeMap.get(model);
+      let route = routeMap.get(model);
       if (!route) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -429,6 +503,75 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         }));
         return;
       }
+
+      /**
+       * ── 智能路由：先决定「这次打哪个模型」──
+       *
+       * 这一步只换 route，不改 body 语义：换完之后协议协商、图片适配、
+       * 调度排序、重试熔断全部按**目标路由**继续执行 —— 智能层不复制执行链，
+       * 只做一个"选路"的前置动作。这也是它能扩展新策略而不影响稳定性的原因。
+       *
+       * 客户端看到的 alias 始终是组合名；内部分流对它透明。
+       */
+      let smartNote = '';
+      if (route.strategy?.mode === 'smart' && smartDepth === 0) {
+        const fromAlias = route.alias;
+        /**
+         * 流式请求在决策阶段**还没开流**（开流依赖决策后的 route），
+         * 客户端这段时间收不到任何字节。分类超时配得太长会表现成「首字节很慢」，
+         * 所以流式场景把分类预算压到 3s 以内 —— 超过这个时间，
+         * 用户宁可要一个次优模型，也不愿意盯着空屏。
+         */
+        const wantStream = (() => {
+          try {
+            return (JSON.parse(body.toString('utf8')) as { stream?: unknown }).stream === true;
+          } catch {
+            return false;
+          }
+        })();
+        const effStrategy =
+          wantStream && route.strategy.smart
+            ? {
+                ...route.strategy,
+                smart: {
+                  ...route.strategy.smart,
+                  timeoutMs: Math.min(route.strategy.smart.timeoutMs ?? 2000, 3000),
+                },
+              }
+            : route.strategy;
+        try {
+          const outcome = await decideSmartRoute({
+            strategy: effStrategy,
+            route,
+            facts: extractFacts(body),
+            routeMap,
+            invoke: invokeClassifier,
+          });
+          smartNote = `smart:${outcome.by}${outcome.intent ? `/${outcome.intent}` : ''}→${outcome.target.alias}`;
+          console.log(
+            `[wb-gateway] ${rid} 智能路由 ${fromAlias} → ${outcome.target.alias} ` +
+              `[${outcome.by}] ${outcome.reason} (${outcome.ms}ms)`,
+          );
+          route = outcome.target;
+        } catch (err) {
+          // 只有用户显式配了 onError=fail 才会走到这里：宁可报错也不误导流
+          const msg = (err as Error).message;
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: { type: 'smart_route_failed', message: `wb-gateway: ${msg}`, rid },
+          }));
+          writeLog({
+            ts: now(), rid, alias: fromAlias, backend: '-', status: 502,
+            ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: msg,
+          });
+          return;
+        }
+      }
+
+      /** 带智能决策标注的日志出口：后续每一行都能看出这次是谁被选中、为什么 */
+      const log = (line: LogLine): void => {
+        writeLog(smartNote ? { ...line, smart: smartNote } : line);
+      };
 
       // ── 统一协议协商（所有非 chat 入口共用同一条逻辑）──
       // 客户端协议 = 请求路径决定；上游协议 = 源标记 / L1 声明 / L2 指纹 / L3 观测。
@@ -726,7 +869,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           status: 503,
           retryAfterMs: minRemain,
         });
-        writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: `all cooling (${cooling})` });
+        log({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: `all cooling (${cooling})` });
         return;
       }
 
@@ -751,13 +894,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
       for (let i = 0; i < ordered.length; i++) {
         if (clientGone) {
-          writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
+          log({ ts: now(), rid, alias: route.alias, backend: '-', status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
           return;
         }
         if (Date.now() > deadline) {
           attemptsLog.push('budget-exhausted');
           failFinal(attemptsLog, `预算 ${cfg.budgetMs}ms 耗尽`);
-          writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: 'budget' });
+          log({ ts: now(), rid, alias: route.alias, backend: '-', status: 503, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: 'budget' });
           return;
         }
 
@@ -899,7 +1042,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               prepWaitMs: Math.round(RATE_BACKOFF_BASE_MS * 2 ** rateWaits * (1 + (Math.random() * 2 - 1) * 0.2)),
               key: bKey,
             };
-            const result = await forwardOnce(req, usedBody, backend, res, isLast, rid, route.alias, started, attempt, writeLog, {
+            const result = await forwardOnce(req, usedBody, backend, res, isLast, rid, route.alias, started, attempt, log, {
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
@@ -970,7 +1113,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               const seqr = seq.recordFail(bKey, rid);
               if (seqr.enteredCooldown) {
                 attemptsLog.push(`${bKey}:cooldown-${seq.getConfig().cooldownMs}ms`);
-                writeLog({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `连续异常达 ${seq.getConfig().groupThreshold} 组，冷却 ${Math.round(seq.getConfig().cooldownMs / 60000)} 分钟` });
+                log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `连续异常达 ${seq.getConfig().groupThreshold} 组，冷却 ${Math.round(seq.getConfig().cooldownMs / 60000)} 分钟` });
               }
             }
 
@@ -993,13 +1136,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           }
 
           if (clientGone) {
-            writeLog({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
+            log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
             health.releaseProbeSlot(bKey);
             return;
           }
 
           if (!isLast) {
-            writeLog({
+            log({
               ts: now(), rid, alias: route.alias, backend: bKey, status: 0,
               ms: Date.now() - started, bytes: 0, outcome: 'switched',
               failed: `give-up (${attemptFailure}) → next`,
@@ -1012,7 +1155,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       }
 
       failFinal(attemptsLog.length ? attemptsLog : ['no-attempt'], lastFailure || 'all backends failed');
-      writeLog({ ts: now(), rid, alias: route.alias, backend: '-', status: 502, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: lastFailure });
+      log({ ts: now(), rid, alias: route.alias, backend: '-', status: 502, ms: Date.now() - started, bytes: 0, outcome: 'exhausted', failed: lastFailure });
     }
 
     // ─────────────────────────── 转发一次 ───────────────────────────

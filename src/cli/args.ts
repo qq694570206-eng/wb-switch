@@ -87,6 +87,13 @@ export const STRING_FLAGS = new Set([
   'on-conflict',
   'conflict',
   'set',
+  // 组合策略（combo strategy）
+  'mode',
+  'classifier',
+  'default',
+  'on-error',
+  'timeout',
+  'rules',
 ]);
 
 /** 短参数 → 长参数映射（仅这三个短参数取值） */

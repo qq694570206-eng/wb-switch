@@ -13,8 +13,9 @@
  */
 
 import { ConfigError, ProfileError, UsageError } from './errors.js';
-import type { ComboMember, ComboMemberBackend, ModelEntry, Profile } from './types.js';
+import type { ComboMember, ComboMemberBackend, ComboStrategy, ModelEntry, Profile } from './types.js';
 import { normalizeProtocols } from './sources/model-protocols.js';
+import { lintStrategy, normalizeStrategy } from './combo-strategy.js';
 import { loadProfile, listProfileNames, profileExists, saveProfile, validateProfileName } from './profiles.js';
 import { DEFAULT_GATEWAY_PORT, readRoutes, mergeComboIntoRoutes, validateAlias } from './gateway/routes.js';
 import { gatewayEntry } from './gateway/link.js';
@@ -39,6 +40,7 @@ export function createCombo(
   name: string,
   members: ComboMember[],
   description?: string,
+  strategy?: ComboStrategy,
 ): Profile {
   const norm = validateProfileName(name);
   if (profileExists(root, norm)) {
@@ -51,6 +53,7 @@ export function createCombo(
     throw new UsageError('组合至少需要一个成员（--profile <源> --model <模型ID>）。');
   }
   const validated = validateMembers(root, members);
+  const strategyNorm = normalizeStrategy(strategy);
   const profile: Profile = {
     name: norm,
     description: description ?? `组合（${validated.length} 个成员）`,
@@ -58,9 +61,30 @@ export function createCombo(
     origin: { type: 'manual', createdAt: new Date().toISOString() },
     models: buildComboModels(root, norm, validated),
     combo: validated,
+    ...(strategyNorm ? { strategy: strategyNorm } : {}),
   };
   saveProfile(root, profile);
   return profile;
+}
+
+/**
+ * 设置/清除组合策略（模式、智能规则、调用参数覆盖）。
+ *
+ * 传 null = 清除（回到「按成员顺序」的默认语义，字段整个消失）。
+ * 写完立刻同步路由表：网关只读 routes.json，不同步等于没改。
+ */
+export function setComboStrategy(
+  root: string,
+  comboName: string,
+  strategy: ComboStrategy | null,
+): Profile {
+  const combo = loadCombo(root, comboName);
+  const norm = normalizeStrategy(strategy);
+  if (norm) combo.strategy = norm;
+  else delete combo.strategy;
+  saveProfile(root, combo);
+  mergeComboIntoRoutes(root, combo);
+  return combo;
 }
 
 /** 校验成员列表：别名唯一 + 每个（源,模型）引用有效 */
@@ -246,6 +270,31 @@ export function lintCombo(root: string, comboName: string): { alias: string; pro
       }
     }
     if (errs.length) problems.push({ alias: m.alias, problems: errs });
+  }
+
+  // 策略问题单独一条（前缀区分，GUI 直接当普通 lint 展示）
+  if (combo.strategy) {
+    let routeAliases: string[] = [];
+    const routeKinds = new Map<string, 'chat' | 'image'>();
+    try {
+      const file = readRoutes(root);
+      routeAliases = file.routes.map(r => r.alias);
+      for (const r of file.routes) routeKinds.set(r.alias.toLowerCase(), r.kind ?? 'chat');
+    } catch {
+      /* 路由表读不到时只报「目标不可解析」，不阻塞 lint */
+    }
+    const issues = lintStrategy(combo.strategy, {
+      memberAliases: combo.combo.map(m => m.alias),
+      routeAliases,
+      routeKinds,
+      comboName: combo.name,
+    });
+    if (issues.length) {
+      problems.push({
+        alias: '(策略)',
+        problems: issues.map(i => `${i.level === 'error' ? '错误' : '警告'}：${i.message}`),
+      });
+    }
   }
   return problems;
 }

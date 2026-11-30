@@ -81,6 +81,112 @@ export interface Profile {
    * 生成 models 时按序展开为 ModelEntry。
    */
   combo?: ComboMember[];
+  /**
+   * 仅 combo：组合策略（v2.7）。
+   *
+   * 把「模型选择规则 + 调用配置」从全局下沉到组合维度 —— 同一个源里的两个组合
+   * 可以是完全不同的性格：A 组严格按序省钱，B 组走智能分类按任务挑模型。
+   * 字段不出现 = 旧的顺序调度语义，零行为变更。
+   */
+  strategy?: ComboStrategy;
+}
+
+/**
+ * 组合策略：一个组合怎么选模型、怎么调用。
+ *
+ * 与「成员链」的分工：
+ *   - 成员链（combo.members）回答「有哪些后端可以用」
+ *   - 策略回答「这一次先用哪个、按什么规则选、失败了回哪去」
+ */
+export interface ComboStrategy {
+  /** sequential（缺省）= 按成员顺序；smart = 先分类再路由 */
+  mode: ComboMode;
+  /** 智能模式配置（mode=smart 时必填） */
+  smart?: SmartConfig;
+  /**
+   * 本组合的调用参数覆盖（缺省继承 routes.json 顶层）。
+   * 只写想改的项 —— 未写的仍走全局，避免组合之间互相"抄配置"。
+   */
+  policy?: ComboPolicy;
+}
+
+export type ComboMode = 'sequential' | 'smart';
+
+/** 组合级调用参数覆盖（全部可选，缺省继承全局） */
+export interface ComboPolicy {
+  scheduling?: 'priority' | 'round-robin';
+  /** 单后端瞬时类重试次数 */
+  retry?: number;
+  rateRetry?: number;
+  rateRetryMaxWaitMs?: number;
+  budgetMs?: number;
+  connectTimeoutMs?: number;
+  firstByteTimeoutMs?: number;
+  scheduler?: { groupSize?: number; groupThreshold?: number; cooldownMs?: number };
+}
+
+/** 智能模式：前置分类 + 规则路由 */
+export interface SmartConfig {
+  /**
+   * 前置分类模型：填一个**已存在的路由 alias**（普通模型，或只有单个成员的组合）。
+   *
+   * 为什么要求 alias 而不是（源,模型）对：分类请求由网关发给自己，
+   * 走完整的路由/协议/重试/熔断链路，不需要在智能层再实现一套转发。
+   */
+  classifier: string;
+  /** 追加到内置分类提示词后面的自定义约束（可选） */
+  prompt?: string;
+  /** 分类超时（ms，默认 2000）。超时按 onError 处理，不拖住主请求 */
+  timeoutMs?: number;
+  /** 分类失败/输出不可解析时的兜底 */
+  onError?: 'default' | 'first' | 'fail';
+  /** 未命中任何规则时的默认目标（成员别名，或外部路由 alias） */
+  defaultTarget: string;
+  /**
+   * 规则表：按 priority 升序，**第一个命中生效**。
+   *
+   * 每条规则同时承担两件事：
+   *   1. when 能判定时，不用调分类模型（省钱省延迟）
+   *   2. when 判不了时，intent 参与分类提示词，让模型在这些标签里选
+   */
+  rules: SmartRule[];
+}
+
+/** 一条智能路由规则 */
+export interface SmartRule {
+  /** 意图标签（分类模型就从这些标签里选） */
+  intent: string;
+  /** 目标：组内成员别名优先；找不到再按路由表 alias 解析 */
+  target: string;
+  /** 目标类型；缺省按目标路由的 kind 推断 */
+  kind?: 'chat' | 'image';
+  /** 优先级，数字小的先匹配（默认 100） */
+  priority?: number;
+  /** 显式触发条件：任一条命中即直接采用，不调分类模型 */
+  when?: SmartWhen;
+  /** 说明文字（GUI 展示，不参与决策） */
+  note?: string;
+}
+
+/**
+ * 显式触发条件。多条同时给出时按 AND 组合（都是必要条件）；
+ * 想表达「或」，拆成两条规则。
+ */
+export interface SmartWhen {
+  /** 关键词（大小写不敏感的子串匹配） */
+  keywords?: string[];
+  /** 正则（字符串形式，落盘友好；编译失败则该条条件被忽略） */
+  pattern?: string;
+  /** 请求里是否带图片输入（messages 里有 image_url） */
+  hasImage?: boolean;
+  /** 请求里是否显式带了图片参数（size / n / quality / style 等） */
+  imageParams?: boolean;
+  /** 消息总字符数下限 */
+  minChars?: number;
+  /** 消息总字符数上限（短问答适合小模型） */
+  maxChars?: number;
+  /** 消息条数上限 */
+  maxMessages?: number;
 }
 
 /**

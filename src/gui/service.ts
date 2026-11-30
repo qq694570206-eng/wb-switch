@@ -68,7 +68,9 @@ import {
   buildComboModels,
   assertMembersResolvable,
   comboInSync,
+  setComboStrategy,
 } from '../combo.js';
+import type { ComboStrategy } from '../types.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { applyProfileToTarget } from '../targets/apply.js';
 import { gatewayChatUrl } from '../gateway/link.js';
@@ -1127,6 +1129,8 @@ export interface ComboView {
   /** 与磁盘 models.json 是否一致（追加模式下 == 已追加） */
   inSync: boolean;
   lint: { alias: string; problems: string[] }[];
+  /** 组合策略（缺省 = 按成员顺序，与旧版一致） */
+  strategy?: ComboStrategy;
 }
 
 /** 列出全部组合（type=combo 的源） */
@@ -1144,12 +1148,46 @@ export function listCombos(): ComboView[] {
         modelCount: p.models.length,
         inSync: current !== null && comboInSyncSafe(root, p, current),
         lint: lintCombo(root, n),
+        ...(p.strategy ? { strategy: p.strategy } : {}),
       });
     } catch {
       /* 跳过损坏的组合 */
     }
   }
   return out;
+}
+
+/**
+ * 保存组合策略（传 null = 清除，回到「按成员顺序」）。
+ *
+ * 返回最新 lint：策略里的引用错误（分类器没建路由、目标不存在）要立刻
+ * 在界面上显示出来，而不是等请求失败才发现。
+ */
+export function setComboStrategyGui(
+  name: string,
+  strategy: ComboStrategy | null,
+): { name: string; strategy?: ComboStrategy; lint: { alias: string; problems: string[] }[] } {
+  const root = getRoot();
+  const p = setComboStrategy(root, name, strategy);
+  return {
+    name: p.name,
+    ...(p.strategy ? { strategy: p.strategy } : {}),
+    lint: lintCombo(root, name),
+  };
+}
+
+/**
+ * 可作分类器 / 外部目标的路由别名清单。
+ *
+ * 智能策略的下拉要能选「任一已有路由」——分类器本身通常是某个便宜的小模型，
+ * 图片规则则指向图片路由。只给组合成员的别名是不够的。
+ */
+export function listRouteAliases(): { alias: string; kind: 'chat' | 'image' }[] {
+  try {
+    return readRoutes(getRoot()).routes.map(r => ({ alias: r.alias, kind: r.kind ?? 'chat' }));
+  } catch {
+    return [];
+  }
 }
 
 function comboInSyncSafe(root: string, p: Profile, current: ModelEntry[]): boolean {

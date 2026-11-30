@@ -2852,3 +2852,91 @@ body.is-busy .btn:not(.icon-btn) {
   color: var(--ink-3);
   font-size: 11.5px;
 }
+
+/* ─────────────────── 组合策略（模式 / 智能规则） ─────────────────── */
+
+.combo-strategy-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.combo-strategy-sub {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.strategy-modal .st-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.st-rules-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 8px;
+}
+.st-rules-head .dim {
+  flex: 1;
+  font-size: 12px;
+}
+.st-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.st-table th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  padding: 0 6px 6px;
+}
+.st-table td {
+  padding: 4px 6px;
+  vertical-align: middle;
+}
+.st-table .st-target,
+.st-table .st-keywords {
+  min-width: 130px;
+}
+.st-table .st-kind,
+.st-table .st-priority {
+  width: 82px;
+}
+.st-policy {
+  margin-top: 16px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 10px;
+}
+.st-policy summary {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+/* 模式切换在弹窗里是 flex item，不锁左边会被 cross-axis 拉伸成整行 */
+.strategy-modal .seg {
+  align-self: flex-start;
+  margin-bottom: 10px;
+}
+.st-table th:last-child,
+.st-table td:last-child {
+  width: 36px;
+}
+/* 弹窗里的「数值 + 单位」要与其它输入框等宽：调度面板那套 84px 紧凑宽度
+   放进来会显得参差，网格布局里应当吃满整列 */
+.strategy-modal .seq-input {
+  width: 100%;
+}
+.strategy-modal .seq-input input.input {
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+}
