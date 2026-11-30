@@ -81,10 +81,31 @@ const QUEUE_TIMEOUT_MS = 30_000;
 /** 失败分类结果 */
 type FailureClass =
   | { kind: 'transient'; status: number; detail: string }
+  /**
+   * 连接层不可达：端口没人听（ECONNREFUSED）、域名解析不了（ENOTFOUND）、
+   * 路由不通（EHOSTUNREACH/ENETUNREACH）。
+   *
+   * 单独成一类而不是塞进 transient，是因为**重试毫无意义**：等 1 秒、2 秒、
+   * 4 秒……地址不会因此活过来。而旧行为把它当瞬时错误重试 10 次，
+   * 退避累计把 60s 预算吃干净 —— 于是后面的备用后端连一次机会都没有，
+   * 整条 fallback 链被一个死后端拖死（日志里能看到 attempt 8/9/10 一直
+   * 打同一个 ECONNREFUSED，最后 502「预算耗尽」，而备用后端全程没被访问）。
+   */
+  | { kind: 'unreachable'; detail: string }
   | { kind: 'rate'; retryAfterMs?: number; detail: string }
   | { kind: 'quota'; detail: string }
   | { kind: 'auth'; detail: string }
   | { kind: 'client'; status: number; detail: string };
+
+/** 这些错误码代表「地址当下就是不可用的」，重试不会改变结果 */
+const UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED', // 端口没人监听（最常见：后端没启动）
+  'ENOTFOUND', // DNS 查不到
+  'EAI_AGAIN', // DNS 临时失败
+  'EHOSTUNREACH', // 主机不可达
+  'ENETUNREACH', // 网络不可达
+  'EADDRNOTAVAIL', // 源地址不可用
+]);
 
 /**
  * 源未标记协议时的决策：回落到 egress 档案（按 host）+ 模型显式声明。
@@ -1210,11 +1231,18 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
         upstreamReq.on('error', err => {
           const msg = err instanceof Error ? err.message : String(err);
+          const code = (err as NodeJS.ErrnoException).code ?? '';
           writeLog({
             ts: now(), rid, alias, backend: backendLabel, status: 0,
             ms: Date.now() - started, bytes: 0, attempt, failed: `network: ${msg}`,
           });
-          finish({ outcome: 'retry', failure: { kind: 'transient', status: 0, detail: msg } });
+          // 连接层不可达 → 不重试，立刻让主循环切下一个后端（见 FailureClass 注释）
+          finish({
+            outcome: 'retry',
+            failure: UNREACHABLE_CODES.has(code)
+              ? { kind: 'unreachable', detail: msg }
+              : { kind: 'transient', status: 0, detail: msg },
+          });
         });
 
         upstreamReq.end(outBody);
@@ -1463,6 +1491,8 @@ function parseRetryAfter(v: string | string[] | undefined): number | undefined {
 function recordFailureToHealth(ht: BackendHealthTable, key: string, fc: FailureClass): void {
   switch (fc.kind) {
     case 'transient': ht.recordFail(key, 'transient', fc.detail); break;
+    // 不可达同样是「这个后端现在不能用」，按传输类故障记账（参与熔断/冷却）
+    case 'unreachable': ht.recordFail(key, 'transient', fc.detail); break;
     case 'rate': ht.recordFail(key, 'rate', fc.detail, fc.retryAfterMs); break;
     case 'quota': ht.recordFail(key, 'quota', fc.detail); break;
     case 'auth': ht.recordFail(key, 'auth', fc.detail); break;
