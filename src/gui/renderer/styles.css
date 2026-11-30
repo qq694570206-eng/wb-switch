@@ -2694,6 +2694,14 @@ body.is-busy .btn:not(.icon-btn) {
   border-color: var(--accent);
   color: var(--accent);
 }
+/* 弹窗/面板里的「未选中」chip 不要底色：底色调淡后和「已选中」几乎一样，
+   用户分不清「自动」和「已选 chat」是两种状态（源卡片上的同名 class 是纯展示，不动） */
+.mp-chips .proto-chip:not(.is-on),
+.mr-proto-panel .proto-chip:not(.is-on) {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--ink-3);
+}
 .mode-chip {
   font-size: 10.5px;
   padding: 1px 7px;
