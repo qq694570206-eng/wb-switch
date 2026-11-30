@@ -2060,11 +2060,12 @@ body.is-busy .btn:not(.icon-btn) {
   gap: 10px;
   margin-bottom: 16px;
 }
+/* 参数用固定列数的网格：flex-wrap 会让第 7 项挤在首行末尾、第 8 项单独掉到下一行 */
 .seq-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: end;
+  gap: 12px 14px;
   margin-top: 12px;
 }
 /* 卡片标题行：标题 + 右侧模式切换（合并两个「调度策略」卡片后新增） */
@@ -2118,9 +2119,16 @@ body.is-busy .btn:not(.icon-btn) {
   white-space: nowrap;
 }
 .seq-btns {
+  grid-column: 1 / -1;
   display: flex;
+  justify-content: flex-end;
   gap: 8px;
-  margin-left: auto;
+}
+/* 窄窗口：两列，输入框仍然放得下 */
+@media (max-width: 900px) {
+  .seq-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .seq-meta {
   margin-top: 10px;
