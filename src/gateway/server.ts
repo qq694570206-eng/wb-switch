@@ -31,7 +31,10 @@ import { convertResponseChain, streamResponseChain } from './response-chain.js';
 import { chatToAnthropicResponse, chatChunkToAnthropicEvent, createChatToAnthropicState } from '../translate/converters/anthropic.js';
 import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
-import { now, sleep, type RuntimeConfig } from './util.js';
+import {
+  now, sleep, type RuntimeConfig,
+  DEFAULT_RATE_RETRIES, DEFAULT_RATE_MAX_WAIT_MS,
+} from './util.js';
 import { deriveProtocolUrl } from './endpoint.js';
 import { tryHandleControl } from './control.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
@@ -53,7 +56,7 @@ interface LogLine {
   ms: number;
   bytes: number;
   attempt?: number;
-  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown';
+  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown' | 'retry';
   /** 失败原因（**仅失败时写**；成功但经过协议转换请用 via） */
   failed?: string;
   /**
@@ -83,6 +86,13 @@ const DEFAULT_BUDGET_MS = 60_000;
 const BACKOFF_BASE_MS = 500;
 const BACKOFF_MAX_MS = 8_000;
 const JITTER = 0.3;
+/**
+ * 429 没有 Retry-After 时的退避基准（ms）。
+ * 比瞬时故障的 500ms 更保守：限流窗口通常是秒级，等 500ms 往往还在窗口里。
+ */
+const RATE_BACKOFF_BASE_MS = 1_000;
+/** 等完 429 还要留多少预算给重试本身（ms），否则等到了也没时间发 */
+const RATE_RETRY_RESERVE_MS = 1_500;
 /** per-backend inflight 上限 */
 const DEFAULT_MAX_INFLIGHT = 6;
 const QUEUE_TIMEOUT_MS = 30_000;
@@ -706,6 +716,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       const deadline = started + effectiveBudget;
       const attemptsLog: string[] = [];
       let lastFailure = '';
+      /**
+       * 本条请求已经为 429「原地等待」过几次（跨后端累计）。
+       *
+       * 为什么按请求计而不是按后端计：额度语义是「这条请求最多愿意为限流多等多久」。
+       * 若按后端各算各的，5 个成员都 429 就会等 5 次，用户侧延迟不可控。
+       */
+      let rateWaits = 0;
 
       // 流式请求在真正开始转发前开流（此后的等待都有心跳兜着）
       if (clientStream) openStream();
@@ -848,11 +865,22 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             if (clientGone) break;
             if (Date.now() >= deadline) break;
 
+            /**
+             * 429 闸门：只有「末位后端 + 还有等待额度」才允许原地等。
+             * 有备胎时 allow=false，forwardOnce 会照原逻辑交回主循环切下一个（零延迟）。
+             */
+            const rateGate = {
+              allow: isLast && rateWaits < cfg.rateRetries,
+              maxWaitMs: cfg.rateMaxWaitMs,
+              deadline,
+              // 上游没给 Retry-After 时的兜底等待：1s → 2s → 4s，±20% 抖动防惊群
+              prepWaitMs: Math.round(RATE_BACKOFF_BASE_MS * 2 ** rateWaits * (1 + (Math.random() * 2 - 1) * 0.2)),
+            };
             const result = await forwardOnce(req, usedBody, backend, res, isLast, rid, route.alias, started, attempt, writeLog, {
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert);
+            }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert, rateGate);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
@@ -863,6 +891,18 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               // 的上游记成 chat，污染 egress 档案。
               recordOutcome(hostKeyOf(backend.url), backendTargetProtocol, 'ok');
               return;
+            }
+            // ── 429 原地等待重试 ──
+            // forwardOnce 已判定「值得等」（次数/时长/预算三关都过），这里只负责睡。
+            // 不记 seq：等到就成功的限流不该算进「连续异常」（否则会误推到组冷却）；
+            // 但 health 要记 —— 它确实限流过，并发请求不该在这段时间继续扑上去。
+            if (result.waitMs && result.waitMs > 0) {
+              if (result.failure) recordFailureToHealth(health, bKey, result.failure);
+              rateWaits++;
+              attemptsLog.push(`${bKey}:rate-wait-${Math.round(result.waitMs)}ms`);
+              await sleep(result.waitMs);
+              attempt--; // 429 等待不消耗瞬时重试额度
+              continue;
             }
             // ── 透传降级：端点其实不存在（或字段对不上）时换协议重发 ──
             // 404/405 或 400「unknown field」是协议类信号，不是模型/网络问题，
@@ -958,6 +998,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       outcome: 'ok' | 'final' | 'retry';
       failure?: FailureClass;
       detail?: string;
+      /** 429 原地重试：主循环需要先等这么久再重发同一后端 */
+      waitMs?: number;
     }
 
     /** 一个「因协议不匹配而被挡下」的后端（终态错误里回给客户端） */
@@ -1018,6 +1060,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
        * 而降级其实成功了。表现为「降级能力形同不存在」。
        */
       deferClientError = false,
+      /**
+       * 429 等待重试的闸门（由主循环算好后传入）。
+       *
+       * 为什么放在参数里而不是在这里判断：是否「还有备胎」、还剩几次等待额度、
+       * 全局预算还剩多少，都只有主循环知道；forwardOnce 只负责在闸门允许时
+       * 把等待毫秒数交回去（`waitMs`），真正 sleep 由主循环做。
+       */
+      rateGate?: { allow: boolean; maxWaitMs: number; deadline: number; prepWaitMs: number },
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -1130,6 +1180,38 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               upstreamRes.on('end', () => {
                 const errBody = Buffer.concat(chunks).toString('utf8');
                 const fc = classifyFailure(status, errBody, retryAfter);
+
+                /**
+                 * ── 429 限流：值得等就原地等，不值得就交给原逻辑 ──
+                 *
+                 * 为什么只在 isLast 时等：后面还有成员时，切过去是**零延迟**的。
+                 * 干等 Retry-After 会把「换个 key 立刻能通」拖成秒级卡顿 —— 这是
+                 * 纯亏损。只有走到最后一位、没得切了，等待才是唯一出路。
+                 *
+                 * 三道闸门缺一不可：
+                 *   - 次数：一条请求最多等 cfg.rateRetries 次（默认 1）
+                 *   - 时长：Retry-After 超过 rateMaxWaitMs 就不等（等 30s 不如快失败）
+                 *   - 预算：等完还要留 1.5s 给重试本身，否则等到了也没时间发
+                 * 没有 Retry-After 时按 1s→2s→4s 退避并带 ±20% 抖动，避免同批
+                 * 客户端在同一秒集体重试（惊群会把限流窗口再次打满）。
+                 *
+                 * quota 型 429（余额不足 / Retry-After > 60s）在 classifyFailure
+                 * 里已经归为 'quota'，进不到这里 —— 欠费等待是纯浪费。
+                 */
+                if (fc && fc.kind === 'rate' && rateGate?.allow) {
+                  const want = fc.retryAfterMs !== undefined && fc.retryAfterMs > 0
+                    ? fc.retryAfterMs
+                    : rateGate.prepWaitMs;
+                  if (want <= rateGate.maxWaitMs && Date.now() + want + RATE_RETRY_RESERVE_MS <= rateGate.deadline) {
+                    writeLog({
+                      ts: now(), rid, alias, backend: backendLabel, status,
+                      ms: Date.now() - started, bytes: 0, attempt,
+                      outcome: 'retry', via: `429 → 等 ${want}ms 后重试（无备胎可切）`,
+                    });
+                    finish({ outcome: 'retry', failure: fc, waitMs: want });
+                    return;
+                  }
+                }
 
                 // 本后端是否还有重试价值：
                 //   - 非最后后端：直接把失败交给主循环去切下一个（原有行为）
@@ -1806,13 +1888,23 @@ function wrapImagesAsChat(raw: string, alias: string, rid: string): string {
 // ─────────────────────────── 模块级辅助 ───────────────────────────
 
 
-function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budgetMs?: unknown; connectTimeoutMs?: unknown; firstByteTimeoutMs?: unknown }): RuntimeConfig {
+function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budgetMs?: unknown; connectTimeoutMs?: unknown; firstByteTimeoutMs?: unknown; rateRetry?: unknown; rateRetryMaxWaitMs?: unknown }): RuntimeConfig {
   let transientRetries = TRANSIENT_RETRIES;
   if (typeof file.retry === 'number' && file.retry >= 0) {
     transientRetries = Math.min(Math.floor(file.retry), 20);
   }
   const scheduling = file.scheduling === 'round-robin' ? 'round-robin' : 'priority';
   const budgetMs = typeof file.budgetMs === 'number' && file.budgetMs > 1000 ? Math.floor(file.budgetMs) : DEFAULT_BUDGET_MS;
+  // 429 重试：0 = 关闭（回到「遇到 429 立刻切换」的老行为）
+  const rateRetries =
+    typeof file.rateRetry === 'number' && Number.isFinite(file.rateRetry) && file.rateRetry >= 0
+      ? Math.min(Math.floor(file.rateRetry), 5)
+      : DEFAULT_RATE_RETRIES;
+  // 下限 200ms：配成 0 会变成「不复位就重试」，反而更容易再撞限流
+  const rateMaxWaitMs =
+    typeof file.rateRetryMaxWaitMs === 'number' && Number.isFinite(file.rateRetryMaxWaitMs) && file.rateRetryMaxWaitMs >= 200
+      ? Math.min(Math.floor(file.rateRetryMaxWaitMs), 60_000)
+      : DEFAULT_RATE_MAX_WAIT_MS;
   const connectTimeoutMs =
     typeof file.connectTimeoutMs === 'number' && file.connectTimeoutMs >= 1000
       ? Math.min(Math.floor(file.connectTimeoutMs), 300_000)
@@ -1821,7 +1913,7 @@ function resolveRuntimeConfig(file: { retry?: number; scheduling?: unknown; budg
     typeof file.firstByteTimeoutMs === 'number' && file.firstByteTimeoutMs >= 1000
       ? Math.min(Math.floor(file.firstByteTimeoutMs), 3_600_000)
       : DEFAULT_FIRST_BYTE_TIMEOUT_MS;
-  return { scheduling, transientRetries, budgetMs, connectTimeoutMs, firstByteTimeoutMs };
+  return { scheduling, transientRetries, budgetMs, connectTimeoutMs, firstByteTimeoutMs, rateRetries, rateMaxWaitMs };
 }
 export { resolveRuntimeConfig };
 

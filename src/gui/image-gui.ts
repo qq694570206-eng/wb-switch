@@ -18,6 +18,7 @@ import { readState } from '../state.js';
 import { loadProfile, saveProfile, listProfileNames, resolveProfileName } from '../profiles.js';
 import { hostOf } from '../config.js';
 import { DEFAULT_SEQ_CONFIG, normalizeSeqConfig, seqConfigFromRoutes, type SeqConfig } from '../gateway/sequence.js';
+import { DEFAULT_RATE_RETRIES, DEFAULT_RATE_MAX_WAIT_MS } from '../gateway/util.js';
 import { getDaemonStatus, startDaemon, stopDaemon, pingGateway } from '../gateway/daemon.js';
 import type { ModelEntry } from '../types.js';
 import type { ComboMemberInput } from './service.js';
@@ -94,6 +95,17 @@ export interface SequencePanelView {
   /** 传输层时间预算（routes.json 顶层，与调度参数分开存） */
   timeouts: GatewayTimeouts;
   timeoutDefaults: GatewayTimeouts;
+  /** 429 限流重试（routes.json 顶层，与调度参数分开存） */
+  rate: RateRetryConfig;
+  rateDefaults: RateRetryConfig;
+}
+
+/** 429 限流重试配置 */
+export interface RateRetryConfig {
+  /** 原地重试次数（0 = 关闭）。只在「后面没有可切换成员」时才会真的等 */
+  retries: number;
+  /** 单次等待上限（ms）；Retry-After 超过它就放弃等待 */
+  maxWaitMs: number;
 }
 
 /** 传输层时间预算（ms） */
@@ -263,6 +275,16 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
       firstByteTimeoutMs: DEFAULT_FIRST_BYTE_TIMEOUT_MS,
     },
+    rate: readRateRetry(file),
+    rateDefaults: { retries: DEFAULT_RATE_RETRIES, maxWaitMs: DEFAULT_RATE_MAX_WAIT_MS },
+  };
+}
+
+/** 读 routes.json 里的 429 重试配置（缺省回落默认值） */
+function readRateRetry(file: ReturnType<typeof readRoutes>): RateRetryConfig {
+  return {
+    retries: file.rateRetry ?? DEFAULT_RATE_RETRIES,
+    maxWaitMs: file.rateRetryMaxWaitMs ?? DEFAULT_RATE_MAX_WAIT_MS,
   };
 }
 
@@ -279,8 +301,8 @@ function readTimeouts(file: ReturnType<typeof readRoutes>): GatewayTimeouts {
  * 传输层时间预算一并写顶层字段：它不属于 scheduler 段（调度是“怎么选”，传输是“等多久”）。
  */
 export function saveSequenceConfig(
-  patch: Partial<SeqConfig> & Partial<GatewayTimeouts>,
-): { config: SeqConfig; changed: string[]; timeouts: GatewayTimeouts } {
+  patch: Partial<SeqConfig> & Partial<GatewayTimeouts> & { rateRetry?: number; rateRetryMaxWaitMs?: number },
+): { config: SeqConfig; changed: string[]; timeouts: GatewayTimeouts; rate: RateRetryConfig } {
   const root = getRoot();
   const file = readRoutes(root);
   const cur = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
@@ -301,8 +323,20 @@ export function saveSequenceConfig(
   if (nextT.connectTimeoutMs !== curT.connectTimeoutMs) changed.push('connectTimeoutMs');
   if (nextT.firstByteTimeoutMs !== curT.firstByteTimeoutMs) changed.push('firstByteTimeoutMs');
 
+  // 429 重试：次数与等待上限（顶层字段，网关下一个请求即读到）
+  const curR = readRateRetry(file);
+  const nextR: RateRetryConfig = {
+    retries: pick(patch.rateRetry, 0, 5, curR.retries),
+    // 下限 200ms：配 0 会变成「不复位就重试」，更容易再撞限流
+    maxWaitMs: pick(patch.rateRetryMaxWaitMs, 200, 60_000, curR.maxWaitMs),
+  };
+  file.rateRetry = nextR.retries;
+  file.rateRetryMaxWaitMs = nextR.maxWaitMs;
+  if (nextR.retries !== curR.retries) changed.push('rateRetry');
+  if (nextR.maxWaitMs !== curR.maxWaitMs) changed.push('rateRetryMaxWaitMs');
+
   writeRoutes(root, file);
-  return { config: next, changed, timeouts: nextT };
+  return { config: next, changed, timeouts: nextT, rate: nextR };
 }
 
 /** 手动解除停用：清空所有后端的异常计数与冷却 */

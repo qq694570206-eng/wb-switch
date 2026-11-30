@@ -119,6 +119,17 @@ export interface RoutesFile {
    */
   firstByteTimeoutMs?: number;
   /**
+   * 429 原地重试次数（默认 1；0 = 关闭）。
+   * **只在后面没有可切换成员时才真的等**：有备胎时切换是零延迟的，
+   * 干等 Retry-After 只是把可用成员浪费掉。
+   */
+  rateRetry?: number;
+  /**
+   * 429 单次等待上限（ms，默认 5000，范围 200~60000）。
+   * Retry-After 超过它就放弃等待，直接切换/失败 —— 等 30s 不如让客户端早知道。
+   */
+  rateRetryMaxWaitMs?: number;
+  /**
    * v3 顺序调度参数（可选）：
    *   groupSize       连续异常多少次记 1 组（默认 10）
    *   groupThreshold  异常组达到多少组进入冷却（默认 5）
@@ -185,6 +196,8 @@ export function readRoutes(root: string): RoutesFile {
     scheduling,
     budgetMs,
     scheduler,
+    rateRetry: num(raw.rateRetry, 0, 5),
+    rateRetryMaxWaitMs: num(raw.rateRetryMaxWaitMs, 200, 60_000),
     connectTimeoutMs: num(raw.connectTimeoutMs, 1000, 300_000),
     firstByteTimeoutMs: num(raw.firstByteTimeoutMs, 1000, 3_600_000),
     routes: entries,
