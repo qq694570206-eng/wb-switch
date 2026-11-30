@@ -14,6 +14,7 @@ import {
   listAllSources,
   upsertSource,
   removeSource,
+  promoteSource,
   setPreferredProtocol,
   sourceSummary,
   effectiveProtocols,
@@ -113,8 +114,22 @@ export async function cmdSources(a: Args): Promise<number> {
       const idOrLabel = a.positional[2];
       if (!idOrLabel) throw new UsageError('用法：wb-switch sources rm <id|名称>');
       const target = resolve(a, idOrLabel);
+      // 推导源（anon-*）不在源库里，removeSource 会抛出带补救指引的错误
       const r = removeSource(target.id);
       ok(`已删除源「${r.removed.label}」`);
+      return ExitCode.OK;
+    }
+
+    case 'promote': {
+      // 推导源 → 实名源。推导源是模型配置的投影，不能删也不能标协议，
+      // 固化之后才能在源库里独立管理。
+      const idOrLabel = a.positional[2];
+      if (!idOrLabel) throw new UsageError('用法：wb-switch sources promote <id|名称>');
+      const target = resolve(a, idOrLabel);
+      const src = promoteSource(target.id);
+      ok(`已固化为实名源「${src.label}」(${src.id})`);
+      process.stdout.write(`  ${c.gray('地址')} ${src.baseUrl}\n`);
+      process.stdout.write(`  ${c.gray('下一步')} 可执行 sources sniff ${src.id} 补协议，或用 sources protocol 手动指定\n`);
       return ExitCode.OK;
     }
 
@@ -230,7 +245,9 @@ export async function cmdSources(a: Args): Promise<number> {
     }
 
     default:
-      throw new UsageError(`未知子命令：sources ${sub}。可用：list / add / rm / sniff / protocol / matrix / use / usage`);
+      throw new UsageError(
+        `未知子命令：sources ${sub}。可用：list / add / rm / promote / sniff / protocol / matrix / use / usage`,
+      );
   }
 }
 

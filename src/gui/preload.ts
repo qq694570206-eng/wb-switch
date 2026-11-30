@@ -101,6 +101,8 @@ const api = {
     ipcRenderer.invoke('wb:sourceAdd', input),
   sourceSniff: (id: string, opts?: { fingerprintOnly?: boolean }) => ipcRenderer.invoke('wb:sourceSniff', id, opts),
   sourceRemove: (id: string) => ipcRenderer.invoke('wb:sourceRemove', id),
+  sourcePromote: (id: string) => ipcRenderer.invoke('wb:sourcePromote', id),
+  derivedSourceUsage: (id: string) => ipcRenderer.invoke('wb:derivedSourceUsage', id),
   sourceUpdate: (id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
     ipcRenderer.invoke('wb:sourceUpdate', id, patch),
   sourceProtocol: (id: string, protocol: string | null) => ipcRenderer.invoke('wb:sourceProtocol', id, protocol),

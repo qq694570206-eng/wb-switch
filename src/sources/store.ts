@@ -233,6 +233,25 @@ export function findSource(id: string): ResolvedSource | null {
 }
 
 /**
+ * 按 id 找**推导源**（只查模型配置反推出来的那部分，不含实名源）。
+ *
+ * 唯一的用途是区分两种「源库里找不到」的情况：
+ *   · 它是推导源 —— 界面上确实列着它，只是它不是一条可增删的记录
+ *   · 它真的不存在 —— 输错了 id，或源已经被删掉
+ *
+ * 不做这个区分的话，用户点列表里的「删除」会收到「源不存在」，
+ * 而那个源明明就在眼前（见 removeSource）。
+ */
+export function derivedSourceById(id: string): ResolvedSource | null {
+  const creds = readCredentials();
+  for (const m of collectModelsFromAllTargets()) {
+    const s = deriveSourceFromModel(m);
+    if (s && s.id === id) return materialize(s, creds);
+  }
+  return null;
+}
+
+/**
  * 收集所有 target 的 profiles 里的模型条目（供匿名源推导）。
  *
  * 这里刻意读**磁盘上的 profile 文件**而不是某个 target 的当前配置：
@@ -372,7 +391,23 @@ export function removeSource(id: string): { removed: Source; unlinked: number } 
 function removeSourceUnlocked(id: string): { removed: Source; unlinked: number } {
   const data = readSources();
   const idx = data.sources.findIndex((s) => s.id === id);
-  if (idx < 0) throw new ProfileError(`源不存在：${id}`);
+  if (idx < 0) {
+    /**
+     * 推导源（anon-*）不在 sources.json 里 —— 它由模型配置现场反推，是「投影」
+     * 而不是「记录」。直接报「源不存在」会让用户完全摸不着头脑：那个源就在列表里。
+     *
+     * 也不能顺手把它「删掉」：删的只能是模型，而模型可能挂在多个目标下，
+     * 静默删除会把用户正在用的配置一起带走。
+     */
+    const derived = derivedSourceById(id);
+    if (derived) {
+      throw new ProfileError(
+        `「${derived.label}」是从模型配置推导出的源，不在源库里，无法单独删除。`,
+        '它只是模型的投影：即使删掉，只要还有模型用着这个地址和 Key，下次仍会出现。要让它消失请修改/删除对应模型；想独立管理它（改名、标协议、删除），点「固化」把它转为实名源。',
+      );
+    }
+    throw new ProfileError(`源不存在：${id}`);
+  }
   const target = data.sources[idx]!;
 
   const refs = countModelRefs(id);
@@ -397,6 +432,30 @@ function removeSourceUnlocked(id: string): { removed: Source; unlinked: number }
 /** 统计有多少模型条目通过 sourceId 引用该源 */
 function countModelRefs(sourceId: string): number {
   return collectModelsFromAllTargets().filter((m) => m.sourceId === sourceId).length;
+}
+
+/**
+ * 把推导源「固化」为实名源。
+ *
+ * 推导源是模型配置的投影，不在 sources.json 里 —— 所以它不能删、不能标协议，
+ * 也无法跨工具共享一份状态（每个目标各推导一次，改一处另一处不变）。
+ *
+ * 固化 = 用相同的 baseUrl + Key 建一条实名记录。`listAllSources` 会按
+ * (baseUrl, Key) 指纹把已固化的组合从推导列表里排除，所以固化后它不会重复出现，
+ * 而是变成一条普通源：可改名、可标协议、可删除。
+ *
+ * `upsertSourceUnlocked` 自带判重，重复固化不会产生第二条记录。
+ */
+export function promoteSource(id: string): Source {
+  return withFileLock(sourcesFile(), () => {
+    const derived = derivedSourceById(id);
+    if (!derived) throw new ProfileError(`源不存在：${id}`);
+    return upsertSourceUnlocked({
+      baseUrl: derived.baseUrl,
+      ...(derived.apiKey ? { apiKey: derived.apiKey } : {}),
+      label: derived.label,
+    });
+  });
 }
 
 /** 设置/清除用户强制协议 */

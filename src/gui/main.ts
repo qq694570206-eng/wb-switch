@@ -87,6 +87,7 @@ import {
   addSourceGui,
   sniffSourceGui,
   removeSourceGui,
+  promoteSourceGui,
   setSourceProtocolGui,
   fillProtocolsGui,
   updateSourceGui,
@@ -96,6 +97,7 @@ import {
   protocolDiagnostics,
   bindModelsGui,
   getBindingsGui,
+  derivedSourceUsageGui,
   type ComboSourceView,
 } from './service.js';
 import type { SeqConfig } from '../gateway/sequence.js';
@@ -644,6 +646,8 @@ function registerIpc(): void {
     handleAsync(() => sniffSourceGui(id, opts)),
   );
   ipcMain.handle('wb:sourceRemove', (_e, id: string) => handle(() => removeSourceGui(id)));
+  // 推导源（anon-*）不能删，只能固化：转成实名源后才可独立管理
+  ipcMain.handle('wb:sourcePromote', (_e, id: string) => handle(() => promoteSourceGui(id)));
   ipcMain.handle('wb:sourceUpdate', (_e, id: string, patch: { label?: string; baseUrl?: string; apiKey?: string }) =>
     handle(() => updateSourceGui(id, patch)),
   );
@@ -666,6 +670,7 @@ function registerIpc(): void {
     handle(() => bindModelsGui(profileName, modelIds, sourceId)),
   );
   ipcMain.handle('wb:bindings', () => handle(() => getBindingsGui()));
+  ipcMain.handle('wb:derivedSourceUsage', (_e, id: string) => handle(() => derivedSourceUsageGui(id)));
 }
 
 // ─────────────────────────── 生命周期 ───────────────────────────

@@ -146,15 +146,16 @@ function modeClass(m) {
   }
 
   // 反向确认：HTML 模板串里不能有裸插值（esc() 包裹的不算）。
-  // 注意：confirm()/toast()/openModal title 走 textContent 或纯文本，不需要转义，
-  // 因此只检查反引号包裹且赋给 innerHTML 的模板。
+  // 注意：confirm()/toast()/openModal title 走 textContent 或纯文本，不需要转义；
+  // confirmDialog 的 `message` 也走内部 esc()（box.innerHTML 里拼的是 esc(message)），
+  // 所以一并排除。因此只检查反引号包裹且直接赋给 innerHTML 的模板。
   const stripped = src.replace(/\$\{esc\([^}]*\)\}/g, '');
   const badPatterns = [/\$\{src\.label\}/, /\$\{src\.baseUrl\}/, /\$\{r\.note\}/];
   for (const re of badPatterns) {
-    // 把非 HTML 上下文的行排除（confirm/toast/title）
+    // 把非 HTML 上下文的行排除（confirm/toast/title/message）
     const htmlOnly = stripped
       .split('\n')
-      .filter((line) => !/confirm\(|toast\(|title:/.test(line))
+      .filter((line) => !/confirm\(|toast\(|title:|message:/.test(line))
       .join('\n');
     ok(`HTML 模板里未发现未转义的插值 ${re.source}`, !re.test(htmlOnly), '存在未转义插值');
   }
@@ -280,6 +281,21 @@ function modeClass(m) {
   ok('列出跳过项并说明要手动标', /看不出用哪个端点|看不出端点/.test(src), '否则用户以为工具漏了');
   ok('结果区分「写了几个」与「备份」', /result\?\.models/.test(src) && /backups/.test(src));
   ok('落盘后刷新源列表', /await loadSources\(\)/.test(src));
+}
+
+// ── 20. 推导源不能删：卡片换「固化」，引用走指纹反查 ──
+{
+  // 推导源不在 sources.json 里（由模型 url+Key 现场反推），「删除」对它必然失败。
+  // 界面若照旧渲染删除按钮，用户只会收到「源不存在」。
+  ok('源卡片按 anonymous 分流动作按钮', /src\.anonymous\s*\?/.test(src), '推导源仍渲染删除按钮 → 点必失败');
+  ok('推导源给「固化」入口', /data-act="promote"/.test(src), '只提示不给入口，用户被锁死');
+  ok('推导源的删除按钮被移除', !/src\.anonymous[\s\S]{0,200}data-act="remove"/.test(src));
+  ok('固化前有确认', /固化为实名源/.test(src) && /confirmDialog\(/.test(src));
+  ok('固化后提示可独立管理', /改名、标协议或删除|可改名/.test(src));
+  // 引用视图：推导源没有 sourceId 绑定，查绑定表会得出「没有模型在用」
+  ok('推导源引用走专用接口', /api\.derivedSourceUsage\(/.test(src), '查绑定表会漏掉真正的来源模型');
+  ok('引用文案说明「没有显式绑定」', /没有显式绑定源|反推成「推导源」/.test(src));
+  ok('不再误称「删除它不会影响任何模型」适用于推导源', /if \(src\.anonymous\)/.test(src));
 }
 
 if (fails.length) {

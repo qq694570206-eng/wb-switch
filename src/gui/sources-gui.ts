@@ -19,10 +19,12 @@ import {
   findSource,
   upsertSource,
   removeSource,
+  promoteSource,
   setPreferredProtocol,
   sourceSummary,
   effectiveProtocols,
   assertBaseUrlUsable,
+  deriveSourceFromModel,
 } from '../sources/store.js';
 import { sniffAndPersist, protocolStatus } from '../sources/sniff.js';
 import { judgeSource, judgeAll } from '../sources/select.js';
@@ -189,6 +191,19 @@ export function removeSourceGui(id: string): { label: string } {
   return { label: r.removed.label };
 }
 
+/**
+ * 把推导源固化为实名源。
+ *
+ * 推导源是模型配置的投影，不能删除也不能标协议；固化后可独立管理。
+ * 界面在推导源卡片上提供「固化」，替代对它无效的「删除」。
+ */
+export function promoteSourceGui(id: string): SourceView {
+  const created = promoteSource(id);
+  const v = getSourcesOverview().sources.find((s) => s.id === created.id);
+  if (!v) throw new Error('固化后读取源失败');
+  return v;
+}
+
 /** 手动强制/清除某源的协议 */
 export function setSourceProtocolGui(id: string, protocol: WireProtocol | null): SourceView {
   setPreferredProtocol(id, protocol);
@@ -352,6 +367,30 @@ export function bindModelsGui(
 
   saveProfile(root, { ...prof, models });
   return { name: profileName, bound, unbound };
+}
+
+/**
+ * 推导源背后的模型（哪些模型的地址 + Key 反推出了这个匿名源）。
+ *
+ * 推导源没有 `sourceId` 绑定关系 —— 恰恰相反，它**正是因为模型没绑定源**
+ * （url/key 内联）才被推导出来。所以「引用」视图不能查绑定表，
+ * 否则会显示「没有模型在用」，而事实完全相反。
+ */
+export function derivedSourceUsageGui(id: string): {
+  label: string;
+  rows: { target: string; profile: string; modelId: string }[];
+} {
+  const src = findSource(id);
+  if (!src) throw new Error(`源不存在：${id}`);
+  const rows: { target: string; profile: string; modelId: string }[] = [];
+  for (const snap of collectAllSnapshots()) {
+    for (const m of snap.models) {
+      if (deriveSourceFromModel(m)?.id === id) {
+        rows.push({ target: snap.target, profile: snap.profile, modelId: String(m.id ?? '') });
+      }
+    }
+  }
+  return { label: src.label, rows };
 }
 
 /** 绑定总览：哪些模型绑了源、哪些绑定已失效 */

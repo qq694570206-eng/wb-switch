@@ -1311,6 +1311,7 @@ export {
   addSourceGui,
   sniffSourceGui,
   removeSourceGui,
+  promoteSourceGui,
   updateSourceGui,
   setSourceProtocolGui,
   fillProtocolsGui,
@@ -1320,6 +1321,7 @@ export {
   protocolDiagnostics,
   bindModelsGui,
   getBindingsGui,
+  derivedSourceUsageGui,
 } from './sources-gui.js';
 export type { SourceView, SourcesOverview, AddSourceInput, SniffSummary } from './sources-gui.js';
 

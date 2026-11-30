@@ -2692,7 +2692,13 @@
             <button class="btn btn-quiet btn-sm" data-act="edit">编辑</button>
             <button class="btn btn-quiet btn-sm" data-act="protocol">协议</button>
             <button class="btn btn-quiet btn-sm" data-act="usage" title="哪些模型在用这个源">引用</button>
-            <button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>
+            ${
+              // 推导源不在源库里（由模型配置现场反推），「删除」对它永远失败 ——
+              // 换成「固化」：建一条同样的实名源，之后才能独立管理
+              src.anonymous
+                ? `<button class="btn btn-quiet btn-sm" data-act="promote" title="推导源由模型配置生成，不能单独删除；固化后成为实名源，可改名、标协议、删除">固化</button>`
+                : `<button class="btn btn-quiet btn-sm btn-danger" data-act="remove">删除</button>`
+            }
           </div>
         </div>`;
       })
@@ -2709,6 +2715,7 @@
           else if (act === 'edit') openSourceEditModal(src);
           else if (act === 'protocol') openProtocolModal(src);
           else if (act === 'usage') void openSourceUsage(src);
+          else if (act === 'promote') void doPromoteSource(src);
           else if (act === 'remove') void doRemoveSource(src);
         };
       });
@@ -2822,10 +2829,44 @@
     });
   }
 
-  async function doRemoveSource(src) {    if (!confirm(`删除源「${src.label}」？\n若还有模型引用它，会被拒绝。`)) return;
+  async function doRemoveSource(src) {
+    // 与其它危险操作保持一致：走统一弹窗（原生 confirm 在 Electron 里样式割裂，
+    // 且无法承载 hint）
+    const okToDel = await confirmDialog({
+      title: '删除源',
+      message: `删除源「${src.label}」？`,
+      hint: '若还有模型显式绑定到它，会被拒绝并告诉你引用数。',
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!okToDel) return;
     await guarded(async () => {
       await call(api.sourceRemove(src.id));
       toast('ok', `已删除源「${src.label}」`);
+      await loadSources();
+    });
+  }
+
+  /**
+   * 固化推导源。
+   *
+   * 推导源（anon-*）由模型的地址 + Key 现场反推，不在 sources.json 里 ——
+   * 它不是一条记录，而是投影，所以「删除」对它没有任何意义（删了下次还出现）。
+   * 固化会按相同地址与 Key 建一条实名源，之后才能改名、标协议、删除。
+   */
+  async function doPromoteSource(src) {
+    const ok = await confirmDialog({
+      title: '固化为实名源',
+      message: `把「${src.label}」固化为实名源？`,
+      hint:
+        '它当前由模型配置推导而来，不属于源库，所以不能删除也不能标记协议。' +
+        '固化后会新建一条相同地址与 Key 的实名源，之后可在源管理里独立管理。',
+      confirmLabel: '固化',
+    });
+    if (!ok) return;
+    await guarded(async () => {
+      const r = await call(api.sourcePromote(src.id));
+      toast('ok', `已固化「${r.label}」`, '现在可以在源库里改名、标协议或删除');
       await loadSources();
     });
   }
@@ -2919,6 +2960,41 @@
   /** 查看哪些模型在引用这个源（也是删除前的安全检查） */
   async function openSourceUsage(src) {
     await guarded(async () => {
+      /**
+       * 推导源要单独走一条路。
+       *
+       * `bindings` 记录的是「模型 → 源」的显式绑定，而推导源恰恰是**没绑定**的
+       * 模型（url/key 内联）被反推出来的。若照原样查绑定表，结论永远是
+       * 「没有模型在用」—— 与事实完全相反，用户会以为删掉它没影响。
+       */
+      if (src.anonymous) {
+        const d = await call(api.derivedSourceUsage(src.id));
+        const rows = d.rows || [];
+        const groups = new Map();
+        for (const r of rows) {
+          const k = `${r.target}/${r.profile}`;
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push(r.modelId);
+        }
+        const body = rows.length
+          ? `<p class="hint-text">共有 ${rows.length} 个模型使用这个地址与 Key（它们没有显式绑定源，所以由模型配置反推成「推导源」）。</p>
+             <p class="hint-text">想让这个源不再出现，需要修改或删除这些模型的地址/Key；想独立管理它，点源卡片上的「固化」。</p>` +
+            [...groups.entries()]
+              .map(
+                ([k, ids]) =>
+                  `<div class="form-row"><label>${esc(k)}</label><div class="v mono">${ids.map(esc).join(', ')}</div></div>`,
+              )
+              .join('')
+          : `<p class="hint-text">没有模型能反推出这个推导源（可能已被修改或删除，刷新列表即可）。</p>`;
+
+        openModal({
+          title: `「${src.label}」的来源模型`,
+          body,
+          footer: [{ label: '关闭', className: 'btn btn-quiet', onClick: () => closeModal() }],
+        });
+        return;
+      }
+
       const b = await call(api.bindings());
       const mine = b.bindings.filter((x) => x.sourceId === src.id);
       const groups = new Map();
