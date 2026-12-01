@@ -319,6 +319,23 @@ run(['init', '183']);
   const init = await waitResp();
   check('MCP initialize', init.result?.serverInfo?.name === 'wb-switch-mcp');
 
+  /**
+   * content block 的 type 必须是规范取值。
+   *
+   * 曾经这里是 'json' —— 规范里不存在这个类型。宽松客户端能容忍，
+   * 严格客户端会整体判失败，并报「schema 不一致」，指向不到真正原因
+   * （服务端日志一切正常、HTTP 200、内容也对）。
+   * 用独立的断言盯住，避免以后又"为了好看"换成别的非规范类型。
+   */
+  const LEGAL_CONTENT_TYPES = new Set(['text', 'image', 'audio', 'resource']);
+  const contentTypes = resp =>
+    (resp.result?.content ?? []).map(b => b.type);
+  const assertLegalContent = (label, resp) => {
+    const types = contentTypes(resp);
+    check(`${label} 的 content.type 合法`, types.length > 0 && types.every(t => LEGAL_CONTENT_TYPES.has(t)),
+      JSON.stringify(types));
+  };
+
   // tools/list
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const tools = await waitResp();
@@ -328,20 +345,29 @@ run(['init', '183']);
   // list_models
   send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_models', arguments: {} } });
   const lm = await waitResp();
+  assertLegalContent('list_models', lm);
   const lmData = JSON.parse(lm.result?.content?.[0]?.text ?? '{}');
   check('MCP list_models 返回路由', lmData.routes?.some(r => r.model === 'u1.5-lite' && r.kind === 'image'));
 
   // generate_image（真实打 mock 上游；网关会被自动拉起）
   send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'generate_image', arguments: { model: 'u1.5-lite', prompt: '白色海豹' } } });
   const gen = await waitResp(30000);
+  assertLegalContent('generate_image', gen);
   const genData = JSON.parse(gen.result?.content?.[0]?.text ?? '{}');
   check('MCP generate_image 返回 URL', genData.images?.[0]?.url?.includes('cdn.mock'), JSON.stringify(genData).slice(0, 200));
 
   // edit_image（data URL 输入）
   send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'edit_image', arguments: { model: 'u1.5-lite', prompt: '换背景', images: ['https://example.com/x.png'] } } });
   const ed = await waitResp(30000);
+  assertLegalContent('edit_image', ed);
   const edData = JSON.parse(ed.result?.content?.[0]?.text ?? '{}');
   check('MCP edit_image 返回', edData.images?.length >= 1, JSON.stringify(edData).slice(0, 200));
+
+  // 失败路径同样是 content block，type 也得合法（这里走 isError，容易被忽略）
+  send({ jsonrpc: '2.0', id: 55, method: 'tools/call', params: { name: 'generate_image', arguments: { model: '不存在的模型', prompt: 'x' } } });
+  const genFail = await waitResp(30000);
+  assertLegalContent('失败响应', genFail);
+  check('失败响应带 isError', genFail.result?.isError === true);
 
   // generate_image + save=true：落盘必须是**全局** <home>/images，
   // 不能是 targets/<活动目标>/images（旧实现用 dataDir()，而 MCP 的 activeTargetId 恒为 workbuddy）

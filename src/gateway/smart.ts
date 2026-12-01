@@ -276,8 +276,14 @@ export interface SmartOutcome {
   ms: number;
   /** 分类器原始输出（仅调试用，可能很长，落日志时截断） */
   raw?: string;
-  /** 分类置信度（仅 classifier 来源） */
+  // 分类置信度（仅 classifier 来源）
   confidence?: number;
+  /**
+   * 规则/兜底目标解析失败的原因（如「规则目标 u1.5 已不存在」）。
+   * 这类问题**不会让请求失败**，只是悄悄退到兜底模型，
+   * 所以必须显式带出来写日志——否则"图片请求却回答了文字"无从追查。
+   */
+  miss?: string;
 }
 
 export interface SmartDecisionInput {
@@ -336,8 +342,11 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
   const t0 = Date.now();
   const done = (o: Omit<SmartOutcome, 'ms'>): SmartOutcome => ({ ...o, ms: Date.now() - t0 });
 
+  /** 规则/兜底目标解析失败的留痕，最后统一并进 reason 与 miss */
+  let miss = '';
+
   const asFallback = (reason: string): SmartOutcome =>
-    done({ target: route, by: 'fallback', intent: '', reason });
+    done({ target: route, by: 'fallback', intent: '', reason, ...(miss ? { miss } : {}) });
 
   if (!smart) return asFallback('智能模式缺少配置，退回顺序调度');
 
@@ -356,7 +365,13 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
         reason: `${hit.reason} → ${hit.rule.intent}`,
       });
     }
-    // 目标配错（成员被删、路由没建）→ 不放弃，继续走分类/兜底，并在理由里留痕
+    /**
+     * 目标配错（成员被删、路由改名）→ 不放弃这次请求，继续走分类/兜底。
+     * 但必须留痕：曾经这里只写了注释说"在理由里留痕"却没真做，
+     * 结果 intent=image 的规则指向已改名的 u1.5 时，
+     * 图片请求被静默交给兜底的 chat 模型，日志上只看到"走了兜底"。
+     */
+    miss = `显式规则 ${hit.rule.intent} 的目标 "${hit.rule.target}" 不在路由表中（可能已改名或删除）`;
   }
 
   /**
@@ -374,7 +389,7 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
     });
 
     if ('error' in res) {
-      return fallbackAfterError(smart.onError, route, routeMap, smart.defaultTarget, done, `分类器失败：${res.error}`);
+      return fallbackAfterError(smart.onError, route, routeMap, smart.defaultTarget, done, `分类器失败：${res.error}`, undefined, miss);
     }
 
     const allowed = new Set(ruleIntents.map(i => i.intent));
@@ -388,6 +403,7 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
         done,
         '分类器输出无法解析',
         res.text,
+        miss,
       );
     }
 
@@ -401,6 +417,7 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
         reason: parsed.reason ? `分类：${parsed.reason}` : `分类：${parsed.intent}`,
         confidence: parsed.confidence,
         raw: res.text,
+        ...(miss ? { miss } : {}),
       });
     }
     return fallbackAfterError(
@@ -409,8 +426,11 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
       routeMap,
       smart.defaultTarget,
       done,
-      `分类命中「${parsed.intent}」但目标不可解析`,
+      rule
+        ? `分类命中「${parsed.intent}」但目标 "${rule.target}" 不在路由表中`
+        : `分类命中「${parsed.intent}」但没有对应规则`,
       res.text,
+      miss,
     );
   }
 
@@ -422,6 +442,8 @@ export async function decideSmartRoute(input: SmartDecisionInput): Promise<Smart
     smart.defaultTarget,
     done,
     smart.classifier ? '没有可用的意图标签' : '未配置分类模型',
+    undefined,
+    miss,
   );
 }
 
@@ -440,9 +462,12 @@ function fallbackAfterError(
   done: (o: Omit<SmartOutcome, 'ms'>) => SmartOutcome,
   reason: string,
   raw?: string,
+  /** 更早的失败留痕（如显式规则目标已不存在），一并带进决策结果 */
+  miss?: string,
 ): SmartOutcome {
+  const trail = miss ? { miss } : {};
   if (onError === 'fail') {
-    throw new Error(`智能路由失败：${reason}`);
+    throw new Error(`智能路由失败：${miss ? `${miss}；` : ''}${reason}`);
   }
 
   if (onError !== 'first' && defaultTarget) {
@@ -454,6 +479,7 @@ function fallbackAfterError(
         intent: '',
         reason: `${reason} → 默认目标 ${defaultTarget}`,
         ...(raw ? { raw } : {}),
+        ...trail,
       });
     }
   }
@@ -468,9 +494,10 @@ function fallbackAfterError(
         intent: '',
         reason: `${reason} → 第一个成员 ${first.alias}`,
         ...(raw ? { raw } : {}),
+        ...trail,
       });
     }
   }
 
-  return done({ target: route, by: 'fallback', intent: '', reason: `${reason} → 顺序调度` });
+  return done({ target: route, by: 'fallback', intent: '', reason: `${reason} → 顺序调度`, ...trail });
 }

@@ -35,11 +35,31 @@ interface JsonRpcRequest {
 
 // ─────────────────────────── stdio 读写 ───────────────────────────
 
+/**
+ * MCP 规范里 content block 的 type 只有这四个。
+ * 写死成常量并做出口校验，是因为这个错误**没有任何本地症状**：
+ * 服务端返回 200、内容也对，只有严格校验的客户端会整体判失败，
+ * 且报错说的是「schema 不一致」，指向不到真正的原因。
+ */
+const CONTENT_TYPES = new Set(['text', 'image', 'audio', 'resource']);
+
+function assertContentBlocks(result: unknown): void {
+  const content = (result as { content?: unknown } | null)?.content;
+  if (!Array.isArray(content)) return;
+  for (const block of content) {
+    const t = (block as { type?: unknown } | null)?.type;
+    if (typeof t !== 'string' || !CONTENT_TYPES.has(t)) {
+      throw new Error(`内部错误：MCP content.type="${String(t)}" 不是规范取值（${[...CONTENT_TYPES].join('/')}）`);
+    }
+  }
+}
+
 function write(obj: unknown): void {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
 function writeResult(id: number | string | null, result: unknown): void {
+  assertContentBlocks(result);
   write({ jsonrpc: '2.0', id, result });
 }
 
@@ -317,7 +337,14 @@ async function dispatch(line: string, root: string): Promise<void> {
           writeError(id, -32602, `未知工具：${name}`);
           return;
         }
-        writeResult(id, { content: [{ type: 'json', text: JSON.stringify(result, null, 2) }] });
+        /**
+         * content[].type 的合法取值只有 text / image / audio / resource。
+         * 早期这里写的是 'json' —— 那是 MCP 规范里不存在的类型，
+         * 宽松客户端能容忍，严格客户端会在**校验响应**时报
+         * 「schema 不一致 / 服务端要求 type 字段」，表现为工具调用整体失败，
+         * 而服务端日志里其实一切正常。结构化数据一律用 text 承载 JSON 文本。
+         */
+        writeResult(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
       } catch (err) {
         // 工具执行失败：MCP 约定 isError=true 的 content 返回
         writeResult(id, {

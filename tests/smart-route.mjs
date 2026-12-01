@@ -333,6 +333,43 @@ async function main() {
     check('kind 覆盖：走图片端点', hits.images === 1, `images=${hits.images}`);
     check('kind 覆盖：没有打 chat 上游', hits.fast === 0, `fast=${hits.fast}`);
     check('kind 覆盖：仍包装成 chat 文本', r7.content.includes('已生成'), r7.content.slice(0, 120));
+
+    /**
+     * ── ⑧ 规则目标指向已不存在的路由（别名改名/删除后的"离线漂移"）──
+     *
+     * 这是真实踩过的坑：图片规则指向 u1.5，而该别名后来改成了 u1.6。
+     * 结果「画图」请求被静默交给兜底的 chat 模型，用户看到的是文字回答，
+     * 日志里只有一句"走了兜底"，完全看不出配置已经失效。
+     * 现在要求：① 请求不失败（继续兜底）② 日志/决策结果里必须留痕。
+     */
+    await run([
+      'combo', 'strategy', 'smart-router',
+      '--mode', 'smart',
+      '--classifier', 'clf',
+      '--default', 'fast',
+      '--timeout', '200',
+      '--rules',
+      JSON.stringify([
+        { intent: 'image', target: 'ghost-model-removed', kind: 'image', priority: 5, when: { keywords: ['出图'] } },
+      ]),
+    ]);
+    resetHits();
+    const r8 = await call('smart-router', '帮我出图：赛博朋克城市');
+    check('死指针不失败：仍返回正常回答', r8.content.length > 0, JSON.stringify(r8).slice(0, 150));
+    check('死指针：没有误打图片端点', hits.images === 0, `images=${hits.images}`);
+    /**
+     * 留痕要落到**结构化日志**，不能只打 stderr。
+     * 排查时通常只看 logs/gateway.log（转发日志），stderr 归 daemon 的
+     * err.log，两者分开存放 —— 只写 stderr 等于没留下能搜的痕迹。
+     */
+    const logLines = fs.readFileSync(path.join(ROOT, 'gateway', 'logs', 'gateway.log'), 'utf8')
+      .trim().split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const missLine = logLines.find(l => l.outcome === 'smart_miss');
+    check('死指针：结构化日志记了 smart_miss', !!missLine, '没找到 outcome=smart_miss 的日志行');
+    check('死指针：日志指出了失效的别名', missLine?.failed?.includes('ghost-model-removed'),
+      missLine?.failed ?? '(无)');
+    check('死指针：最终落到的后端也被标注 miss',
+      logLines.some(l => l.smart?.includes('miss:')), 'smart 字段没带 miss 标注');
   } finally {
     gw.kill('SIGKILL');
     upstream.close();

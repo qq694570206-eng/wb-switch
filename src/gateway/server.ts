@@ -62,7 +62,7 @@ interface LogLine {
   ms: number;
   bytes: number;
   attempt?: number;
-  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown' | 'retry';
+  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown' | 'retry' | 'smart_miss';
   /** 失败原因（**仅失败时写**；成功但经过协议转换请用 via） */
   failed?: string;
   /**
@@ -586,6 +586,22 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             `[wb-gateway] ${rid} 智能路由 ${fromAlias} → ${outcome.target.alias} ` +
               `[${outcome.by}] ${outcome.reason} (${outcome.ms}ms)`,
           );
+          /**
+           * 配置问题（规则目标指向已不存在的路由）会让请求悄悄落到兜底模型上，
+           * 表现为「我要图片、它回文字」却没有任何报错。单独打一条 WARN，
+           * 让这类"离线漂移"在日志里能被直接搜出来。
+           *
+           * 同时写进结构化日志（不是只打 stderr）：stderr 归 daemon 的
+           * out/err.log，与转发日志分开存放，排查时通常只看后者。
+           */
+          if (outcome.miss) {
+            smartNote += ` (miss:${outcome.target.alias})`;
+            console.warn(`[wb-gateway] ${rid} 智能路由配置有问题：${outcome.miss}`);
+            writeLog({
+              ts: now(), rid, alias: fromAlias, backend: '-', status: 0,
+              ms: Date.now() - started, bytes: 0, outcome: 'smart_miss', failed: outcome.miss,
+            });
+          }
           route = outcome.target;
         } catch (err) {
           // 只有用户显式配了 onError=fail 才会走到这里：宁可报错也不误导流
