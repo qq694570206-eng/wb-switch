@@ -63,6 +63,7 @@ const api = {
   comboList: () => ipcRenderer.invoke('wb:comboList'),
   comboStrategySet: (name: string, strategy: unknown) =>
     ipcRenderer.invoke('wb:comboStrategySet', name, strategy),
+  comboStrategySuggest: (name: string) => ipcRenderer.invoke('wb:comboStrategySuggest', name),
   routeAliases: () => ipcRenderer.invoke('wb:routeAliases'),
   comboCreate: (name: string, members: unknown[], description?: string) =>
     ipcRenderer.invoke('wb:comboCreate', name, members, description),

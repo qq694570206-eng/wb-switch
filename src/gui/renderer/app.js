@@ -4265,8 +4265,13 @@
         const st = c.strategy || null;
         const isSmart = st?.mode === 'smart';
         const ruleCount = st?.smart?.rules?.length || 0;
+        const clf = st?.smart?.classifier || '';
         const strategyText = isSmart
-          ? `分类 ${st.smart?.classifier || '未设置'} · ${ruleCount} 条规则 · 默认 → ${st.smart?.defaultTarget || '未设置'}`
+          ? [
+              ruleCount ? `${ruleCount} 条规则` : '无规则',
+              clf ? `分类 ${clf}` : '不调分类模型',
+              `默认 → ${st.smart?.defaultTarget || '未设置'}`,
+            ].join(' · ')
           : '成员顺序即优先级，失败按备用链往后切';
         return `
       <div class="row-card combo-card" data-name="${esc(c.name)}">
@@ -4277,6 +4282,7 @@
           <div class="combo-strategy-line">
             <span class="pill ${isSmart ? 'ok' : ''}">${isSmart ? '智能分流' : '按成员顺序'}</span>
             <span class="dim combo-strategy-sub" title="${esc(strategyText)}">${esc(strategyText)}</span>
+            ${isSmart ? '' : '<button class="btn btn-quiet btn-xs combo-suggest" title="按成员名推荐一套分流规则（图片 / 长文 / 代码），之后还能改">一键分流</button>'}
             <button class="btn btn-quiet btn-xs combo-strategy-btn" title="设置这个组合的模式、分类模型与路由规则">配置策略</button>
           </div>
           <div class="combo-test-result" hidden></div>
@@ -4305,6 +4311,21 @@
       card.querySelector('.combo-add').onclick = () => openComboAddMemberModal(name);
       card.querySelector('.combo-test').onclick = () => void doTestCombo(card, name);
       card.querySelector('.combo-strategy-btn').onclick = () => openComboStrategyModal(name);
+      const suggestBtn = card.querySelector('.combo-suggest');
+      if (suggestBtn)
+        suggestBtn.onclick = () =>
+          void guarded(async () => {
+            const r = await call(api.comboStrategySuggest(name));
+            if (!r?.strategy) {
+              toast('warn', '建议先保持顺序', (r?.summary || []).join('；'));
+              return;
+            }
+            if (!window.confirm(`按成员推断出这套分流：\n\n${(r.summary || []).join('\n')}\n\n直接应用？之后可以点「配置策略」再改。`))
+              return;
+            await call(api.comboStrategySet(name, r.strategy));
+            toast('ok', `「${name}」已切成智能分流`, (r.summary || [])[0] || '');
+            await loadCombos();
+          });
       const undoBtn = card.querySelector('.combo-undo');
       if (undoBtn)
         undoBtn.onclick = () =>
@@ -4394,18 +4415,78 @@
     const policy = st?.policy || {};
     let mode = st?.mode === 'smart' ? 'smart' : 'sequential';
 
-    const ruleRow = (r) => `
-      <tr class="st-rule">
-        <td><input class="input input-sm st-intent" value="${esc(r.intent || '')}" placeholder="image_generation" spellcheck="false"></td>
-        <td><input class="input input-sm st-keywords" value="${esc((r.when?.keywords || []).join('，'))}" placeholder="画图，生成图片" spellcheck="false"></td>
-        <td><input class="input input-sm st-target" value="${esc(r.target || '')}" list="stTargets" placeholder="成员名或路由名" spellcheck="false"></td>
-        <td><select class="input input-sm st-kind">
-          <option value="chat">对话</option>
-          <option value="image"${r.kind === 'image' ? ' selected' : ''}>图片</option>
-        </select></td>
-        <td><input class="input input-sm st-priority" type="number" min="0" max="10000" value="${r.priority ?? 100}"></td>
-        <td><button class="icon-btn st-rm" title="删除该规则">✕</button></td>
+    /**
+     * 规则行：只暴露「什么条件 → 用谁」。
+     *
+     * 意图与优先级不再让用户填：意图由条件自动生成（分类器只把它当标签），
+     * 优先级 = 行号顺序（上下移即可）。旧数据里更复杂的 when（正则、
+     * imageParams…）不展开编辑，标成「高级条件（原样保留）」，保存时原样带回。
+     */
+    const ruleCondOf = (r) => {
+      const when = r.when || null;
+      if (!when) return 'classify';
+      const keys = Object.keys(when);
+      if (keys.length === 1 && keys[0] === 'keywords') return 'keywords';
+      if (keys.length === 1 && keys[0] === 'hasImage' && when.hasImage === true) return 'image';
+      if (keys.length === 1 && keys[0] === 'minChars') return 'long';
+      return 'advanced';
+    };
+
+    /** 路由清单异步到达后补进下拉；成员永远排在前面 */
+    let routeList = [];
+    const targetOptions = (value) => {
+      const seen = new Set();
+      const out = [];
+      for (const a of memberAliases) {
+        seen.add(a.toLowerCase());
+        out.push(`<option value="${esc(a)}"${value === a ? ' selected' : ''}>${esc(a)}（成员）</option>`);
+      }
+      for (const r of routeList) {
+        if (seen.has(r.alias.toLowerCase())) continue;
+        seen.add(r.alias.toLowerCase());
+        out.push(
+          `<option value="${esc(r.alias)}"${value === r.alias ? ' selected' : ''}>${esc(r.alias)}（${r.kind === 'image' ? '图片路由' : '外部路由'}）</option>`,
+        );
+      }
+      if (value && !seen.has(value.toLowerCase())) {
+        out.push(`<option value="${esc(value)}" selected>${esc(value)}（外部）</option>`);
+      }
+      return out.join('');
+    };
+
+    const ruleRow = (r) => {
+      const when = r.when || null;
+      const cond = ruleCondOf(r);
+      const conds = [
+        ['keywords', '包含关键词'],
+        ['image', '带图片输入'],
+        ['long', '文本长度 ≥'],
+        ['classify', '仅靠分类识别'],
+        ...(cond === 'advanced' ? [['advanced', '高级条件（原样保留）']] : []),
+      ]
+        .map(([v, label]) => `<option value="${v}"${cond === v ? ' selected' : ''}>${label}</option>`)
+        .join('');
+      return `
+      <tr class="st-rule" data-when="${esc(when ? JSON.stringify(when) : '')}" data-intent="${esc(r.intent || '')}">
+        <td class="st-when-cell">
+          <div class="st-when-row">
+            <select class="input input-sm st-cond">${conds}</select>
+            <input class="input input-sm st-keywords" value="${esc((when?.keywords || []).join('，'))}" placeholder="画图，生成图片" spellcheck="false">
+            <span class="seq-input st-long"><input class="input input-sm st-minchars" type="number" min="1" max="1000000" value="${when?.minChars ?? 1500}"><em>字</em></span>
+            <span class="dim st-adv">${cond === 'advanced' ? esc(Object.keys(when || {}).join(' + ')) : ''}</span>
+          </div>
+        </td>
+        <td><select class="input input-sm st-target">${targetOptions(r.target || memberAliases[0] || '')}</select></td>
+        <td><label class="st-kind-wrap" title="勾选后这条请求按图片接口转发（/images/generations|edits）"><input type="checkbox" class="st-kind"${r.kind === 'image' ? ' checked' : ''}> 图片接口</label></td>
+        <td class="st-order">
+          <span class="st-order-btns">
+            <button class="icon-btn st-up" title="上移（更先匹配）">↑</button>
+            <button class="icon-btn st-down" title="下移">↓</button>
+            <button class="icon-btn st-rm" title="删除该规则">✕</button>
+          </span>
+        </td>
       </tr>`;
+    };
 
     const body = `
       <div class="form-col strategy-modal">
@@ -4415,45 +4496,59 @@
         </div>
         <div class="rc-sub">
           按成员顺序：成员 1 → 2 → 3，失败按备用链往后切（最省额度）。<br>
-          智能分流：先用<b>规则</b>判任务类型，判不了再调一次<b>分类模型</b>；图片任务可直接进图片模型。
+          智能分流：先说好「什么请求用哪个成员」，判断不了的走默认成员。可以一键生成再改。
         </div>
 
         <div id="stSmartBox" ${mode === 'smart' ? '' : 'hidden'}>
-          <div class="st-grid">
-            <label class="seq-field" title="必须是已有路由的模型名（通常是便宜快的小模型）">分类模型
-              <input class="input input-sm" id="stClassifier" list="stRouteAliases" value="${esc(smart?.classifier || '')}" placeholder="如 deepseek-flash" spellcheck="false">
-            </label>
-            <label class="seq-field" title="分类请求超过这个时间就按「失败兜底」处理，不拖住主请求">分类超时
-              <span class="seq-input"><input class="input input-sm" id="stTimeout" type="number" min="200" max="30000" value="${smart?.timeoutMs ?? 2000}"><em>ms</em></span>
-            </label>
-            <label class="seq-field" title="分类失败、超时、输出无法解析时怎么办">失败兜底
-              <select class="input input-sm" id="stOnError">
-                <option value="default"${(smart?.onError ?? 'default') === 'default' ? ' selected' : ''}>用默认目标</option>
-                <option value="first"${smart?.onError === 'first' ? ' selected' : ''}>用第一个成员</option>
-                <option value="fail"${smart?.onError === 'fail' ? ' selected' : ''}>直接报错</option>
-              </select>
-            </label>
-            <label class="seq-field" title="所有规则都没命中时走哪个目标">默认目标
-              <input class="input input-sm" id="stDefault" list="stTargets" value="${esc(smart?.defaultTarget || memberAliases[0] || '')}" placeholder="成员名" spellcheck="false">
-            </label>
+          <div class="st-suggest">
+            <div class="st-suggest-main">
+              <b>一键推荐</b>
+              <span class="dim">按成员名称和模型自动判断：谁能画图、谁适合长文/代码、其余走谁</span>
+            </div>
+            <button class="btn btn-primary btn-sm" id="stSuggest">生成配置</button>
+            <div class="dim st-suggest-why" id="stSuggestWhy" hidden></div>
           </div>
+
+          <label class="seq-field st-default-field" title="所有规则都没命中时走哪个成员">默认走
+            <input class="input input-sm" id="stDefault" list="stTargets" value="${esc(smart?.defaultTarget || memberAliases[0] || '')}" placeholder="成员名" spellcheck="false">
+          </label>
           <datalist id="stRouteAliases"></datalist>
           <datalist id="stTargets"></datalist>
 
           <div class="st-rules-head">
-            <b>路由规则</b>
-            <span class="dim">按优先级从小到大匹配，第一个命中即用；填了关键词就不必再花一次分类调用</span>
-            <button class="btn btn-quiet btn-xs" id="stAddRule">＋ 添加规则</button>
+            <b>什么时候用哪个成员</b>
+            <span class="dim">从上往下匹配，命中一条就停；没命中就走上面的「默认走」</span>
+            <button class="btn btn-quiet btn-xs" id="stAddRule">＋ 加一条</button>
           </div>
           <table class="st-table">
             <thead><tr>
-              <th>意图</th><th>触发关键词</th><th>目标</th><th>类型</th><th title="数字小的先匹配">优先级</th><th></th>
+              <th>当…</th><th>用这个成员</th><th>类型</th><th></th>
             </tr></thead>
             <tbody id="stRuleBody">${(smart?.rules || []).map(ruleRow).join('')}</tbody>
           </table>
           <div class="rc-sub" id="stRuleEmpty" ${(smart?.rules || []).length ? 'hidden' : ''}>
-            还没有规则：所有请求都会走「分类模型 → 默认目标」。
+            还没有规则：所有请求都会走默认成员。想要图片 / 长文自动分流，点上面的「生成配置」。
           </div>
+
+          <details class="st-advanced">
+            <summary>高级：分类模型与兜底（可选）</summary>
+            <div class="st-grid">
+              <label class="seq-field" title="必须是已有路由的模型名（通常是便宜快的小模型）。留空 = 只按规则直判，不额外调用模型">分类模型
+                <input class="input input-sm" id="stClassifier" list="stRouteAliases" value="${esc(smart?.classifier || '')}" placeholder="留空则不调用" spellcheck="false">
+              </label>
+              <label class="seq-field" title="分类请求超过这个时间就按「失败兜底」处理，不拖住主请求">分类超时
+                <span class="seq-input"><input class="input input-sm" id="stTimeout" type="number" min="200" max="30000" value="${smart?.timeoutMs ?? 2000}"><em>ms</em></span>
+              </label>
+              <label class="seq-field" title="分类失败、超时、输出无法解析时怎么办">失败兜底
+                <select class="input input-sm" id="stOnError">
+                  <option value="default"${(smart?.onError ?? 'default') === 'default' ? ' selected' : ''}>用默认成员</option>
+                  <option value="first"${smart?.onError === 'first' ? ' selected' : ''}>用第一个成员</option>
+                  <option value="fail"${smart?.onError === 'fail' ? ' selected' : ''}>直接报错</option>
+                </select>
+              </label>
+            </div>
+            <div class="rc-sub">填了分类模型：规则都没命中时会先让它判断一次（灰区语义，如「这段算闲聊还是推理」）。留空则不花这次调用。</div>
+          </details>
         </div>
 
         <details class="st-policy">
@@ -4510,43 +4605,89 @@
 
               let payload = null;
               if (mode === 'smart') {
-                const rules = [...box.querySelectorAll('.st-rule')]
-                  .map((tr) => {
-                    const intent = tr.querySelector('.st-intent').value.trim();
-                    const target = tr.querySelector('.st-target').value.trim();
-                    if (!intent || !target) return null;
-                    const keywords = tr.querySelector('.st-keywords').value
-                      .split(/[，,]/)
+                const rows = [...box.querySelectorAll('.st-rule')];
+                const rules = [];
+                const usedIntents = new Set();
+                for (let i = 0; i < rows.length; i++) {
+                  const tr = rows[i];
+                  const cond = tr.querySelector('.st-cond').value;
+                  const target = tr.querySelector('.st-target').value.trim();
+                  if (!target) {
+                    toast('err', '规则还差一项', `第 ${i + 1} 条规则没有选成员。`);
+                    return;
+                  }
+                  let when;
+                  if (cond === 'keywords') {
+                    const keywords = tr
+                      .querySelector('.st-keywords')
+                      .value.split(/[，,]/)
                       .map((s) => s.trim())
                       .filter(Boolean);
-                    const kind = tr.querySelector('.st-kind').value;
-                    const priority = Number(tr.querySelector('.st-priority').value);
-                    return {
-                      intent,
-                      target,
-                      priority: Number.isFinite(priority) ? priority : 100,
-                      ...(kind === 'image' ? { kind: 'image' } : {}),
-                      ...(keywords.length ? { when: { keywords } } : {}),
-                    };
-                  })
-                  .filter(Boolean);
+                    if (!keywords.length) {
+                      toast('err', '规则还差一项', `第 ${i + 1} 条规则选了「包含关键词」，但没填关键词。`);
+                      return;
+                    }
+                    when = { keywords };
+                  } else if (cond === 'image') {
+                    when = { hasImage: true };
+                  } else if (cond === 'long') {
+                    const n = Number(tr.querySelector('.st-minchars').value);
+                    when = { minChars: Number.isFinite(n) && n > 0 ? Math.floor(n) : 1500 };
+                  } else if (cond === 'advanced') {
+                    try {
+                      when = JSON.parse(tr.dataset.when || 'null') || undefined;
+                    } catch {
+                      when = undefined;
+                    }
+                  }
+                  // 意图由条件生成：分类模型只需要一个稳定标签，用户不用理解它
+                  const originalIntent = (tr.dataset.intent || '').trim();
+                  let intent =
+                    originalIntent ||
+                    (cond === 'image'
+                      ? 'image'
+                      : cond === 'long'
+                        ? 'long_text'
+                        : cond === 'keywords'
+                          ? `kw_${when.keywords[0]}`
+                          : `intent_${i + 1}`);
+                  while (usedIntents.has(intent)) intent = `${intent}_2`;
+                  usedIntents.add(intent);
+                  rules.push({
+                    intent,
+                    target,
+                    priority: (i + 1) * 10,
+                    ...(tr.querySelector('.st-kind').checked ? { kind: 'image' } : {}),
+                    ...(when ? { when } : {}),
+                  });
+                }
+                const classifier = box.querySelector('#stClassifier').value.trim();
+                const defaultTarget = box.querySelector('#stDefault').value.trim();
+                if (!defaultTarget) {
+                  toast('err', '还要选默认成员', '规则没命中时得有地方可走。');
+                  return;
+                }
+                if (!classifier && !rules.length) {
+                  toast('err', '还没有分流规则', '至少加一条规则，或在下面的高级里选一个分类模型。');
+                  return;
+                }
                 payload = {
                   mode: 'smart',
                   smart: {
-                    classifier: box.querySelector('#stClassifier').value.trim(),
+                    classifier,
                     timeoutMs: Number(box.querySelector('#stTimeout').value) || 2000,
                     onError: box.querySelector('#stOnError').value,
-                    defaultTarget: box.querySelector('#stDefault').value.trim(),
+                    defaultTarget,
+                    ...(smart?.prompt ? { prompt: smart.prompt } : {}),
                     rules,
                   },
                   ...(Object.keys(nextPolicy).length ? { policy: nextPolicy } : {}),
                 };
-                if (!payload.smart.classifier || !payload.smart.defaultTarget) {
-                  toast('err', '还要填两项', '智能模式必须有分类模型和默认目标。');
-                  return;
-                }
               } else if (Object.keys(nextPolicy).length) {
-                payload = { mode: 'sequential', policy: nextPolicy };
+                payload = { mode: 'sequential', policy: nextPolicy, ...(smart ? { smart } : {}) };
+              } else if (smart) {
+                // 切回顺序但保留已配规则：下次切回智能可恢复，不静默清空
+                payload = { mode: 'sequential', smart };
               }
 
               const r = await call(api.comboStrategySet(comboName, payload));
@@ -4582,25 +4723,91 @@
     const refreshEmpty = () => {
       box.querySelector('#stRuleEmpty').hidden = ruleBody.querySelectorAll('.st-rule').length > 0;
     };
+    /** 条件类型切换时只显示对应的输入框，避免一屏四五个空控件 */
+    const syncRuleRow = (tr) => {
+      const cond = tr.querySelector('.st-cond').value;
+      tr.querySelector('.st-keywords').hidden = cond !== 'keywords';
+      tr.querySelector('.st-long').hidden = cond !== 'long';
+      tr.querySelector('.st-adv').hidden = cond !== 'advanced';
+    };
+    ruleBody.querySelectorAll('.st-rule').forEach(syncRuleRow);
+    ruleBody.addEventListener('change', (e) => {
+      const sel = e.target.closest('.st-cond');
+      if (sel) syncRuleRow(sel.closest('.st-rule'));
+    });
     box.querySelector('#stAddRule').onclick = () => {
       ruleBody.insertAdjacentHTML(
         'beforeend',
-        ruleRow({ intent: '', target: memberAliases[0] || '', priority: 100 }),
+        ruleRow({ intent: '', target: memberAliases[0] || '', priority: 100, when: { keywords: [] } }),
       );
+      syncRuleRow(ruleBody.lastElementChild);
       refreshEmpty();
     };
     // 事件委托：规则行是动态加的，逐行绑定会漏
     ruleBody.addEventListener('click', (e) => {
-      const btn = e.target.closest('.st-rm');
-      if (!btn) return;
-      btn.closest('.st-rule').remove();
-      refreshEmpty();
+      const tr = e.target.closest('.st-rule');
+      if (!tr) return;
+      if (e.target.closest('.st-rm')) {
+        tr.remove();
+        refreshEmpty();
+        return;
+      }
+      if (e.target.closest('.st-up')) {
+        const prev = tr.previousElementSibling;
+        if (prev) tr.parentNode.insertBefore(tr, prev);
+        return;
+      }
+      if (e.target.closest('.st-down')) {
+        const next = tr.nextElementSibling;
+        if (next) tr.parentNode.insertBefore(next, tr);
+      }
     });
+
+    /** 把推荐结果填进表单：只填不保存，用户看得到「打算怎么分」再决定 */
+    const applyStrategyToForm = (strategy) => {
+      const s = strategy.smart || {};
+      mode = 'smart';
+      syncMode();
+      box.querySelector('#stDefault').value = s.defaultTarget || memberAliases[0] || '';
+      box.querySelector('#stClassifier').value = s.classifier || '';
+      box.querySelector('#stTimeout').value = s.timeoutMs ?? 2000;
+      box.querySelector('#stOnError').value = s.onError || 'default';
+      ruleBody.innerHTML = (s.rules || []).map(ruleRow).join('');
+      ruleBody.querySelectorAll('.st-rule').forEach(syncRuleRow);
+      refreshEmpty();
+    };
+
+    const suggestBtn = box.querySelector('#stSuggest');
+    const suggestWhy = box.querySelector('#stSuggestWhy');
+    suggestBtn.onclick = () =>
+      void guarded(async () => {
+        suggestBtn.disabled = true;
+        suggestBtn.textContent = '分析中…';
+        try {
+          const r = await call(api.comboStrategySuggest(comboName));
+          if (!r?.strategy) {
+            toast('warn', '建议先保持顺序', (r?.summary || []).join('；'));
+            return;
+          }
+          applyStrategyToForm(r.strategy);
+          suggestWhy.hidden = false;
+          suggestWhy.innerHTML = (r.summary || []).map((x) => `· ${esc(x)}`).join('<br>');
+          suggestBtn.textContent = '重新生成';
+        } finally {
+          suggestBtn.disabled = false;
+          if (suggestBtn.textContent === '分析中…') suggestBtn.textContent = '生成配置';
+        }
+      });
 
     void (async () => {
       try {
         const routes = await call(api.routeAliases());
-        const routeList = Array.isArray(routes) ? routes : [];
+        routeList = Array.isArray(routes) ? routes : [];
+        // 规则行先用成员填了下拉；路由清单到了再补外部路由（保持当前选中）
+        box.querySelectorAll('.st-target').forEach((sel) => {
+          const v = sel.value;
+          sel.innerHTML = targetOptions(v);
+        });
         const routeDl = box.querySelector('#stRouteAliases');
         if (routeDl) {
           routeDl.innerHTML = routeList

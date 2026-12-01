@@ -71,6 +71,7 @@ import {
   setComboStrategy,
 } from '../combo.js';
 import type { ComboStrategy } from '../types.js';
+import { suggestComboStrategy, type ComboSuggestion } from '../combo-suggest.js';
 import { useCombo, undoAppend } from '../appender.js';
 import { applyProfileToTarget } from '../targets/apply.js';
 import { gatewayChatUrl } from '../gateway/link.js';
@@ -1174,6 +1175,21 @@ export function setComboStrategyGui(
     ...(p.strategy ? { strategy: p.strategy } : {}),
     lint: lintCombo(root, name),
   };
+}
+
+/**
+ * 组合策略推荐：按成员命名推断图片 / 强模型 / 便宜模型，给出可直接保存的策略。
+ *
+ * 纯本地推断（`combo-suggest.ts`），不调用模型：配置推荐要即时、可预期、零成本。
+ */
+export function suggestComboStrategyGui(name: string): ComboSuggestion {
+  const root = getRoot();
+  const p = loadCombo(root, name);
+  return suggestComboStrategy({
+    name: p.name,
+    members: p.combo,
+    routeAliases: listRouteAliases(),
+  });
 }
 
 /**

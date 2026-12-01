@@ -230,7 +230,16 @@ export function lintStrategy(
   };
 
   if (!smart.classifier) {
-    issues.push({ level: 'error', where: 'classifier', message: '智能模式必须指定分类模型。' });
+    // 分类器只是「灰区兜底」：只要有一条带显式条件的规则，关键词就能定路，
+    // 其余请求走默认目标 —— 这是完全合法的简化用法，不该反复报警。
+    const hasExplicitRule = smart.rules.some(r => r.when);
+    if (!hasExplicitRule) {
+      issues.push({
+        level: 'error',
+        where: 'classifier',
+        message: '智能模式至少需要一条带条件的规则，或指定一个分类模型，否则无从判断。',
+      });
+    }
   } else if (!routes.has(smart.classifier.toLowerCase())) {
     issues.push({
       level: 'error',

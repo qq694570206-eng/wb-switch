@@ -74,6 +74,7 @@ import {
   listCombos,
   listRouteAliases,
   setComboStrategyGui,
+  suggestComboStrategyGui,
   markImageModel,
   moveComboBackend,
   removeComboBackend,
@@ -591,6 +592,7 @@ function registerIpc(): void {
   ipcMain.handle('wb:comboStrategySet', (_e, name: string, strategy: unknown) =>
     handle(() => setComboStrategyGui(name, (strategy ?? null) as import('../types.js').ComboStrategy | null)),
   );
+  ipcMain.handle('wb:comboStrategySuggest', (_e, name: string) => handle(() => suggestComboStrategyGui(name)));
   ipcMain.handle('wb:routeAliases', () => handle(() => listRouteAliases()));
   ipcMain.handle(
     'wb:comboCreate',

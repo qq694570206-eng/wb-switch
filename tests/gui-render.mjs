@@ -134,6 +134,25 @@ function modeClass(m) {
   ok('调度切换写后端', /api\.schedulingSet\(mode\)/.test(src));
 }
 
+// ── 4.6 组合策略：一键推荐 + 两列表格（2026-12-01 简化）──
+{
+  const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
+  ok('卡片有一键分流入口', src.includes('combo-suggest') && /api\.comboStrategySuggest\(name\)/.test(src));
+  ok('弹窗有「生成配置」按钮与理由区', src.includes('id="stSuggest"') && src.includes('id="stSuggestWhy"'));
+  ok('规则只暴露「当… / 用哪个成员」', src.includes('>当…<') && src.includes('>用这个成员<'));
+  ok('不再让用户填意图与优先级', !src.includes('st-intent') && !src.includes('st-priority'));
+  ok('条件类型可切换且按类型收起输入框', /class="input input-sm st-cond"/.test(src) && /function syncRuleRow|const syncRuleRow/.test(src));
+  ok('分类模型降为可选高级项', src.includes('高级：分类模型与兜底') && src.includes('留空则不调用'));
+  ok(
+    '保存不再强制分类模型（只要求可执行）',
+    !src.includes('智能模式必须有分类模型和默认目标') && src.includes('还没有分流规则'),
+    '旧校验会把「只按关键词分流」挡在门外',
+  );
+  ok('规则顺序可上下移（行号即优先级）', /class="icon-btn st-up"/.test(src) && /class="icon-btn st-down"/.test(src));
+  ok('切回顺序模式不静默清空规则', /payload = \{ mode: 'sequential', smart \}/.test(src));
+  ok('推荐条与条件行有样式', /\.st-suggest \{/.test(css) && /\.st-when-cell \{/.test(css));
+}
+
 // ── 5. 转换规则页已整块下线（2026-11-30 用户决定）──
 {
   ok('不再有 loadRules / renderRules', !/function (loadRules|renderRules)\(/.test(src), '规则页代码残留');
