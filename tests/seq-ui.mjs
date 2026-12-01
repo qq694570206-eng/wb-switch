@@ -196,6 +196,37 @@ try {
   check('冷却状态读到了', t.skipped, true);
   check('落盘模式没有成功率样本', t.successRate, null);
 
+  // ───────────── 4.55 成功率分子分母必须同口径 ─────────────
+  //
+  // successRate 来自 health（ok/(ok+fail)），而 okCount/failCount 是 seq 的计数器，
+  // 两套各记各的。早先界面显示「83% 88/110」，用户除一下发现是 80%，
+  // 属于凭空造出的矛盾数字。界面必须用 healthOk/healthFail 配 successRate。
+  check('health 计数缺省为 0', [t.healthOk, t.healthFail], [0, 0]);
+
+  // ───────────── 4.56 冷却已到期不该显示「剩 0 分」 ─────────────
+  //
+  // 网关 isAvailable 是 Date.now() >= cooldownUntil，到点就放行；
+  // circuit 字段要等下一次请求才翻回 closed。面板不能在这段窗口里
+  // 继续报「限流冷却 · 剩 0 分」——那是在说它不能用。
+  const nowMs = Date.now();
+  fs.writeFileSync(
+    SEQ_STATE,
+    JSON.stringify({
+      version: 1,
+      savedAt: new Date(nowMs).toISOString(),
+      states: {
+        // 已过期 5 分钟
+        'workbuddy/183/glm-5.3': { consecutive: 0, groups: 0, cooldownUntil: nowMs - 300_000, enterCount: 1 },
+      },
+    }),
+  );
+  panel = await S.getSequencePanel();
+  const expired = panel.backends.find((b) => b.key === 'workbuddy/183/glm-5.3');
+  check('过期冷却的剩余为 0', expired.cooldownRemainMs, 0);
+  check('过期冷却不再标记 skipped', expired.skipped, false);
+  // 落盘文件里没有 blockedUntil 时不能凭空造出「手动停用」
+  check('无 blockedUntil 时不判手动停用', expired.blocked, false);
+
   // ───────────── 4.6 错误短因归一（界面状态列直显） ─────────────
   const { summarizeBackendError } = await import('../dist/gui/image-gui.js');
   check('429 → 限流', summarizeBackendError('rate limit exceeded 429'), '限流（429）');

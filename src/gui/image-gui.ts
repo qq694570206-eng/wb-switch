@@ -101,6 +101,15 @@ export interface SequenceBackendView {
   lastError: string;
   /** 归一化后的中文失败原因（派生字段，供界面直显；空串 = 无记录） */
   errorText: string;
+  /**
+   * health 那一套的原始计数（ok / fail）。
+   *
+   * `successRate` 就是 `ok / (ok + fail)`，但 okCount/failCount 是 **seq 的**
+   * 计数器 —— 两套各记各的，数目不同。只显示「88% + 88/110」会让用户
+   * 除一下发现对不上（88/110 = 80%）。要么全用 health，要么全用 seq。
+   */
+  healthOk: number;
+  healthFail: number;
   /** 是否处于手动停用（区别于自动冷却） */
   blocked: boolean;
   /** 手动停用剩余毫秒 */
@@ -307,6 +316,8 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       successRate: null,
       lastError: '',
       errorText: '',
+      healthOk: 0,
+      healthFail: 0,
       blocked: false,
       blockedRemainMs: 0,
     };
@@ -390,6 +401,8 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       v.inflight = Math.max(0, Number(h.inflight) || 0);
       v.p95 = typeof h.p95 === 'number' && Number.isFinite(h.p95) ? h.p95 : null;
       v.successRate = typeof h.successRate === 'number' && Number.isFinite(h.successRate) ? h.successRate : null;
+      v.healthOk = Math.max(0, Number(h.ok) || 0);
+      v.healthFail = Math.max(0, Number(h.fail) || 0);
       v.lastError = typeof h.lastError === 'string' ? h.lastError : '';
       byKey.set(h.key, v);
     }

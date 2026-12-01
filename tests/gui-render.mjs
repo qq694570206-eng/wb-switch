@@ -503,6 +503,16 @@ function modeClass(m) {
     '「限流冷却」不告诉用户为什么，等于只有一半信息',
   );
   ok('成功率用百分数而非「成/败」两列', /seq-rate/.test(src) && /Math\.round\(v\.successRate \* 100\)/.test(src));
+  ok(
+    '成功率分子分母同口径（都用 health 计数）',
+    /healthOk/.test(src) && !/\$\{v\.okCount \|\| 0\}\/\$\{total\}/.test(src),
+    '用 seq 的 okCount 配 health 的 successRate，会出现 83% 88/110 这种算不回去的数字',
+  );
+  ok(
+    '冷却到期不再显示「剩 0 分」',
+    /v\.circuit === 'cooldown' && remain > 0/.test(src) && /v\.circuit === 'open' && remain > 0/.test(src),
+    '网关到点就放行，面板报「剩 0 分」等于说它不能用',
+  );
   ok('无样本时显示「无数据」而不是 0%', /无数据/.test(src));
   ok('点行展开细节', /seq-detail/.test(src) && /nextElementSibling/.test(src) && /tipsOf/.test(src));
   ok('筛选无结果有空状态提示', /没有匹配的后端/.test(src));

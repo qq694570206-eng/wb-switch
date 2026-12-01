@@ -3892,8 +3892,16 @@
     function kindOf(v) {
       if (v.blocked) return 'blocked';
       if (v.skipped) return 'cooling';
-      if (v.circuit === 'cooldown') return 'limited';
-      if (v.circuit === 'open') return 'circuit';
+      /**
+       * 冷却/熔断的剩余时间已归零时，不再算「不可用」。
+       *
+       * 网关的 `isAvailable()` 是 `Date.now() >= cooldownUntil`，到点就放行；
+       * 但 circuit 字段要等下一次请求才翻回 closed。中间这段窗口里如果照旧
+       * 显示「限流冷却 · 剩 0 分」，用户会以为还不能用（实测截图里三条都这样）。
+       */
+      const remain = Number(v.circuitRemainMs) || 0;
+      if (v.circuit === 'cooldown' && remain > 0) return 'limited';
+      if (v.circuit === 'open' && remain > 0) return 'circuit';
       if (v.circuit === 'half-open') return 'halfopen';
       if (v.consecutive > 0 || v.consecutiveFails > 0 || v.groups > 0) return 'counting';
       if (!v.inRoutes) return 'dead';
@@ -3922,13 +3930,20 @@
       return '<span class="pill ok">正常</span>';
     }
 
-    /** 成功率：数字在前、原始成败在后；样本为空时不要假装 0% */
+    /**
+     * 成功率：百分数 + 原始成败。
+     *
+     * 分子分母必须与百分数同口径（都用 health 的 ok/fail）。曾经用 seq 的
+     * okCount/failCount 配 health 的 successRate，出现「83% 88/110」这种
+     * 自己除一下就对不上的显示（88/110 = 80%）。
+     */
     function rateCell(v) {
       if (typeof v.successRate !== 'number') return '<span class="dim">无数据</span>';
       const pct = Math.round(v.successRate * 100);
       const tone = pct >= 95 ? 'ok' : pct >= 80 ? '' : 'err';
-      const total = (v.okCount || 0) + (v.failCount || 0);
-      return `<span class="seq-rate ${tone}">${pct}%</span> <span class="dim">${v.okCount || 0}/${total}</span>`;
+      const total = (v.healthOk || 0) + (v.healthFail || 0);
+      const detail = total > 0 ? ` <span class="dim">${v.healthOk || 0}/${total}</span>` : '';
+      return `<span class="seq-rate ${tone}">${pct}%</span>${detail}`;
     }
 
     const tipsOf = (v) => [
