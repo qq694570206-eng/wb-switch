@@ -12,7 +12,7 @@ export function printHelp(): void {
   const b = (s: string) => c.bold(s);
   const g = (s: string) => c.gray(s);
   process.stdout.write(`
-${b('wb-switch')} ${g(`v${VERSION}`)} — 模型源切换（WorkBuddy / Codex）
+${b('wb-switch')} ${g(`v${VERSION}`)} — 模型源切换（WorkBuddy / Codex / Claude Code）
 
 ${b('用法')}
   wb-switch                        ${g('交互式选择源并立即切换')}
@@ -23,9 +23,9 @@ ${b('用法')}
   wb-switch show <名称>            ${g('查看某个源的模型明细')}
   wb-switch diff <名称>            ${g('对比源与当前 models.json 的差异')}
 
-${b('目标工具（WorkBuddy / Codex）')}
+${b('目标工具（WorkBuddy / Codex / Claude Code）')}
   wb-switch targets                ${g('列出全部目标工具，标记当前项')}
-  wb-switch targets use <id>       ${g('切换目标工具（workbuddy | codex）')}
+  wb-switch targets use <id>       ${g('切换目标工具（workbuddy | codex | claude）')}
   wb-switch --target <id> <命令>   ${g('临时指定目标工具，不改全局设置')}
 
 ${b('源管理')}
@@ -69,7 +69,7 @@ ${b('备份与自检')}
 
 ${b('常用选项')}
   -d, --config-dir <目录>          ${g('指定 WorkBuddy 配置目录（默认 %USERPROFILE%\\.workbuddy）')}
-  -t, --target <id>               ${g('指定目标工具：workbuddy | codex（默认取既有设置）')}
+  -t, --target <id>               ${g('指定目标工具：workbuddy | codex | claude（默认取既有设置）')}
   -y, --yes                        ${g('跳过确认')}
   -n, --dry-run                    ${g('只演算不写入')}
   -f, --force                      ${g('内容一致时也强制重写')}

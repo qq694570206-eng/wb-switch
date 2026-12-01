@@ -114,8 +114,16 @@ import type { SeqConfig } from '../gateway/sequence.js';
 import type { VendorTemplate } from './templates.js';
 import { listProfileNames } from '../profiles.js';
 import { readState } from '../state.js';
+import { VERSION } from '../version.js';
 
-const APP_VERSION = app.getVersion();
+/**
+ * 界面显示的版本号。
+ *
+ * 不用 `app.getVersion()`：它在「以单个 js 文件启动」（`electron build/app/main.cjs`，
+ * 截图回归和本地调试就是这种）时返回的是 **Electron 自己的版本**（v45.0.0），
+ * 而不是产品版本。以 src/version.ts 为准 —— 那里与 package.json 一起升级。
+ */
+const APP_VERSION = VERSION;
 
 interface Ok<T> {
   ok: true;
@@ -187,8 +195,13 @@ function createWindow(): void {
 
   // 开发辅助：设置 WB_GUI_SHOT=<png 路径> 时截图后自动退出，用于界面回归。
   // 可选 WB_GUI_SCRIPT 在截图前注入一段 JS（点击按钮、切换页面等）。
+  // 可选 WB_GUI_SIZE="宽x高" 调整截图时的窗口尺寸（只为出图好看，产品默认尺寸不变）。
   const shotPath = process.env.WB_GUI_SHOT;
   if (shotPath) {
+    const size = /^(\d+)x(\d+)$/.exec(process.env.WB_GUI_SIZE || '');
+    if (size) {
+      mainWindow.setContentSize(Number(size[1]), Number(size[2]));
+    }
     mainWindow.webContents.on('console-message', (...args: unknown[]) => {
       const detail = args[1];
       const text =
