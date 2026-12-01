@@ -903,6 +903,18 @@
     } catch (err) {
       reportError(err);
     }
+    // 网关状态卡在本页顶部：真实探活（图片页不再持有它）。
+    // imageOverview 里带探活结果，缓存够新就直接画，否则补拉一次。
+    if (imageCache) {
+      renderGatewayCard();
+    } else {
+      try {
+        imageCache = await call(api.imageOverview());
+        renderGatewayCard();
+      } catch {
+        /* 探活失败时卡片保持「检查中…」，点「重新检测」可重试 */
+      }
+    }
   }
 
   function renderDoctor() {
@@ -3492,18 +3504,19 @@
     $('#btnComboRefresh').onclick = () => void loadCombos();
     $('#btnComboNew').onclick = () => openComboNewModal();
     $('#btnImageRefresh').onclick = () => void loadImage();
+    // 网关启动/重启：按钮在「自检」页，刷新的是那一页的网关状态卡
     $('#btnGwStart').onclick = () => {
       void guarded(async () => {
         const r = await call(api.gatewayStart());
         toast(r.ok ? 'ok' : 'err', r.message);
-        await loadImage();
+        await loadDoctor();
       });
     };
     $('#btnGwRestart').onclick = () => {
       void guarded(async () => {
         const r = await call(api.gatewayRestart());
         toast(r.ok ? 'ok' : 'err', r.message);
-        await loadImage();
+        await loadDoctor();
       });
     };
     $('#btnMcpInstall').onclick = () => {
@@ -5616,25 +5629,29 @@
     void loadMcp();
   }
 
+  /** 渲染网关状态卡（在「自检」页顶部；网关是全局组件，不属于图片页） */
+  function renderGatewayCard() {
+    if (!imageCache) return;
+    const gwTitle = $('#gwTitle');
+    const gwSub = $('#gwSub');
+    if (!gwTitle || !gwSub) return;
+    const running = Boolean(imageCache.gatewayRunning);
+    const port = imageCache.gatewayPort || '—';
+    gwTitle.innerHTML =
+      `<span class="mcp-dot ${running ? 'ok' : 'bad'}"></span>` +
+      (running ? '网关运行中' : '网关未运行') +
+      `<span class="mcp-name">127.0.0.1:${esc(port)}</span>`;
+    gwSub.textContent = running
+      ? `组合调度 / 协议转换 / 图片生成 / MCP 全部经此网关转发 · 图片路由 ${imageCache.routes.length} 条`
+      : '点「启动网关」拉起；若提示端口占用，点「重启网关」清理陈旧进程';
+  }
+
   function renderImage() {
     if (!imageCache) return;
     $('#imgRouteCount').textContent = imageCache.routes.length;
     $('#imgModelCount').textContent = imageCache.models.length;
 
-    // 网关状态卡：真实探活结果 + 端口
-    const gwTitle = $('#gwTitle');
-    const gwSub = $('#gwSub');
-    if (gwTitle && gwSub) {
-      const running = Boolean(imageCache.gatewayRunning);
-      const port = imageCache.gatewayPort || '—';
-      gwTitle.innerHTML =
-        `<span class="mcp-dot ${running ? 'ok' : 'bad'}"></span>` +
-        (running ? '网关运行中' : '网关未运行') +
-        `<span class="mcp-name">127.0.0.1:${esc(port)}</span>`;
-      gwSub.textContent = running
-        ? `图片生成 / MCP 全部经此网关转发 · ${imageCache.routes.length} 条路由`
-        : '点「启动网关」拉起；若提示端口占用，点「重启网关」清理陈旧进程';
-    }
+    renderGatewayCard();
 
     const rl = $('#imageRouteList');
     rl.innerHTML = imageCache.routes.length

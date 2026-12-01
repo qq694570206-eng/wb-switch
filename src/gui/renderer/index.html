@@ -178,6 +178,22 @@
               <button class="btn btn-primary" id="btnRerunDoctor">重新检测</button>
             </div>
           </header>
+
+          <!-- 网关是全局组件：组合调度、协议转换、图片生成都走它，不属于图片页。
+               状态卡放在自检页顶部 —— 这里本来就是「一切是否正常」的入口。 -->
+          <div class="section-head"><h2>网关状态</h2></div>
+          <div class="row-card gw-card">
+            <div class="rc-main">
+              <div class="rc-title" id="gwTitle">检查中…</div>
+              <div class="rc-sub" id="gwSub">本地网关（127.0.0.1）：组合调度 / 协议转换 / 图片生成 / MCP 全部经它转发</div>
+            </div>
+            <div class="mc-actions">
+              <button class="btn btn-quiet btn-sm" id="btnGwRestart">重启网关</button>
+              <button class="btn btn-primary btn-sm" id="btnGwStart">启动网关</button>
+            </div>
+          </div>
+
+          <div class="section-head"><h2>检查项</h2></div>
           <div id="doctorList" class="stack"></div>
         </section>
 
@@ -292,18 +308,6 @@
             <div class="mc-actions">
               <button class="btn btn-quiet btn-sm" id="btnMcpCopy">复制配置</button>
               <button class="btn btn-primary btn-sm" id="btnMcpInstall">写入 / 修复配置</button>
-            </div>
-          </div>
-
-          <div class="section-head"><h2>网关状态</h2></div>
-          <div class="row-card gw-card">
-            <div class="rc-main">
-              <div class="rc-title" id="gwTitle">检查中…</div>
-              <div class="rc-sub" id="gwSub">图片生成都走本地网关（127.0.0.1），先确认它在跑</div>
-            </div>
-            <div class="mc-actions">
-              <button class="btn btn-quiet btn-sm" id="btnGwRestart">重启网关</button>
-              <button class="btn btn-primary btn-sm" id="btnGwStart">启动网关</button>
             </div>
           </div>
 

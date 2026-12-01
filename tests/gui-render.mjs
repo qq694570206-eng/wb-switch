@@ -632,6 +632,23 @@ function modeClass(m) {
   );
 }
 
+// ── 19. 网关状态卡在自检页，不在图片页 ──
+{
+  // 网关是全局组件（组合调度 / 协议转换 / 图片生成 / MCP 都走它），
+  // 不属于图片页。用户反馈：在图片页看到「网关状态」很奇怪。
+  const html = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html'), 'utf8');
+  const doctorStart = html.indexOf('<section class="view" id="view-doctor"');
+  const doctorEnd = html.indexOf('</section>', doctorStart);
+  const imageStart = html.indexOf('<section class="view" id="view-image"');
+  const imageEnd = html.indexOf('</section>', imageStart);
+  ok('网关状态卡在自检页（view-doctor）里', doctorStart >= 0 && html.slice(doctorStart, doctorEnd).includes('id="gwTitle"'));
+  ok('网关状态卡不在图片页（view-image）里', imageStart >= 0 && !html.slice(imageStart, imageEnd).includes('id="gwTitle"'));
+  ok(
+    '启动/重启按钮刷新的是自检页（loadDoctor），不是图片页',
+    /btnGwStart[\s\S]{0,260}loadDoctor\(\)/.test(src),
+  );
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;
