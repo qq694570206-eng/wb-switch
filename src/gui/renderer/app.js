@@ -4129,30 +4129,45 @@
             流式请求在等首字节期间会发心跳保活，思考型模型再慢也不会被客户端误判成「已取消」。
           </div>
           <div class="seq-form">
-            <label class="seq-field">连续异常
-              <span class="seq-input"><input class="input input-sm" id="seqGroupSize" type="number" min="1" max="999" value="${cfg.groupSize}"><em>次 = 1 组</em></span>
-            </label>
-            <label class="seq-field">异常组阈值
-              <span class="seq-input"><input class="input input-sm" id="seqGroupThreshold" type="number" min="1" max="99" value="${cfg.groupThreshold}"><em>组后停用</em></span>
-            </label>
-            <label class="seq-field">停用时长
-              <span class="seq-input"><input class="input input-sm" id="seqCooldownMin" type="number" min="1" max="1440" value="${cooldownMin}"><em>分钟</em></span>
-            </label>
-            <label class="seq-field">冷却抖动
-              <span class="seq-input"><input class="input input-sm" id="seqJitterPct" type="number" min="0" max="50" step="1" value="${jitterPct}"><em>%</em></span>
-            </label>
-            <label class="seq-field" title="发完请求后等上游吐出第一个字节的上限。思考型模型/长上下文常要 20~40s，压太短会被当成失败（界面会显示「用户已取消」）">首字节超时
-              <span class="seq-input"><input class="input input-sm" id="seqFirstByteSec" type="number" min="1" max="3600" value="${Math.round((d.timeouts?.firstByteTimeoutMs ?? 45000) / 1000)}"><em>秒</em></span>
-            </label>
-            <label class="seq-field" title="建连（TCP/TLS 握手）超时。连不上说明后端不可达，快速换下一个源">建连超时
-              <span class="seq-input"><input class="input input-sm" id="seqConnectSec" type="number" min="1" max="300" value="${Math.round((d.timeouts?.connectTimeoutMs ?? 10000) / 1000)}"><em>秒</em></span>
-            </label>
-            <label class="seq-field" title="遇到 429 限流时的原地重试次数。只在「后面没有可切换成员」时才会真的等：有备胎就零延迟切换，干等只会拖慢。0 = 关闭（立刻切换）">429 重试
-              <span class="seq-input"><input class="input input-sm" id="seqRateRetry" type="number" min="0" max="5" value="${d.rate?.retries ?? 1}"><em>次</em></span>
-            </label>
-            <label class="seq-field" title="单次等待上限。上游 Retry-After 超过它就放弃等待，直接切换或返回错误（等 30 秒不如让客户端早知道）">429 等待上限
-              <span class="seq-input"><input class="input input-sm" id="seqRateMaxWaitSec" type="number" min="1" max="60" value="${Math.round((d.rate?.maxWaitMs ?? 5000) / 1000)}"><em>秒</em></span>
-            </label>
+            <div class="seq-fgroup">
+              <div class="seq-fgroup-head">失败计数与冷却</div>
+              <div class="seq-fgroup-body">
+                <label class="seq-field">连续异常
+                  <span class="seq-input"><input class="input input-sm" id="seqGroupSize" type="number" min="1" max="999" value="${cfg.groupSize}"><em>次 = 1 组</em></span>
+                </label>
+                <label class="seq-field">异常组阈值
+                  <span class="seq-input"><input class="input input-sm" id="seqGroupThreshold" type="number" min="1" max="99" value="${cfg.groupThreshold}"><em>组后停用</em></span>
+                </label>
+                <label class="seq-field">停用时长
+                  <span class="seq-input"><input class="input input-sm" id="seqCooldownMin" type="number" min="1" max="1440" value="${cooldownMin}"><em>分钟</em></span>
+                </label>
+                <label class="seq-field">冷却抖动
+                  <span class="seq-input"><input class="input input-sm" id="seqJitterPct" type="number" min="0" max="50" step="1" value="${jitterPct}"><em>%</em></span>
+                </label>
+              </div>
+            </div>
+            <div class="seq-fgroup">
+              <div class="seq-fgroup-head">超时</div>
+              <div class="seq-fgroup-body">
+                <label class="seq-field" title="发完请求后等上游吐出第一个字节的上限。思考型模型/长上下文常要 20~40s，压太短会被当成失败（界面会显示「用户已取消」）">首字节超时
+                  <span class="seq-input"><input class="input input-sm" id="seqFirstByteSec" type="number" min="1" max="3600" value="${Math.round((d.timeouts?.firstByteTimeoutMs ?? 45000) / 1000)}"><em>秒</em></span>
+                </label>
+                <label class="seq-field" title="建连（TCP/TLS 握手）超时。连不上说明后端不可达，快速换下一个源">建连超时
+                  <span class="seq-input"><input class="input input-sm" id="seqConnectSec" type="number" min="1" max="300" value="${Math.round((d.timeouts?.connectTimeoutMs ?? 10000) / 1000)}"><em>秒</em></span>
+                </label>
+              </div>
+            </div>
+            <div class="seq-fgroup">
+              <div class="seq-fgroup-head">429 限流</div>
+              <div class="seq-fgroup-body">
+                <label class="seq-field" title="遇到 429 限流时的原地重试次数。只在「后面没有可切换成员」时才会真的等：有备胎就零延迟切换，干等只会拖慢。0 = 关闭（立刻切换）">重试次数
+                  <span class="seq-input"><input class="input input-sm" id="seqRateRetry" type="number" min="0" max="5" value="${d.rate?.retries ?? 1}"><em>次</em></span>
+                </label>
+                <label class="seq-field" title="单次等待上限。上游 Retry-After 超过它就放弃等待，直接切换或返回错误（等 30 秒不如让客户端早知道）">等待上限
+                  <span class="seq-input"><input class="input input-sm" id="seqRateMaxWaitSec" type="number" min="1" max="60" value="${Math.round((d.rate?.maxWaitMs ?? 5000) / 1000)}"><em>秒</em></span>
+                </label>
+              </div>
+            </div>
             <div class="seq-btns">
               <button class="btn btn-primary btn-sm" id="seqSave">保存</button>
               <button class="btn btn-quiet btn-sm" id="seqDefaults">填入默认</button>

@@ -546,6 +546,70 @@ function modeClass(m) {
   ok('「添加模型」是整行虚线按钮', /\.editor-add \{[\s\S]{0,200}border: 1px dashed/.test(css));
 }
 
+// ── 16. 模板里用到的 class 必须在样式表里有定义 ──
+{
+  // 背景：界面反复出现「这一块和那一块糊在一起」，根因之一是模板里写了
+  // 类名（如 .ccs-group、.input-sm、.form-check），样式表里却根本没定义，
+  // 于是这些容器/控件完全没有边框和底色，只能靠裸间距区分。
+  // 这里把「模板静态 class」与「CSS 已定义 class」做差集，逐个白名单掉
+  // 纯行为钩子（只给 JS 查节点用、不需要视觉样式）。
+  const cssText = fs
+    .readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  const defined = new Set(
+    [...cssText.matchAll(/\.([a-zA-Z][\w-]*)/g)].map((m) => m[1]),
+  );
+  const usedStatic = new Set();
+  for (const m of src.matchAll(/class="([^"\n]{2,200})"/g)) {
+    const rawCls = m[1];
+    if (rawCls.includes('$')) continue; // 跳过含插值的动态类名
+    for (const c of rawCls.split(/\s+/)) {
+      if (/^[a-z][\w-]*$/.test(c)) usedStatic.add(c);
+    }
+  }
+  // 纯 JS 钩子：只用于 querySelector / 状态类增删，刻意没有视觉样式。
+  // 少数是「共用基类样式 + 修饰类只做选择器」（如 .chain-up/.chain-rm 的
+  // 外观全由 .chain-btn 提供），也放这里 —— 判定标准是「自身不承载视觉」。
+  const HOOks = new Set([
+    'combo-add', 'combo-add-backend', 'combo-alias', 'combo-apply', 'combo-card',
+    'combo-del', 'combo-del-member', 'combo-edit', 'combo-strategy-btn',
+    'combo-suggest', 'combo-test', 'combo-undo', 'image-model-card',
+    'image-route-card', 'img-route-del', 'img-unmark', 'ir-backend',
+    'mr-alias', 'mr-del', 'mr-model', 'mr-profile', 'seq-group', 'seq-model',
+    'st-adv', 'st-down', 'st-kind', 'st-long', 'st-rm', 'st-rule', 'st-up',
+    'diff-chg', 'diff-same',
+    'chain-up', 'chain-rm',
+  ]);
+  const missing = [...usedStatic].filter((c) => !defined.has(c) && !HOOks.has(c));
+  ok(
+    '模板用到的 class 都有样式定义',
+    missing.length === 0,
+    `未定义：${missing.join(', ')}（裸容器 = 没有边框底色，容易和相邻区块糊在一起）`,
+  );
+  ok('紧凑输入框 input-sm 有定义（成员行/调度表单在用）', defined.has('input-sm'));
+  ok('CC Switch 分组有容器样式', defined.has('ccs-group'));
+  ok('调度参数分组有容器样式', defined.has('seq-fgroup'));
+}
+
+// ── 17. 调度参数卡片：分组等高 + 按钮独占一行 ──
+{
+  // 这两条都是实际截图量出来的问题：
+  //  · align-items:flex-end 会让「4 项组」和「2 项组」底对齐 → 小标题错位
+  //  · .seq-form 从 grid 改 flex 后，.seq-btns 的 grid-column:1/-1 失效 →
+  //    按钮挤到第三张卡片右边，看起来像卡片的一部分
+  const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
+  ok(
+    '三张参数卡等高，小标题在同一水平线',
+    /\.seq-form \{[\s\S]{0,300}align-items: stretch/.test(css),
+    '改回 flex-end 会让 2 项组的标题比 4 项组低一截',
+  );
+  ok(
+    '保存按钮组独占一行（flex 下不用 grid-column）',
+    /\.seq-btns \{[\s\S]{0,200}flex: 0 0 100%/.test(css) && !/\.seq-btns \{[\s\S]{0,200}grid-column/.test(css),
+    '父级是 flex，grid-column 不生效，按钮会挤在卡片右边',
+  );
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

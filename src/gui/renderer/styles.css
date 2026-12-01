@@ -1103,6 +1103,17 @@ button {
   font-family: var(--mono);
   font-size: 12.5px;
 }
+/* 紧凑输入框：成员行、调度表单、规则表里一行要放好几个控件时用。
+   之前模板里一直在写 input-sm，但样式表里根本没有这个类 —— 于是这些地方
+   实际用的是默认高度（8px 内边距 + 13px 字号），一行三四个就撑得很高。 */
+.input-sm {
+  padding: 5px 8px;
+  font-size: 12px;
+  border-radius: var(--radius-xs);
+}
+select.input-sm {
+  padding: 5px 6px;
+}
 .textarea {
   resize: vertical;
   min-height: 62px;
@@ -1976,12 +1987,22 @@ body.is-busy .btn:not(.icon-btn) {
   flex-direction: column;
   gap: 12px;
 }
+/* 分组容器：之前 .ccs-group 根本没有任何样式，于是「Claude Code 组」和
+   「Codex 组」的 provider 行首尾相接连成一片，分不清哪行属于哪个客户端。 */
+.ccs-group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--panel);
+}
 .ccs-group-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 2px 2px 6px;
+  padding: 7px 10px;
   font-size: 12.5px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-soft);
 }
 .ccs-group-head label {
   display: inline-flex;
@@ -2001,6 +2022,13 @@ body.is-busy .btn:not(.icon-btn) {
 }
 .ccs-row:hover {
   background: var(--panel-soft);
+}
+/* 组内相邻行之间加极淡分隔线，同一组里多个 provider 也能一行一行数清 */
+.ccs-row + .ccs-row {
+  border-top: 1px solid var(--line-soft);
+}
+.ccs-row.is-dup {
+  opacity: 0.62;
 }
 .ccs-name {
   font-weight: 550;
@@ -2147,13 +2175,38 @@ body.is-busy .btn:not(.icon-btn) {
   gap: 10px;
   margin-bottom: 16px;
 }
-/* 参数用固定列数的网格：flex-wrap 会让第 7 项挤在首行末尾、第 8 项单独掉到下一行 */
+/* 参数区：按语义分成三组（失败计数与冷却 / 超时 / 429 限流）。
+   原先 8 项平铺成一个 4 列网格，看不出「哪几个参数是一回事」——
+   首字节超时和「几组后停用」长得一样，只能逐个读标签。 */
 .seq-form {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  align-items: end;
-  gap: 12px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  /* 拉齐等高而不是 align-items:flex-end —— 三组字段数不同（4 项 vs 2 项），
+     底对齐会让「超时」「429 限流」的小标题比「失败计数与冷却」低一截，
+     三张卡看起来像错位的。拉齐后标题在同一水平线，分组关系一眼能读。 */
+  align-items: stretch;
+  gap: 14px;
   margin-top: 12px;
+}
+.seq-fgroup {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 9px 11px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--panel-soft);
+}
+.seq-fgroup-head {
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+.seq-fgroup-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 12px;
 }
 /* 卡片标题行：标题 + 右侧模式切换（合并两个「调度策略」卡片后新增） */
 .seq-card .rc-head {
@@ -2205,16 +2258,19 @@ body.is-busy .btn:not(.icon-btn) {
   color: var(--ink-3);
   white-space: nowrap;
 }
+/* 按钮组独占一行：.seq-form 已改成 flex，grid-column 不再生效，
+   改用 flex-basis:100% 把它顶到下一行并靠右。 */
 .seq-btns {
-  grid-column: 1 / -1;
+  flex: 0 0 100%;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  margin-top: 2px;
 }
-/* 窄窗口：两列，输入框仍然放得下 */
+/* 窄窗口：参数分组各占整行，两列网格在组内也保留 */
 @media (max-width: 900px) {
-  .seq-form {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .seq-fgroup {
+    flex-basis: 100%;
   }
 }
 .seq-meta {
@@ -3234,4 +3290,24 @@ body.is-busy .btn:not(.icon-btn) {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* 带勾选的表单行（如「添加后立即嗅探协议」）：类名一直在用但没定义，
+   结果是普通 13px 文本贴着上边距，和上面字段挤在一起。 */
+.form-check {
+  margin-top: 2px;
+}
+.form-check label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.form-check input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
 }
