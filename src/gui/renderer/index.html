@@ -192,6 +192,17 @@
           <div class="stack">
             <div class="row-card">
               <div class="rc-main">
+                <div class="rc-title">导入导出文件</div>
+                <div class="rc-sub">
+                  选择本工具导出的 <code>源名-models.json</code>（单个源导出或批量导出的都行），作为一个新源导入。
+                  也支持把任意 models.json 格式的文件导入进来。快捷键 Ctrl+I，或直接把文件拖进窗口。
+                </div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btnImportFile">选择文件导入</button>
+            </div>
+
+            <div class="row-card">
+              <div class="rc-main">
                 <div class="rc-title">迁移旧版 sources.json</div>
                 <div class="rc-sub" id="migrateSub">
                   旧版 wbs 用的是单文件 sources.json，这里可以一次性拆成多个源

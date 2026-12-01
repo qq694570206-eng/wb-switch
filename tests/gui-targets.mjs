@@ -274,6 +274,57 @@ setActiveTarget(readCurrentTarget(wbSwitchHome()));
   ok('协议代理对 Codex 返回 null', r === null);
 }
 
+// ───────────── 13. 导出 → 导入 round-trip（自家的导出文件必须能导回来） ─────────────
+// 界面上有「导出」（单源 / 批量）、「导入导出文件」入口和 Ctrl+I、拖拽。
+// 这条链路断了 = 导出的文件自己都读不回来。
+{
+  const svc = await import('../dist/gui/service.js');
+  // 造一个带全字段（extra / reasoning / sourceId）的源
+  const srcModels = [
+    {
+      id: 'rt-a', name: 'rt-a', vendor: 'Custom',
+      url: 'https://rt.example.com/v1/chat/completions', apiKey: 'oc_sk_rt-000000000000000000000',
+      supportsToolCall: true, supportsImages: false, supportsReasoning: false,
+      wireProtocol: 'chat',
+    },
+    {
+      id: 'rt-b', name: 'rt-b', vendor: 'Custom',
+      url: 'https://rt.example.com/v1/chat/completions', apiKey: 'oc_sk_rt-000000000000000000000',
+      supportsToolCall: true, supportsImages: true, supportsReasoning: true,
+      wireProtocol: 'anthropic',
+      reasoning: { supportedEfforts: ['low', 'high'] },
+    },
+  ];
+  const { saveProfile } = await import('../dist/profiles.js');
+  saveProfile(process.env.WB_CONFIG_DIR, { name: 'rt-src', models: srcModels });
+
+  // 导出（和界面「导出」「批量导出」同一个函数）
+  const dest = path.join(TMP, 'rt-src-models.json');
+  const ex = svc.exportProfile('rt-src', dest);
+  ok('导出成功且计数正确', ex.modelCount === 2 && fs.existsSync(dest), JSON.stringify(ex));
+
+  // 导出的文件就是纯模型数组（models.json 格式），不是 profile 包装
+  const raw = JSON.parse(fs.readFileSync(dest, 'utf8'));
+  ok('导出文件是模型数组（可被 loadModels 读回）', Array.isArray(raw) && raw.length === 2);
+
+  // 导回来（和「导入导出文件」/ Ctrl+I / 拖拽同一个函数）
+  const im = svc.importProfile(dest, 'rt-back');
+  ok('导入成功且计数正确', im.name === 'rt-back' && im.modelCount === 2, JSON.stringify(im));
+
+  // 字段一个不丢（导出→导入往返保真）
+  const { loadProfile } = await import('../dist/profiles.js');
+  const back = loadProfile(process.env.WB_CONFIG_DIR, 'rt-back');
+  const norm = (ms) => ms.map((m) => JSON.stringify(m, Object.keys(m).sort()));
+  ok('round-trip 后模型字段无损', norm(back.models).join('|') === norm(srcModels).join('|'),
+     JSON.stringify(back.models));
+  ok('reasoning 档位保留', back.models[1]?.reasoning?.supportedEfforts?.join(',') === 'low,high');
+
+  // 重名导入要报错（不是静默覆盖）
+  let dup = '';
+  try { svc.importProfile(dest, 'rt-back'); } catch (err) { dup = err.message; }
+  ok('重名导入被拒绝', dup.includes('已存在'), dup);
+}
+
 // 收尾：切回 workbuddy，避免影响其它测试的模块级状态
 switchTargetTool('workbuddy');
 

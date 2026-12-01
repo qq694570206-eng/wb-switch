@@ -610,6 +610,28 @@ function modeClass(m) {
   );
 }
 
+// ── 18. 导出文件必须有显眼入口能导回来 ──
+{
+  // 背景：界面一直有「导出」（单源 / 批量），但导入只有 Ctrl+I 快捷键和
+  // 拖拽两个隐形入口 ——「导出的文件怎么再进来」在界面上找不到答案。
+  // 这里锁两件事：导入页签有显式入口按钮；按钮真的接到 doImport 流程上。
+  const html = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'index.html'), 'utf8');
+  ok(
+    '「导入」页签有「导入导出文件」入口（btnImportFile）',
+    /id="btnImportFile"/.test(html) && /选择文件导入/.test(html),
+    '只有 Ctrl+I / 拖拽的话，用户不知道导出的文件还能怎么进来',
+  );
+  ok(
+    '入口按钮接到了导入流程（doImport）',
+    /\$\('#btnImportFile'\)\.onclick = \(\) => void doImport\(\)/.test(src),
+    '按钮存在但没接线 = 点了没反应',
+  );
+  ok(
+    '入口在导入页签里（view-import），不是藏在别处',
+    /<section class="view" id="view-import"[\s\S]{0,900}id="btnImportFile"/.test(html),
+  );
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;

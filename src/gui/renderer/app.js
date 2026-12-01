@@ -3571,6 +3571,8 @@
     // 导入与迁移
     $('#btnMigrate').onclick = () => void doMigrate();
     $('#btnCcsScan').onclick = () => void openCcsImport();
+    // 导入本工具导出的源文件（与 Ctrl+I / 拖拽同一条路径）
+    $('#btnImportFile').onclick = () => void doImport();
 
     $('#modalClose').onclick = closeModal;
     $('#overlay').addEventListener('mousedown', (e) => {
