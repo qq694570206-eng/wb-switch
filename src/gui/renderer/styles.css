@@ -1160,23 +1160,110 @@ button {
   cursor: pointer;
 }
 
+/* ───────────── 模型编辑块：分层配色 ─────────────
+   之前输入框和卡片底色同为 --panel-soft、边框同为 --line，三层糊在一起：
+   分不清「这一组字段属于哪个模型」「哪个框对应哪个标签」。
+   现在按 弹窗白底 → 卡片浅底+实边 → 字段分组白底 → 输入框白底细框
+   四层拉开，靠明度差和边框粗细区分归属。 */
 .editor-block {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  padding: 14px;
-  margin-bottom: 10px;
+  padding: 0 14px 14px;
+  margin-bottom: 14px;
   background: var(--panel-soft);
 }
 .editor-block .eb-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
+  gap: 8px;
+  justify-content: flex-start;
+  margin: 0 -14px 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--panel);
+}
+.editor-block .eb-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 .editor-block .eb-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-2);
+}
+.editor-block .eb-id-hint {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editor-block [data-del] {
+  margin-left: auto;
+  flex: none;
+}
+
+/* 字段分组：每组一张白卡，组头上方留出呼吸 */
+.eb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 10px 12px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+}
+.eb-group:last-child {
+  margin-bottom: 0;
+}
+/* 组内间距交给 .eb-group 的 gap，避免每个 form-row 自带的 margin 造成首尾不均 */
+.eb-group .form-row,
+.eb-group .grid-2 > .form-row {
+  margin-bottom: 0;
+}
+.eb-group .hint-text {
+  margin-top: -2px;
+}
+.eb-group-head {
+  margin-bottom: -2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+  text-transform: uppercase;
+}
+/* 开关组用浅底托，和上面的输入区再分一层 */
+.eb-group-flags {
+  padding-bottom: 6px;
+  background: var(--panel-soft);
+  border-style: dashed;
+}
+.eb-group-flags .checks {
+  margin-top: 0;
+}
+
+/* 卡片内的输入框：白底 + 比组边框更深的线，从组底色里跳出来 */
+.editor-block .input {
+  background: var(--panel);
+  border-color: var(--line);
+}
+.editor-block .eb-group-flags .input {
+  background: var(--panel);
 }
 
 .preview-list {
@@ -3130,4 +3217,21 @@ body.is-busy .btn:not(.icon-btn) {
   width: 100%;
   min-width: 0;
   flex: 1;
+}
+
+/* 「添加模型」占满整行并虚线，视觉上明确是「列表的延续」而不是又一个卡片字段 */
+.editor-add {
+  display: block;
+  width: 100%;
+  padding: 9px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+.editor-add:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }

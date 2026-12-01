@@ -1274,59 +1274,78 @@
     return `<div class="editor-block" draggable="true" data-idx="${i}">
       <div class="eb-head">
         <span class="eb-drag" title="拖拽排序">⣿</span>
-        <span class="eb-title">模型 ${i + 1}</span>
+        <span class="eb-num">${i + 1}</span>
+        <span class="eb-title">模型</span>
         <span class="eb-id-hint">${esc(m.id || '未填写')}</span>
         <button class="btn btn-danger-quiet btn-sm" data-del="${i}">移除</button>
       </div>
-      <div class="grid-2">
-        <div class="form-row">
-          <label class="form-label">id<span class="req">*</span></label>
-          <input class="input mono" data-i="${i}" data-f="id" value="${esc(m.id)}" placeholder="deepseek-flash" />
-        </div>
-        <div class="form-row">
-          <label class="form-label">显示名称</label>
-          <input class="input" data-i="${i}" data-f="name" value="${esc(m.name)}" placeholder="留空则用 id" />
-        </div>
-      </div>
-      <div class="form-row">
-        <label class="form-label">接口地址<span class="req">*</span></label>
-        <input class="input mono" data-i="${i}" data-f="url" value="${esc(m.url)}"
-          placeholder="https://api.example.com/v1/chat/completions" />
-      </div>
-      <div class="grid-2">
-        <div class="form-row">
-          <label class="form-label">API Key</label>
-          <input class="input mono" type="password" data-i="${i}" data-f="apiKey" value="${esc(m.apiKey)}" placeholder="sk-..." />
-        </div>
-        <div class="form-row">
-          <label class="form-label">供应商</label>
-          <input class="input" data-i="${i}" data-f="vendor" value="${esc(m.vendor)}" placeholder="Custom" />
+
+      <div class="eb-group">
+        <div class="eb-group-head">标识</div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label class="form-label">id<span class="req">*</span></label>
+            <input class="input mono" data-i="${i}" data-f="id" value="${esc(m.id)}" placeholder="deepseek-flash" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">显示名称</label>
+            <input class="input" data-i="${i}" data-f="name" value="${esc(m.name)}" placeholder="留空则用 id" />
+          </div>
         </div>
       </div>
-      <div class="grid-2">
+
+      <div class="eb-group">
+        <div class="eb-group-head">连接</div>
         <div class="form-row">
-          <label class="form-label">最大输入 tokens</label>
-          <input class="input mono" type="number" min="0" step="1" data-i="${i}" data-f="maxInputTokens" value="${esc(tokVal(m.maxInputTokens))}" placeholder="如 131072，留空不写入" />
+          <label class="form-label">接口地址<span class="req">*</span></label>
+          <input class="input mono" data-i="${i}" data-f="url" value="${esc(m.url)}"
+            placeholder="https://api.example.com/v1/chat/completions" />
         </div>
-        <div class="form-row">
-          <label class="form-label">最大输出 tokens</label>
-          <input class="input mono" type="number" min="0" step="1" data-i="${i}" data-f="maxOutputTokens" value="${esc(tokVal(m.maxOutputTokens))}" placeholder="如 32768，留空不写入" />
+        <div class="grid-2">
+          <div class="form-row">
+            <label class="form-label">API Key</label>
+            <input class="input mono" type="password" data-i="${i}" data-f="apiKey" value="${esc(m.apiKey)}" placeholder="sk-..." />
+          </div>
+          <div class="form-row">
+            <label class="form-label">供应商</label>
+            <input class="input" data-i="${i}" data-f="vendor" value="${esc(m.vendor)}" placeholder="Custom" />
+          </div>
         </div>
       </div>
-      <div class="form-row">
-        <label class="form-label">思考强度档位</label>
-        <input class="input mono" data-i="${i}" data-f="reasoningEfforts" value="${esc(Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts.join(',') : '')}" placeholder="如 low,medium,high（逗号分隔，留空不写入）" />
+
+      <div class="eb-group">
+        <div class="eb-group-head">限制与协议</div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label class="form-label">最大输入 tokens</label>
+            <input class="input mono" type="number" min="0" step="1" data-i="${i}" data-f="maxInputTokens" value="${esc(tokVal(m.maxInputTokens))}" placeholder="如 131072，留空不写入" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">最大输出 tokens</label>
+            <input class="input mono" type="number" min="0" step="1" data-i="${i}" data-f="maxOutputTokens" value="${esc(tokVal(m.maxOutputTokens))}" placeholder="如 32768，留空不写入" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label class="form-label">思考强度档位</label>
+            <input class="input mono" data-i="${i}" data-f="reasoningEfforts" value="${esc(Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts.join(',') : '')}" placeholder="如 low,medium,high（逗号分隔）" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">协议</label>
+            <select class="input" data-i="${i}" data-f="wireProtocol">
+              ${WIRE_PROTOCOLS.map(([v, label]) =>
+                `<option value="${v}" ${wireProtoOf(m) === v ? 'selected' : ''}>${label}</option>`,
+              ).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="hint-text">协议声明上游原生协议；选「跟随源 / 自动」时按所属源的标记判定。</div>
       </div>
-      <div class="form-row">
-        <label class="form-label">协议</label>
-        <select class="input" data-i="${i}" data-f="wireProtocol">
-          ${WIRE_PROTOCOLS.map(([v, label]) =>
-            `<option value="${v}" ${wireProtoOf(m) === v ? 'selected' : ''}>${label}</option>`,
-          ).join('')}
-        </select>
-        <div class="hint-text">声明上游原生协议。选「跟随源/自动」时按所属源的标记判定。</div>
+
+      <div class="eb-group eb-group-flags">
+        <div class="eb-group-head">能力开关</div>
+        <div class="checks">${flags}</div>
       </div>
-      <div class="checks">${flags}</div>
     </div>`;
   }
 
@@ -1355,7 +1374,7 @@
     function draw() {
       wrap.innerHTML =
         list.map((m, i) => modelBlock(m, i)).join('') +
-        `<button class="btn btn-quiet btn-sm" data-add>＋ 添加模型</button>`;
+        `<button class="btn btn-quiet btn-sm editor-add" data-add>＋ 添加模型</button>`;
     }
     draw();
 

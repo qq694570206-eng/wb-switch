@@ -518,6 +518,34 @@ function modeClass(m) {
   ok('筛选无结果有空状态提示', /没有匹配的后端/.test(src));
 }
 
+// ── 15. 模型编辑块要有分组色差 ──
+{
+  const css = fs.readFileSync(path.join(HERE, '..', 'src', 'gui', 'renderer', 'styles.css'), 'utf8');
+  // 背景：输入框、卡片、字段分组三层原本同为 --panel-soft 且边框同为 --line，
+  // 截图里完全糊成一片，分不清哪个字段属于哪个模型。现在靠三层底色差 + 分组标题区分。
+  ok(
+    '编辑块按语义分组（标识 / 连接 / 限制与协议 / 能力开关）',
+    ['标识', '连接', '限制与协议', '能力开关'].every((t) => src.includes(t)),
+    '一堆输入框平铺，用户只能靠位置猜归属',
+  );
+  ok(
+    '每个字段分组是独立容器',
+    (src.match(/class="eb-group[\s"]/g) || []).length >= 4,
+    '四个语义组（标识/连接/限制与协议/能力开关）各自成块',
+  );
+  ok('模型卡片有编号徽章', /class="eb-num"/.test(src), '光靠「模型 1」文字，滚动后不知道自己在第几个');
+  ok(
+    '字段分组与卡片底色不同（三层色差）',
+    /\.eb-group \{[\s\S]{0,200}background: var\(--panel\)/.test(css) &&
+      /\.editor-block \{[\s\S]{0,200}background: var\(--panel-soft\)/.test(css),
+    '分组和卡片同色 = 分组白加',
+  );
+  ok('卡片内输入框白底，从分组底色里跳出来', /\.editor-block \.input \{[\s\S]{0,80}background: var\(--panel\)/.test(css));
+  ok('卡片头部有分割线并高于内容区', /\.eb-head \{[\s\S]{0,400}border-bottom: 1px solid var\(--line\)/.test(css));
+  ok('能力开关用虚线+浅底，与输入区再分一层', /\.eb-group-flags \{[\s\S]{0,200}border-style: dashed/.test(css));
+  ok('「添加模型」是整行虚线按钮', /\.editor-add \{[\s\S]{0,200}border: 1px dashed/.test(css));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;
