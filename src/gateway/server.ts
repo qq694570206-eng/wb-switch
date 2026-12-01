@@ -41,6 +41,10 @@ import { tryHandleControl } from './control.js';
 import { BackendHealthTable, DEFAULT_HEALTH_CONFIG } from './health.js';
 import { SequenceScheduler, seqConfigFromRoutes } from './sequence.js';
 import { decideSmartRoute, extractFacts, type ClassifierInvoker } from './smart.js';
+import { VERSION } from '../version.js';
+
+/** 网关进程启动时刻（模块加载一次；stats 的 startedAt 用它，不是请求时刻） */
+const PROCESS_STARTED_AT = new Date().toISOString();
 
 export interface GatewayOptions {
   root: string;
@@ -478,7 +482,18 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       // ── 控制端点（healthz / stats / sequence-reset / models）──
       // 已抽到 gateway/control.ts：同步返回、不碰上游、不写转发日志，
       // 与代理转发是两类东西。
-      if (tryHandleControl(req, res, { routeMap, cfg, health, seq }).handled) return;
+      // meta 里的 startedAt 用网关进程启动时刻（模块加载时记一次），
+      // 不是请求时刻 —— 它回答的是「这个网关是什么时候起的」。
+      if (
+        tryHandleControl(req, res, {
+          routeMap,
+          cfg,
+          health,
+          seq,
+          meta: { version: VERSION, pid: process.pid, startedAt: PROCESS_STARTED_AT },
+        }).handled
+      )
+        return;
 
       const isChat = req.method === 'POST' && (url.endsWith('/chat/completions') || url.endsWith('/completions'));
       // Codex 只发 /v1/responses；网关把它翻译成上游的 chat/completions

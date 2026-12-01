@@ -26,11 +26,29 @@ export interface ControlResult {
   handled: boolean;
 }
 
+/**
+ * stats 顶层的进程标识段。
+ *
+ * 为什么需要：网关是 detached 守护进程，**升级后旧进程不会自己退**——
+ * v2.7.3 打包后 CLI 已是新版，网关仍跑旧代码，排查时只能解包 asar
+ * 才能确认「运行的到底是哪版」。带上这三个字段，一条 curl stats 就能回答：
+ *   version   跑的是哪个版本（与 CLI --version 对照）
+ *   pid       是哪个进程（与 gateway.pid / ps 对照，判断是否陈旧进程）
+ *   startedAt 什么时候起的（起了很久的 = 升级后没重启）
+ */
+export interface ControlMeta {
+  version: string;
+  pid: number;
+  startedAt: string;
+}
+
 export interface ControlDeps {
   routeMap: Map<string, RouteEntry>;
   cfg: RuntimeConfig;
   health: BackendHealthTable;
   seq: SequenceScheduler;
+  /** 进程标识（stats 顶层输出；缺省时用兜底值，保证字段始终存在） */
+  meta?: ControlMeta;
 }
 
 /** 只取 query 部分（控制端点的 URL 不含 host，不能直接 new URL） */
@@ -62,10 +80,16 @@ export function tryHandleControl(
 
   // ── 运行状态：健康表 + 顺序调度（界面「全部恢复」前先看这里）──
   if (req.method === 'GET' && (url === '/wb-gateway/stats' || url === '/wb-gateway/stats/')) {
+    // 进程标识：跑的是哪个版本 / 哪个进程 / 什么时候起的。
+    // 旧调用方只挑自己声明的字段读，多出来的字段是纯增量，不影响兼容。
+    const meta = deps.meta ?? { version: 'unknown', pid: process.pid, startedAt: now() };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
         ts: now(),
+        version: meta.version,
+        pid: meta.pid,
+        startedAt: meta.startedAt,
         routes: routeMap.size,
         scheduling: cfg.scheduling,
         budgetMs: cfg.budgetMs,

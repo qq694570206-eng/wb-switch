@@ -305,6 +305,16 @@ async function post(model, opts = {}) {
   check('rate 后端有统计记录', !!rateEntry);
   check('面板含熔断/冷却字段', rateEntry && 'circuit' in rateEntry && 'cooldownRemainMs' in rateEntry);
   check('rate 后端处于冷却（cooldownRemainMs > 0 或状态标注）', rateEntry && (rateEntry.cooldownRemainMs > 0 || !rateEntry.available));
+  // 进程标识段：跑的是哪版 / 哪个进程 / 什么时候起的。
+  // 背景：网关是 detached 守护进程，升级后旧进程不会自己退 ——
+  // v2.7.3 打包后 CLI 已是新版、网关仍跑旧代码，排查只能解包 asar。
+  check('stats 含 version（跑的是哪个版本）', typeof body.version === 'string' && /^\d+\.\d+\.\d+$/.test(body.version), String(body.version));
+  check('stats 含 pid（数值，可与 gateway.pid 对照）', typeof body.pid === 'number' && body.pid > 0, String(body.pid));
+  check(
+    'stats 含 startedAt（ISO 时间，且早于当前时刻）',
+    typeof body.startedAt === 'string' && !Number.isNaN(Date.parse(body.startedAt)) && Date.parse(body.startedAt) <= Date.now(),
+    String(body.startedAt),
+  );
 }
 
 // ── 9. 探测分类（probe 直接调用） ──
