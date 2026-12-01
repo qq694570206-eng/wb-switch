@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { exists, readJson, writeFileAtomic, stringifyJson, listFiles, removeQuietly } from '../fsutil.js';
 import { gatewayDataDir } from '../paths.js';
-import { readRoutes, writeRoutes, addRoute, removeRoute, validateAlias, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
+import { readRoutes, writeRoutes, addRoute, removeRoute, validateAlias, backendStateKey, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FIRST_BYTE_TIMEOUT_MS, type RouteBackend } from '../gateway/routes.js';
 import { gatewayBase, gatewayChatUrl } from '../gateway/link.js';
 import { readState } from '../state.js';
 import { loadProfile, saveProfile, listProfileNames, resolveProfileName } from '../profiles.js';
@@ -50,8 +50,13 @@ export interface ImageOverview {
 
 /** 单个后端的调度状态（页面「模型组 → 调度策略」表格一行） */
 export interface SequenceBackendView {
-  /** profile/model */
+  /**
+   * 状态键：`target/profile/model`（无 target 时退回 `profile/model`）。
+   * 必须与网关侧 `backendStateKey()` 同源，否则读不到状态（见下方 stateKey 说明）。
+   */
   key: string;
+  /** 该后端属于哪个 target；路由表跨 target 共享，同名源可能分属不同目标 */
+  target?: string;
   profile: string;
   model: string;
   /** 引用该后端的路由别名（同一后端可能被多条路由共用） */
@@ -92,8 +97,10 @@ export interface SequenceBackendView {
   p95: number | null;
   /** 成功率 0–1（null = 无样本） */
   successRate: number | null;
-  /** 最近一次错误摘要 */
+  /** 最近一次错误摘要（网关原始报文） */
   lastError: string;
+  /** 归一化后的中文失败原因（派生字段，供界面直显；空串 = 无记录） */
+  errorText: string;
   /** 是否处于手动停用（区别于自动冷却） */
   blocked: boolean;
   /** 手动停用剩余毫秒 */
@@ -136,6 +143,46 @@ export interface RateRetryConfig {
 export interface GatewayTimeouts {
   connectTimeoutMs: number;
   firstByteTimeoutMs: number;
+}
+
+/**
+ * 把网关记录的原始错误压成一句短因（模型状态表的次行要直显）。
+ *
+ * 只做「归类 + 去噪」，不编造：认不出来就原样截断。
+ * 用户看到「限流冷却 · 剩 30 分」时最想知道的下一句是「为什么」，
+ * 而 lastError 以前只藏在 tooltip 里，等于没有。
+ */
+export function summarizeBackendError(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  // 顺序有讲究：quota 常伴随 429，但结论是「没钱」不是「太频繁」
+  if (/quota|insufficient|balance|欠费|余额|arrears/.test(low)) return '配额/余额不足';
+  if (/\b429\b|rate.?limit|too many requests|\btpm\b|\brpm\b/.test(low)) return '限流（429）';
+  if (/\b401\b|unauthor|invalid.*(api.?key|token)|api.?key.*invalid/.test(low)) return '密钥无效（401）';
+  if (/\b403\b|forbidden|not allowed|permission/.test(low)) return '无权限（403）';
+  if (/\b404\b|not.?found|no such model|model.*not.*exist/.test(low)) return '模型不存在（404）';
+  if (/econnrefused|enotfound|econnreset|eai_again|getaddrinfo/.test(low)) return '连接失败（地址不可达）';
+  if (/etimedout|timeout|first.?byte|aborted|socket hang up/.test(low)) return '超时（首字节未到）';
+  if (/\b5\d{2}\b|internal server|bad gateway|service unavailable|overloaded/.test(low)) return '上游 5xx';
+  if (/invalid|empty|no valid|shape|not json|parse/.test(low)) return '响应无效（2xx 但没内容）';
+  return s.length > 36 ? `${s.slice(0, 36)}…` : s;
+}
+
+/**
+ * 从状态键尽力还原 target/profile/model。
+ *
+ * **只在路由表里找不到该键时兜底**（幽灵行：状态残留但路由已删）。
+ * 正常行一律用路由里的真实字段，不靠拆字符串——model 本身可能含 `/`
+ * （如 `meta-llama/Llama-3`），拆错了会把源名显示成 target。
+ */
+function splitStateKey(key: string): { target?: string; profile: string; model: string } {
+  const parts = key.split('/');
+  if (parts.length >= 3) {
+    return { target: parts[0] ?? '', profile: parts[1] ?? '', model: parts.slice(2).join('/') };
+  }
+  if (parts.length === 2) return { profile: parts[0] ?? '', model: parts[1] ?? '' };
+  return { profile: key, model: '' };
 }
 
 function seqStateFile(): string {
@@ -207,25 +254,39 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
   const file = readRoutes(root);
 
   // 路由里出现过的后端（去重），保留别名引用，便于界面显示「这个后端被谁在用」
-  const aliasMap = new Map<string, string[]>();
+  //
+  // 键必须用 backendStateKey()——与网关写状态时同一个函数。早先这里手拼
+  // `${profile}/${model}`，而网关写的是 `target/profile/model`，两边永不相等：
+  // 状态记录匹配不上 → base(key) 现造一行，profile 被拆成 target 名、
+  // 别名列表为空（界面显示「—」）、inRoutes=false。表现为「有异常的行
+  // 都不带引用，正常行永远是正常」，比原来的列太多更误导。
+  interface BackendRef {
+    target?: string;
+    profile: string;
+    model: string;
+    aliases: string[];
+  }
+  const aliasMap = new Map<string, BackendRef>();
   for (const r of file.routes) {
     for (const b of r.backends) {
       if (!b?.profile || !b?.model) continue;
-      const key = `${b.profile}/${b.model}`;
-      const arr = aliasMap.get(key) ?? [];
-      if (!arr.includes(r.alias)) arr.push(r.alias);
-      aliasMap.set(key, arr);
+      const key = backendStateKey(b);
+      const cur = aliasMap.get(key) ?? { target: b.target, profile: b.profile, model: b.model, aliases: [] };
+      if (!cur.aliases.includes(r.alias)) cur.aliases.push(r.alias);
+      aliasMap.set(key, cur);
     }
   }
 
-  const base = (key: string): SequenceBackendView => {
-    const i = key.indexOf('/');
+  const base = (key: string, ref?: BackendRef): SequenceBackendView => {
+    const { target, profile, model } = ref ?? splitStateKey(key);
+    const aliases = ref?.aliases ?? [];
     return {
       key,
-      profile: i < 0 ? key : key.slice(0, i),
-      model: i < 0 ? '' : key.slice(i + 1),
-      aliases: aliasMap.get(key) ?? [],
-      inRoutes: aliasMap.has(key),
+      ...(target ? { target } : {}),
+      profile,
+      model,
+      aliases,
+      inRoutes: !!ref,
       consecutive: 0,
       groups: 0,
       cooling: false,
@@ -245,6 +306,7 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       p95: null,
       successRate: null,
       lastError: '',
+      errorText: '',
       blocked: false,
       blockedRemainMs: 0,
     };
@@ -257,7 +319,7 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
   const liveHealth = live?.backends ?? null;
 
   const byKey = new Map<string, SequenceBackendView>();
-  for (const key of aliasMap.keys()) byKey.set(key, base(key));
+  for (const [key, ref] of aliasMap) byKey.set(key, base(key, ref));
 
   let source: SequencePanelView['source'] = 'none';
   let stateSavedAt = '';
@@ -332,6 +394,9 @@ export async function getSequencePanel(): Promise<SequencePanelView> {
       byKey.set(h.key, v);
     }
   }
+
+  // 派生错误短因：界面状态列直显，原始报文仍留在 lastError 里给 tooltip
+  for (const v of byKey.values()) v.errorText = summarizeBackendError(v.lastError);
 
   const config = seqConfigFromRoutes(file, DEFAULT_SEQ_CONFIG);
   const effective = liveSeq?.config ? normalizeSeqConfig({ ...config, ...liveSeq.config }) : config;

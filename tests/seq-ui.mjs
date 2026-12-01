@@ -145,6 +145,68 @@ try {
   check('残留状态标记 inRoutes=false', orphan.inRoutes, false);
   check('有问题的排前面', panel.backends[0].key, '131/deepseek-flash');
 
+  // ───────────── 4.5 跨 target 状态键必须对齐（回归：幽灵行） ─────────────
+  //
+  // 网关写状态用的是 backendStateKey() → `target/profile/model`，
+  // 而面板早先手拼 `${profile}/${model}`。两边永不相等，于是每条状态记录
+  // 都新建一行：profile 被拆成 target 名、别名列表为空（界面显示「—」）、
+  // inRoutes=false。表现为「有异常的行都不带引用，正规行永远正常」。
+
+  fs.writeFileSync(
+    ROUTES,
+    JSON.stringify({
+      port: 59999,
+      routes: [
+        {
+          alias: 'z-glm-5.3',
+          kind: 'chat',
+          backends: [{ target: 'workbuddy', profile: '183', model: 'glm-5.3' }],
+        },
+      ],
+    }),
+  );
+  fs.writeFileSync(
+    SEQ_STATE,
+    JSON.stringify({
+      version: 1,
+      savedAt: new Date(now).toISOString(),
+      states: {
+        'workbuddy/183/glm-5.3': {
+          consecutive: 1,
+          groups: 0,
+          cooldownUntil: now + 20 * 60_000,
+          enterCount: 0,
+          lastFailAt: now - 5_000,
+          okCount: 22,
+          failCount: 9,
+        },
+      },
+    }),
+  );
+
+  panel = await S.getSequencePanel();
+  check('带 target 的键原样透出', panel.backends.map((b) => b.key), ['workbuddy/183/glm-5.3']);
+  ok('没有幽灵行（行数 = 去重后端数）', panel.backends.length === panel.backendCount);
+  const t = panel.backends[0];
+  check('源名不被 target 顶替', t.profile, '183');
+  check('模型名不被源名污染', t.model, 'glm-5.3');
+  check('target 字段透出', t.target, 'workbuddy');
+  check('仍能对上路由别名', t.aliases, ['z-glm-5.3']);
+  check('inRoutes 为 true', t.inRoutes, true);
+  check('冷却状态读到了', t.skipped, true);
+  check('落盘模式没有成功率样本', t.successRate, null);
+
+  // ───────────── 4.6 错误短因归一（界面状态列直显） ─────────────
+  const { summarizeBackendError } = await import('../dist/gui/image-gui.js');
+  check('429 → 限流', summarizeBackendError('rate limit exceeded 429'), '限流（429）');
+  check('quota 优先于 429', summarizeBackendError('quota: 429 quota'), '配额/余额不足');
+  check('401 → 密钥', summarizeBackendError('401 Unauthorized'), '密钥无效（401）');
+  check('超时', summarizeBackendError('first byte timeout'), '超时（首字节未到）');
+  check('不可达', summarizeBackendError('connect ECONNREFUSED'), '连接失败（地址不可达）');
+  check('5xx', summarizeBackendError('502 Bad Gateway'), '上游 5xx');
+  check('空串不编造', summarizeBackendError(''), '');
+  check('认不出就原样', summarizeBackendError('weird thing'), 'weird thing');
+
   // ───────────── 5. 网关不可用时重置 = 删落盘文件 ─────────────
 
   const reset = await S.resetSequenceState();

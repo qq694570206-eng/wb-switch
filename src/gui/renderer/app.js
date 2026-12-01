@@ -3819,14 +3819,27 @@
   // ───────────────────────── 调度策略（顺序调度） ─────────────────────────
 
   let seqCache = null;
-  let seqShowAll = false;
+  /**
+   * 模型状态表的界面状态（纯前端，不落盘）：
+   * filter = 当前 chip，query = 搜索词，open = 每个源分组的展开/收起。
+   *
+   * 分组默认「有异常就展开、全正常就收起」——用户打开这个面板是想看问题，
+   * 不想先滚过 30 行正常后端；点组头或「全部展开」可以覆盖这个默认。
+   */
+  let seqFilter = 'all';
+  let seqQuery = '';
+  let seqOpen = new Map();
+  let seqGroups = [];
 
   // 组合与调度都是**当前目标**的数据：切目标必须失效，否则界面会显示
   // 上一个目标的模型组/调度状态，用户改的却是新目标（最坏情况是误删）。
   registerTargetCache(() => {
     comboCache = [];
     seqCache = null;
-    seqShowAll = false;
+    seqFilter = 'all';
+    seqQuery = '';
+    seqOpen = new Map();
+    seqGroups = [];
   });
 
   /** 毫秒 → 「2 小时 13 分」 */
@@ -3869,95 +3882,195 @@
           : '网关未运行 · 还没有任何异常记录';
 
     const all = d.backends || [];
-    /** 熔断/冷却中的也算「需关注」：只有 seq 计数时，被熔断的模型会显示成正常 */
-    const isCircuitHot = (v) => v.circuit === 'open' || v.circuit === 'cooldown' || v.circuit === 'half-open';
-    const hot = all.filter(
-      (v) =>
-        v.blocked ||
-        v.skipped ||
-        isCircuitHot(v) ||
-        v.consecutive > 0 ||
-        v.groups > 0 ||
-        v.consecutiveFails > 0 ||
-        v.enterCount > 0,
-    );
-    const attention = all.filter(
-      (v) => v.blocked || v.skipped || isCircuitHot(v) || v.consecutive > 0 || v.groups > 0 || v.consecutiveFails > 0,
-    ).length;
-    const rows = seqShowAll ? all : hot;
 
-    const fmtPct = (x) => (typeof x === 'number' ? `${Math.round(x * 100)}%` : '—');
+    /**
+     * 状态分类：徽章、chips 计数、排序共用同一套判断。
+     *
+     * 以前徽章是一条 if-else 链、hot/attention 又各写一份 filter 条件，
+     * 阈值一改要同步三处，漏一处就会出现「显示正常但其实在冷却」。
+     */
+    function kindOf(v) {
+      if (v.blocked) return 'blocked';
+      if (v.skipped) return 'cooling';
+      if (v.circuit === 'cooldown') return 'limited';
+      if (v.circuit === 'open') return 'circuit';
+      if (v.circuit === 'half-open') return 'halfopen';
+      if (v.consecutive > 0 || v.consecutiveFails > 0 || v.groups > 0) return 'counting';
+      if (!v.inRoutes) return 'dead';
+      return 'ok';
+    }
+    const isBad = (v) => kindOf(v) !== 'ok' && kindOf(v) !== 'dead';
+    const attention = all.filter(isBad).length;
+
     const fmtMs = (x) => (typeof x === 'number' && x > 0 ? `${Math.round(x)}ms` : '—');
     const remainSpan = (ms, kind) =>
       `<span data-remain="${Math.max(0, Math.round(ms))}" data-kind="${kind}">${durText(ms)}</span>`;
 
-    const tableRows = rows.length
-      ? rows
-          .map((v) => {
-            const circ = v.circuit || 'unknown';
-            /**
-             * 状态优先级：手动停用 > 组级冷却 > 限流冷却 > 熔断 > 半开探测 > 计数中 > 正常。
-             * 两套状态（seq 组级 / health 单后端）都可能让人「用不了」，必须合并成一个结论，
-             * 否则用户要自己对照两列才知道这个模型现在到底能不能用。
-             */
-            let stateBadge;
-            if (v.blocked) {
-              stateBadge = `<span class="pill err">手动停用 · 剩 ${remainSpan(v.blockedRemainMs, 'manual')}</span>`;
-            } else if (v.skipped) {
-              stateBadge = `<span class="pill err">冷却 · 剩 ${remainSpan(v.cooldownRemainMs, 'cooldown')}</span>`;
-            } else if (circ === 'cooldown') {
-              stateBadge = `<span class="pill err">限流冷却 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
-            } else if (circ === 'open') {
-              stateBadge = `<span class="pill warn">熔断 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
-            } else if (circ === 'half-open') {
-              stateBadge = '<span class="pill warn">半开探测</span>';
-            } else if (v.consecutive > 0 || v.consecutiveFails > 0) {
-              stateBadge = '<span class="pill warn">异常计数中</span>';
-            } else if (v.inRoutes) {
-              stateBadge = '<span class="pill ok">正常</span>';
-            } else {
-              stateBadge = '<span class="pill">路由已删</span>';
-            }
+    /** 状态徽章：只留结论 + 倒计时；计数值只在「计数中」出现一次（原来要横跨三列才拼得出来） */
+    function badgeOf(v) {
+      const k = kindOf(v);
+      if (k === 'blocked') return `<span class="pill err">手动停用 · 剩 ${remainSpan(v.blockedRemainMs, 'manual')}</span>`;
+      if (k === 'cooling') return `<span class="pill err">冷却 · 剩 ${remainSpan(v.cooldownRemainMs, 'cooldown')}</span>`;
+      if (k === 'limited') return `<span class="pill err">限流冷却 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
+      if (k === 'circuit') return `<span class="pill warn">熔断 · 剩 ${remainSpan(v.circuitRemainMs, 'circuit')}</span>`;
+      if (k === 'halfopen') return '<span class="pill warn">半开探测</span>';
+      if (k === 'counting') {
+        const n = Math.max(v.consecutive, v.consecutiveFails);
+        return `<span class="pill warn">异常 ${n}/${cfg.groupSize}${v.groups > 0 ? ` · 已 ${v.groups} 组` : ''}</span>`;
+      }
+      if (k === 'dead') return '<span class="pill">路由已删</span>';
+      return '<span class="pill ok">正常</span>';
+    }
 
-            const circuitCell =
-              circ === 'closed' || circ === 'unknown'
-                ? '<span class="dim">—</span>'
-                : `${v.consecutiveFails} <span class="dim">次</span>`;
+    /** 成功率：数字在前、原始成败在后；样本为空时不要假装 0% */
+    function rateCell(v) {
+      if (typeof v.successRate !== 'number') return '<span class="dim">无数据</span>';
+      const pct = Math.round(v.successRate * 100);
+      const tone = pct >= 95 ? 'ok' : pct >= 80 ? '' : 'err';
+      const total = (v.okCount || 0) + (v.failCount || 0);
+      return `<span class="seq-rate ${tone}">${pct}%</span> <span class="dim">${v.okCount || 0}/${total}</span>`;
+    }
 
-            const tip = [
-              `成功率 ${fmtPct(v.successRate)}`,
-              `p95 ${fmtMs(v.p95)}`,
-              `在途 ${v.inflight || 0}`,
-              `累计停用 ${v.enterCount || 0} 次`,
-              v.lastOkAt ? `最近成功 ${fmtTime(v.lastOkAt)}` : '',
-              v.lastError ? `最近错误：${v.lastError}` : '',
-            ]
-              .filter(Boolean)
-              .join(' · ');
+    const tipsOf = (v) => [
+      `连续异常 ${v.consecutive}/${cfg.groupSize}`,
+      `异常组 ${v.groups}/${cfg.groupThreshold}`,
+      `熔断计数 ${v.consecutiveFails}`,
+      `累计停用 ${v.enterCount || 0} 次`,
+      `p95 ${fmtMs(v.p95)}`,
+      `在途 ${v.inflight || 0}`,
+      v.lastOkAt ? `最近成功 ${fmtTime(v.lastOkAt)}` : '',
+      v.lastError ? `原始错误：${v.lastError}` : '',
+    ].filter(Boolean).join(' · ');
 
-            const busy =
-              v.blocked || v.skipped || circ === 'open' || circ === 'cooldown' || circ === 'half-open';
-            const actions = busy
-              ? `<button class="btn btn-quiet btn-xs" data-act="reset" data-key="${esc(v.key)}" title="清掉这一条的异常计数、冷却与熔断">恢复</button>`
-              : `<button class="btn btn-quiet btn-xs" data-act="block" data-key="${esc(v.key)}" title="手动停用 30 分钟（到期自动恢复，不用等它攒够失败次数）">停 30 分</button>`;
+    /** chips：点一下就筛，取代原来只有一个「显示全部」开关 */
+    const FILTERS = [
+      { id: 'all', label: '全部', test: () => true },
+      { id: 'bad', label: '需关注', test: isBad },
+      { id: 'cooling', label: '冷却/停用', test: (v) => ['blocked', 'cooling', 'limited'].includes(kindOf(v)) },
+      { id: 'circuit', label: '熔断', test: (v) => ['circuit', 'halfopen'].includes(kindOf(v)) },
+      { id: 'ok', label: '正常', test: (v) => kindOf(v) === 'ok' },
+    ];
 
-            const aliasText = v.aliases.length
-              ? esc(v.aliases.slice(0, 2).join('、')) + (v.aliases.length > 2 ? ` 等 ${v.aliases.length} 个` : '')
-              : '—';
-            return `<tr>
-              <td class="mono"><span class="dim">${esc(v.profile)}/</span>${esc(v.model)}</td>
-              <td class="dim seq-alias" title="${esc((v.aliases || []).join('\n'))}">${aliasText}</td>
-              <td class="num">${v.consecutive} <span class="dim">/ ${cfg.groupSize}</span></td>
-              <td class="num">${v.groups} <span class="dim">/ ${cfg.groupThreshold}</span></td>
-              <td class="num">${circuitCell}</td>
-              <td title="${esc(tip)}">${stateBadge}</td>
-              <td class="num">${v.okCount || 0} <span class="dim">/ ${v.failCount || 0}</span></td>
-              <td class="dim">${v.lastFailAt ? fmtTime(v.lastFailAt) : '—'}</td>
-              <td class="seq-ops">${actions}</td>
-            </tr>`;
-          })
-          .join('')
-      : '<tr><td colspan="9" class="dim seq-empty">还没有任何调度记录 —— 全部后端都在正常顺序调度</td></tr>';
+    function paintChips() {
+      const box = $('#seqChips');
+      if (!box) return;
+      box.innerHTML = FILTERS.map((f) => {
+        const n = all.filter(f.test).length;
+        return `<button class="seq-chip ${seqFilter === f.id ? 'is-active' : ''} ${f.id === 'bad' && n ? 'has-bad' : ''}" data-filter="${f.id}">${f.label} <b>${n}</b></button>`;
+      }).join('');
+    }
+
+    /**
+     * 按**源名**分组。
+     *
+     * 不要用 target+源名做键：路由表里新旧两种引用方式并存——旧格式带
+     * `target`（指向某个工具的源快照），新格式只带 `sourceId`（指向全局
+     * 源管理，本就不属于任何 target）。混着分会把同一个源拆成两组
+     * （实测 `188` 和 `188/workbuddy` 各一组），看着像两个源。
+     */
+    function groupBySource(rows) {
+      const m = new Map();
+      for (const v of rows) {
+        const k = v.profile || '（未知源）';
+        const g = m.get(k) ?? { profile: k, targets: new Set(), rows: [] };
+        if (v.target) g.targets.add(v.target);
+        g.rows.push(v);
+        m.set(k, g);
+      }
+      return [...m.values()].map((g) => ({ ...g, targets: [...g.targets] }));
+    }
+
+    /** 分组是否展开：用户点过就按用户，没点过就「有异常才展开」 */
+    const isOpen = (gid, hasBad) => (seqOpen.has(gid) ? seqOpen.get(gid) : hasBad);
+
+    function paintSeqTable() {
+      const host = $('#seqTableHost');
+      if (!host) return;
+
+      const f = FILTERS.find((x) => x.id === seqFilter) ?? FILTERS[0];
+      const q = seqQuery.trim().toLowerCase();
+      const rows = all.filter((v) => f.test(v)).filter((v) => {
+        if (!q) return true;
+        return `${v.target || ''} ${v.profile} ${v.model} ${(v.aliases || []).join(' ')}`.toLowerCase().includes(q);
+      });
+
+      if (!rows.length) {
+        host.innerHTML = `<div class="seq-empty dim">${
+          all.length ? '没有匹配的后端，换个筛选或清空搜索' : '还没有任何调度记录 —— 全部后端都在正常顺序调度'
+        }</div>`;
+        return;
+      }
+
+      const groups = groupBySource(rows);
+      seqGroups = groups;
+      const btnExpand = $('#seqExpandAll');
+      if (btnExpand) {
+        // 只要还有收起的组，按钮就是「全部展开」（点一下摊开所有源）
+        const anyCollapsed = groups.some((g) => !isOpen(g.profile, g.rows.some(isBad)));
+        btnExpand.textContent = anyCollapsed ? '全部展开' : '全部收起';
+      }
+      host.innerHTML = `<table class="seq-table">
+        <thead><tr>
+          <th>模型</th><th>状态</th>
+          <th class="num" title="成功 / 总数（按请求去重；— = 还没有样本）">成功率</th>
+          <th>最近失败</th><th>操作</th>
+        </tr></thead>
+        ${groups.map((g) => {
+        const gid = g.profile;
+        const bad = g.rows.filter(isBad);
+        // 搜索时强制展开：否则命中项藏在折叠的组里，用户以为没搜到
+        const collapsed = !q && !isOpen(gid, bad.length > 0);
+        const summary = bad.length
+          ? `<span class="pill err">${bad.length} 个异常</span>`
+          : '<span class="dim">全部正常</span>';
+        const body = collapsed ? '' : g.rows.map((v) => {
+          const k = kindOf(v);
+          const aliasText = v.aliases.length
+            ? `被 ${esc(v.aliases.slice(0, 2).join('、'))}${v.aliases.length > 2 ? ` 等 ${v.aliases.length} 条路由` : ''} 使用`
+            : '<span class="seq-warn">未被任何路由引用</span>';
+          // 同名源同时挂在多个目标下时，行内标出属于哪个（否则看不出是两份配置）
+          const crossTarget = g.targets.length > 1 && v.target
+            ? `<span class="tag tag-sm">${esc(v.target)}</span> ` : '';
+          const busy = ['blocked', 'cooling', 'limited', 'circuit', 'halfopen'].includes(k);
+          const action = busy
+            ? `<button class="btn btn-quiet btn-xs" data-act="reset" data-key="${esc(v.key)}" title="清掉这一条的异常计数、冷却与熔断">恢复</button>`
+            : `<button class="btn btn-quiet btn-xs" data-act="block" data-key="${esc(v.key)}" title="手动停用 30 分钟（到期自动恢复）">停 30 分</button>`;
+          return `
+          <tr class="seq-row" data-key="${esc(v.key)}">
+            <td class="mono seq-model">
+              <div class="seq-model-name">${crossTarget}${esc(v.model)}</div>
+              <div class="dim seq-model-sub">${aliasText}</div>
+            </td>
+            <td class="seq-state" title="${esc(tipsOf(v))}">
+              <div>${badgeOf(v)}</div>
+              ${v.errorText ? `<div class="seq-err" title="${esc(v.lastError)}">${esc(v.errorText)}</div>` : ''}
+            </td>
+            <td class="num">${rateCell(v)}</td>
+            <td class="dim">${v.lastFailAt ? fmtTime(v.lastFailAt) : '—'}</td>
+            <td class="seq-ops">${action}</td>
+          </tr>
+          <tr class="seq-detail" data-detail="${esc(v.key)}" hidden>
+            <td colspan="5"><div class="seq-detail-body">${esc(tipsOf(v))}</div></td>
+          </tr>`;
+        }).join('');
+
+        return `
+        <tbody class="seq-group">
+          <tr class="seq-group-head" data-group="${esc(gid)}">
+            <td colspan="5">
+              <span class="seq-caret">${collapsed ? '▸' : '▾'}</span>
+              <b>${esc(g.profile)}</b>
+              ${g.targets.length === 1 ? `<span class="tag tag-sm">${esc(g.targets[0])}</span>` : g.targets.length > 1 ? `<span class="tag tag-sm">${g.targets.length} 个目标</span>` : ''}
+              <span class="dim">${g.rows.length} 个模型</span>
+              ${summary}
+            </td>
+          </tr>
+          ${body}
+        </tbody>`;
+      }).join('')}
+      </table>`;
+    }
+
 
     const isPri = (d.scheduling || 'priority') !== 'round-robin';
     const schedHint = isPri
@@ -4019,21 +4132,13 @@
       <div class="row-card seq-card">
         <div class="rc-main">
           <div class="rc-title">模型状态 <span class="pill ${attention ? 'warn' : ''}">${attention ? `${attention} 个需关注` : '全部正常'}</span></div>
-          <div class="rc-sub">只列有异常、冷却或熔断记录的模型，「显示全部」可看完整后端清单。熔断计数是单后端的瞬时失败累计（满 5 次熔断 30 秒），与左侧的组级异常是两套独立状态。</div>
-          <div class="seq-table-wrap">
-            <table class="seq-table">
-              <thead><tr>
-                <th>模型（源/模型）</th><th>被哪些路由用</th>
-                <th class="num">连续异常</th><th class="num">异常组</th>
-                <th class="num" title="单后端瞬时失败计数，连续 5 次进入熔断（30 秒起，探测失败翻倍至 5 分钟）">熔断</th>
-                <th>状态</th>
-                <th class="num" title="成功 / 失败（按请求去重）">成 / 败</th>
-                <th>最近失败</th><th>操作</th>
-              </tr></thead>
-              <tbody>${tableRows}</tbody>
-            </table>
+          <div class="rc-sub">按源分组，只留结论：状态 + 失败原因。成功率是请求级的（成功/总数，— = 还没样本）；点某一行看连续异常、异常组、p95 等细节。</div>
+          <div class="seq-toolbar">
+            <div class="seq-chips" id="seqChips"></div>
+            <input class="input input-sm seq-search" id="seqSearch" placeholder="搜索源 / 模型 / 路由" value="${esc(seqQuery)}" spellcheck="false">
+            <button class="btn btn-quiet btn-xs" id="seqExpandAll" title="展开或收起全部源分组">全部展开</button>
           </div>
-          <label class="seq-all"><input type="checkbox" id="seqShowAllChk" ${seqShowAll ? 'checked' : ''}> 显示全部 ${d.backendCount} 个后端</label>
+          <div class="seq-table-wrap" id="seqTableHost"></div>
         </div>
       </div>`;
 
@@ -4097,9 +4202,61 @@
         await loadSeqPanel();
       });
 
-    $('#seqShowAllChk').onchange = (e) => {
-      seqShowAll = e.target.checked;
-      renderSeqPanel();
+    // 首屏绘制：chips 与表格分开画，后面筛选取只重绘表格区
+    paintChips();
+    paintSeqTable();
+
+    $('#seqChips').onclick = (e) => {
+      const b = e.target.closest('[data-filter]');
+      if (!b || b.dataset.filter === seqFilter) return;
+      seqFilter = b.dataset.filter;
+      paintChips();
+      paintSeqTable();
+    };
+
+    // 搜索只重绘表格区：整块重建会把输入框一起换掉，每敲一个字就丢焦点
+    $('#seqSearch').oninput = (e) => {
+      seqQuery = e.target.value;
+      paintSeqTable();
+    };
+
+    // 一次点击同时覆盖「折叠分组」「展开行细节」「行内恢复/停用」三种意图
+    $('#seqTableHost').onclick = (e) => {
+      const head = e.target.closest('.seq-group-head');
+      if (head) {
+        const gid = head.dataset.group;
+        const g = seqGroups.find((x) => x.profile === gid);
+        if (!g) return;
+        seqOpen.set(gid, !isOpen(gid, g.rows.some(isBad)));
+        paintSeqTable();
+        return;
+      }
+      const btn = e.target.closest('[data-act]');
+      if (btn) {
+        void guarded(async () => {
+          const key = btn.dataset.key;
+          if (btn.dataset.act === 'reset') {
+            const r = await call(api.seqReset(key));
+            toast('ok', '已恢复', r.message);
+          } else {
+            const r = await call(api.seqBlock(key, 30));
+            toast(r.ok ? 'ok' : 'err', r.ok ? '已停用' : '停用失败', r.message);
+          }
+          await loadSeqPanel();
+        });
+        return;
+      }
+      const row = e.target.closest('.seq-row');
+      if (row) {
+        const detail = row.nextElementSibling;
+        if (detail?.classList.contains('seq-detail')) detail.hidden = !detail.hidden;
+      }
+    };
+
+    $('#seqExpandAll').onclick = () => {
+      const anyCollapsed = seqGroups.some((g) => !isOpen(g.profile, g.rows.some(isBad)));
+      for (const g of seqGroups) seqOpen.set(g.profile, anyCollapsed);
+      paintSeqTable();
     };
 
     // 调度模式：即点即生效（写 routes.json 顶层，网关下一个请求就按新策略）
@@ -4110,22 +4267,6 @@
           if (mode === (d.scheduling || 'priority')) return;
           await call(api.schedulingSet(mode));
           toast('ok', `已切换为${mode === 'priority' ? '按序优先' : '轮转分摊'}`, '下一个请求即生效，不用重启网关');
-          await loadSeqPanel();
-        });
-    });
-
-    // 行内操作：单条恢复 / 手动停用 30 分钟
-    wrap.querySelectorAll('[data-act]').forEach((btn) => {
-      btn.onclick = () =>
-        void guarded(async () => {
-          const key = btn.dataset.key;
-          if (btn.dataset.act === 'reset') {
-            const r = await call(api.seqReset(key));
-            toast('ok', '已恢复', r.message);
-          } else {
-            const r = await call(api.seqBlock(key, 30));
-            toast(r.ok ? 'ok' : 'err', r.ok ? '已停用' : '停用失败', r.message);
-          }
           await loadSeqPanel();
         });
     });

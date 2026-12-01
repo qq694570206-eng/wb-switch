@@ -2163,22 +2163,141 @@ body.is-busy .btn:not(.icon-btn) {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.seq-alias {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* 工具栏：状态 chips + 搜索 + 全部展开 */
+.seq-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0 8px;
+}
+.seq-chips {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.seq-chip {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 18px;
+  cursor: pointer;
+}
+.seq-chip b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-left: 2px;
+}
+.seq-chip:hover {
+  background: var(--panel-soft);
+}
+.seq-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+/* 有异常时把「需关注」染色，不用点开也知道有事 */
+.seq-chip.has-bad:not(.is-active) {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  color: var(--danger);
+}
+.seq-search {
+  width: 190px;
+  flex: none;
+}
+
+/* 源分组头：点一下折叠整个源 */
+.seq-group-head td {
+  background: var(--panel-soft);
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  padding: 6px 10px;
+}
+.seq-group-head b {
+  font-size: 12.5px;
+}
+.seq-group-head .dim {
+  margin-left: 2px;
+}
+.seq-group-head:hover td {
+  background: var(--line-soft);
+}
+.seq-group-head .pill {
+  margin-left: 6px;
+}
+.seq-caret {
+  display: inline-block;
+  width: 12px;
+  color: var(--ink-3);
+}
+
+.seq-model-name {
+  font-size: 12px;
+}
+/* 次行（被哪些路由引用）允许换行：别名常比模型名长 */
+.seq-model-sub {
+  font-size: 11px;
+  line-height: 1.5;
+  max-width: 340px;
+  white-space: normal;
+}
+.seq-warn {
+  color: var(--danger);
+}
+
+.seq-state {
+  white-space: nowrap;
+}
+/* 失败原因：状态徽章下面那句「为什么」，原来只藏在 tooltip 里 */
+.seq-err {
+  margin-top: 2px;
+  font-size: 11px;
+  color: color-mix(in srgb, var(--danger) 82%, var(--ink-2));
+}
+.seq-rate {
+  font-variant-numeric: tabular-nums;
+}
+.seq-rate.ok {
+  color: var(--ok);
+}
+.seq-rate.err {
+  color: var(--danger);
+}
+
+.seq-row {
+  cursor: pointer;
+}
+.seq-row:hover td {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.seq-detail td {
+  padding: 0 10px 8px;
+}
+.seq-detail-body {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--panel-soft);
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: normal;
+}
+.tag-sm {
+  padding: 0 5px;
+  background: var(--line);
+  color: var(--ink-2);
+  font-size: 10px;
 }
 .seq-empty {
   padding: 18px 0;
   text-align: center;
-}
-.seq-all {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-  font-size: 12px;
-  color: var(--ink-2);
 }
 
 /* ───────────── 组合成员的备用链 ───────────── */

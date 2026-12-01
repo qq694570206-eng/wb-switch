@@ -473,6 +473,41 @@ function modeClass(m) {
   ok('「全部恢复」明确包含熔断', /熔断状态清零/.test(src));
 }
 
+// ── 模型状态表改版（精简为 5 列 + 分组 + 筛选）──
+{
+  ok(
+    '模型状态表只剩 5 列',
+    /<th>模型<\/th><th>状态<\/th>/.test(src) && !/<th class="num">连续异常/.test(src),
+    '计数列应合并到状态徽章与行内展开，不要拉回三列',
+  );
+  ok('不再有「被哪些路由用」独立列（已并入模型列次行）', !/被哪些路由用/.test(src));
+  ok('不再有「显示全部」开关（已换成 chips）', !/seqShowAllChk/.test(src) && !/seqShowAll\b/.test(src));
+  ok(
+    '状态 chips 可点击筛选',
+    /data-filter="\$\{f\.id\}"/.test(src) && /seq-chip/.test(src) && /\$\('#seqChips'\)\.onclick/.test(src),
+  );
+  ok(
+    '搜索只重绘表格区（整块重建会丢焦点）',
+    /\$\('#seqSearch'\)\.oninput/.test(src) && /function paintSeqTable/.test(src),
+  );
+  ok(
+    '按源分组，且默认只展开有异常的组',
+    /groupBySource/.test(src) && /seqOpen\.has\(gid\) \? seqOpen\.get\(gid\) : hasBad/.test(src),
+    '35 个后端平铺时用户要滚很久才看得到问题',
+  );
+  ok('搜索时强制展开命中的组', /const collapsed = !q && /.test(src));
+  ok('点分组头折叠整个源', /seq-group-head/.test(src) && /seq-caret/.test(src));
+  ok(
+    '状态列直显失败原因',
+    /class="seq-err"/.test(src) && /v\.errorText/.test(src),
+    '「限流冷却」不告诉用户为什么，等于只有一半信息',
+  );
+  ok('成功率用百分数而非「成/败」两列', /seq-rate/.test(src) && /Math\.round\(v\.successRate \* 100\)/.test(src));
+  ok('无样本时显示「无数据」而不是 0%', /无数据/.test(src));
+  ok('点行展开细节', /seq-detail/.test(src) && /nextElementSibling/.test(src) && /tipsOf/.test(src));
+  ok('筛选无结果有空状态提示', /没有匹配的后端/.test(src));
+}
+
 if (fails.length) {
   console.error(fails.map((f) => `✗ ${f}`).join('\n'));
   process.exitCode = 1;
