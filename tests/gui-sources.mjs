@@ -293,6 +293,68 @@ try {
     const p = loadProfile(WB, 'anonprof');
     ok('拒绝后未写入 sourceId', !p.models[0].sourceId, JSON.stringify(p.models[0]));
   }
+
+  // ── 13. suggestConnection 取「多数派」凭据，不是第一条 ──
+  // 真实事故：OpenCode 源 81 个模型里 79 个是新 key，头两个还是旧 key。
+  // 取第一条 → 把已失效的旧 key 填进「从网关追加模型」面板 → 401「密钥无效」，
+  // 而界面上显示的 key 与用户以为的完全不是同一个，极难自查。
+  {
+    const { loadProfile, saveProfile } = await import(path.join(HERE, '..', 'dist', 'profiles.js'));
+    const URL_ = 'https://mix.example.com/v1/chat/completions';
+    const OLD = 'sk-OLDkey0000000000000000000000000000000000000000000000';
+    const NEW = 'oc_sk_NEWkey1111111111111111111111111111111';
+    saveProfile(WB, {
+      name: 'mixkey',
+      models: [
+        // 头部两条是旧 key
+        { id: 'a', name: 'a', url: URL_, apiKey: OLD },
+        { id: 'b', name: 'b', url: URL_, apiKey: OLD },
+        // 尾部五条是新 key（多数派）
+        ...['c', 'd', 'e', 'f', 'g'].map((id) => ({ id, name: id, url: URL_, apiKey: NEW })),
+      ],
+    });
+
+    const s = svc.suggestConnection('mixkey');
+    ok('带入的是多数派 key（新），不是第一条（旧）', s?.apiKey === NEW, `拿到：${s?.apiKey?.slice(0, 10)}…`);
+    ok('带入的 url 正确', s?.url === URL_, s?.url);
+
+    // 全一致时应保持原样（不能因为加了计数就改坏正常情况）
+    saveProfile(WB, {
+      name: 'samekey',
+      models: ['x', 'y', 'z'].map((id) => ({ id, name: id, url: URL_, apiKey: NEW })),
+    });
+    const s2 = svc.suggestConnection('samekey');
+    ok('key 全一致时结果不变', s2?.apiKey === NEW && s2?.url === URL_, JSON.stringify(s2));
+
+    // 单条也能取到（退化为原行为）
+    saveProfile(WB, {
+      name: 'onekey',
+      models: [{ id: 'only', name: 'only', url: URL_, apiKey: OLD }],
+    });
+    const s3 = svc.suggestConnection('onekey');
+    ok('只有一个模型时照常带入', s3?.apiKey === OLD, JSON.stringify(s3));
+
+    // 没有 url+key 的源返回 null，界面走「手工填写」分支
+    saveProfile(WB, { name: 'nokey', models: [{ id: 'n', name: 'n', url: URL_, apiKey: '' }] });
+    const s4 = svc.suggestConnection('nokey');
+    ok('无可用凭据时返回 null（界面提示手工填写）', s4 === null, JSON.stringify(s4));
+
+    // 不同 url 各自计数：不能把 url A 的 key 配到 url B 上
+    saveProfile(WB, {
+      name: 'twourl',
+      models: [
+        { id: 'p', name: 'p', url: 'https://a.example.com/v1/chat/completions', apiKey: NEW },
+        { id: 'q', name: 'q', url: 'https://b.example.com/v1/chat/completions', apiKey: OLD },
+        { id: 'r', name: 'r', url: 'https://b.example.com/v1/chat/completions', apiKey: OLD },
+      ],
+    });
+    const s5 = svc.suggestConnection('twourl');
+    ok(
+      '按 url+key 成对计数，不混搭',
+      s5?.url === 'https://b.example.com/v1/chat/completions' && s5?.apiKey === OLD,
+      JSON.stringify(s5),
+    );
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

@@ -570,21 +570,41 @@ export interface ConnectionSuggestion {
 }
 
 /**
- * 猜一个可用于「获取模型」的连接：优先给定源的第一个带 url+apiKey 的模型，
- * 否则退回磁盘上 models.json 的第一个。找不到返回 null。
+ * 猜一个可用于「获取模型」的连接：优先给定源的模型里**出现次数最多**的
+ * url+apiKey 组合，否则退回磁盘上 models.json 的同样规则。找不到返回 null。
+ *
+ * 为什么是「多数派」而不是「第一条」：
+ * 同一个源里各模型各自带 url/apiKey，正常情况它们完全一致；不一致就说明
+ * 这份源是拼接出来的（换过 key、从别处追加过模型、或导入时混进了另一套凭据）。
+ * 此时「第一条」几乎必错 —— 追加/合并都是往列表尾部压，留在头部的那条
+ * 往往是最老的。真实踩过的例子：OpenCode 源 81 个模型里 79 个是新 key、
+ * 头两个还是旧 key，取第一条就把已经失效的旧 key 填进面板，接着 401
+ * 「密钥无效」，而界面上显示的 key 与用户以为的完全不是同一个，极难自查。
+ *
+ * 取众数还有一个性质：它天然跟着「用户最近一次批量改的那套凭据」走 ——
+ * 批量操作总是覆盖多数成员，落单的那几条才是需要人工确认的。
  */
 export function suggestConnection(profileName?: string): ConnectionSuggestion | null {
   const root = getRoot();
 
   const pick = (models: ModelEntry[], from: string): ConnectionSuggestion | null => {
-    const hit = models.find((m) => m.url && m.apiKey);
-    if (!hit) return null;
-    return {
-      url: String(hit.url),
-      apiKey: String(hit.apiKey),
-      vendor: String(hit.vendor || 'Custom'),
-      from,
-    };
+    // 按 url + apiKey 组合计数，取出现最多的那组（并列时取先出现的，保持稳定）
+    const tally = new Map<string, { url: string; apiKey: string; vendor: string; n: number }>();
+    for (const m of models) {
+      if (!m.url || !m.apiKey) continue;
+      const url = String(m.url);
+      const apiKey = String(m.apiKey);
+      const k = `${url}\u0000${apiKey}`;
+      const hit = tally.get(k);
+      if (hit) hit.n += 1;
+      else tally.set(k, { url, apiKey, vendor: String(m.vendor || 'Custom'), n: 1 });
+    }
+    if (!tally.size) return null;
+    let best: { url: string; apiKey: string; vendor: string; n: number } | null = null;
+    for (const v of tally.values()) {
+      if (!best || v.n > best.n) best = v;
+    }
+    return { url: best!.url, apiKey: best!.apiKey, vendor: best!.vendor, from };
   };
 
   if (profileName) {
