@@ -52,10 +52,14 @@ wb-switch 对应给三层解法：**源**（配置快照）→ **网关**（路�
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| macOS | `dist-app/wb-switch-<版本>.dmg` | 拖进「应用程序」即可。未签名，首次打开需右键「打开」 |
+| macOS | `dist-app/wb-switch-<版本>-arm64.dmg` | Apple Silicon（M 系列）。拖进「应用程序」即可。未签名，首次打开需右键「打开」 |
+| macOS | `dist-app/wb-switch-<版本>-x64.dmg` | Intel 芯片。同上 |
 | Windows | `dist-app/wb-switch-Setup-<版本>.exe` | 安装向导：选目录、建快捷方式、可在「应用和功能」里卸载 |
 | Windows | `dist-app/wb-switch-<版本>-portable.exe` | 免安装，双击即用，不写注册表 |
 | Linux | `dist-app/wb-switch-<版本>.AppImage` | 加执行权限后运行 |
+
+> macOS 产物名带架构后缀。不带的话两个架构会写到同一个文件名、互相覆盖，
+> 最后那个 DMG 看起来「刚打过」，实际架构取决于谁后跑。
 
 ```bash
 # macOS 装完后解除隔离标记（否则会被 Gatekeeper 拦住）
@@ -493,7 +497,10 @@ wb-switch import-ccswitch --app claude   # 从 CC Switch 导入（可按 app_typ
 npm install
 npm run gui            # 开发模式直接开窗口
 npm run build:app      # 只构建 app 目录（build/app）
-npm run build:mac      # macOS → dist-app/*.dmg + zip
+npm run build:mac      # macOS → 只出本机架构
+npm run build:mac:x64  # macOS Intel 版（需先 prep:electron-x64）
+npm run build:mac:arm64 # macOS Apple Silicon 版
+npm run prep:electron-x64  # 准备 Intel 运行时（下载 119MB 到 build/electron-x64）
 npm run build:win      # Windows → dist-app/*.exe（安装版 + 免安装）
 npm run build:linux    # Linux → dist-app/*.AppImage + deb
 npm run build:exe      # 命令行单文件（SEA，按需）
@@ -515,7 +522,18 @@ src/gui/renderer/*  ───────拷贝───────────
   `env -u ELECTRON_RUN_AS_NODE npx electron build/app`
 - 界面截图回归：设置 `WB_GUI_SHOT=<png 路径>` 启动，会自动截图并退出；配合 `WB_GUI_SCRIPT="<点击脚本>"` 可以截取任意弹窗或页面状态
 
-> `npm run build:mac` 只出 arm64——`electronDist` 指向本机 `node_modules` 里的运行时，里面只有本机架构。
+> **交叉架构打包**：`electronDist` 默认指向 `node_modules/electron/dist`，里面只有
+> 本机架构的运行时。直接 `--x64` 会把本机二进制塞进 x64 包里 —— 那种 DMG 体积正常、
+> 能挂载、能拖进「应用程序」，但一启动就报 `Bad CPU type in executable`。
+>
+> 所以出另一架构要先备运行时（版本自动对齐 `node_modules/electron`）：
+>
+> ```bash
+> npm run prep:electron-x64      # → build/electron-x64（校验二进制架构后才算成功）
+> npm run build:mac:x64          # → dist-app/wb-switch-<版本>-x64.dmg
+> ```
+>
+> 构建脚本会对非本机架构强制检查这个目录，缺了直接报错并给出下载命令，不会静默出错包。
 
 ## 项目结构
 

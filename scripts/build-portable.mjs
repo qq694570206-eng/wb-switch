@@ -17,9 +17,17 @@
  *
  * 用法：node scripts/build-portable.mjs              # Windows 安装版 + 免安装版
  *       node scripts/build-portable.mjs --mac        # macOS DMG
+ *       node scripts/build-portable.mjs --mac --x64  # macOS DMG（Intel 版）
  *       node scripts/build-portable.mjs --linux      # Linux AppImage + deb
  *       node scripts/build-portable.mjs --unpacked   # 额外保留解压版目录
  *       node scripts/build-portable.mjs --portable-only  # 只出免安装版（更快）
+ *
+ * 关于 --x64 / --arm64：
+ *   electron-builder 的 electronDist 指向 node_modules/electron/dist，那里只有
+ *   **本机架构**的运行时。所以出另一架构时不能只加 --x64 —— 它会把 arm64 的
+ *   二进制塞进名为 x64 的包里，Intel 机器打不开且看不出原因。
+ *   这里对非本机架构强制要求 build/electron-<arch>/ 事先存在（下载步骤见
+ *   electron-builder.yml 顶部注释），并把这个目录作为 electronDist 传下去。
  */
 
 import fs from 'node:fs';
@@ -33,6 +41,16 @@ const WITH_UNPACKED = process.argv.includes('--unpacked');
 const PORTABLE_ONLY = process.argv.includes('--portable-only');
 const FINAL = 'dist-app';
 const TARGETS = PORTABLE_ONLY ? ['portable'] : ['nsis', 'portable'];
+
+/** 目标架构：x64 / arm64 / 空（跟随 electron-builder 默认 = 本机架构） */
+const ARCH = process.argv.includes('--x64')
+  ? 'x64'
+  : process.argv.includes('--arm64')
+    ? 'arm64'
+    : '';
+const HOST_ARCH = process.arch === 'x64' ? 'x64' : process.arch === 'arm64' ? 'arm64' : process.arch;
+/** 非本机架构时用的独立运行时目录 */
+const ARCH_ELECTRON_DIST = ARCH ? path.join(ROOT, 'build', `electron-${ARCH}`) : '';
 
 function step(msg) {
   console.log(`\n▸ ${msg}`);
@@ -127,6 +145,30 @@ if (PORTABLE_ONLY && PLATFORM === 'win') {
   args.push('-c.win.target=portable');
 }
 // Mac/Linux 不支持 portable-only 参数，忽略
+
+/**
+ * 架构 = 本机架构时沿用 yml 里的 electronDist（最快，不重新下载）。
+ * 出「另一架构」必须换运行时目录，否则会把本机二进制塞进对方架构的包里
+ * —— 那种包体积正常、能挂载、能拖进 /Applications，但一启动就崩，
+ * 报 "Bad CPU type in executable"，排查时极易误判成系统兼容性问题。
+ */
+if (ARCH) {
+  args.push(`--${ARCH}`);
+  if (ARCH !== HOST_ARCH) {
+    if (!fs.existsSync(path.join(ARCH_ELECTRON_DIST, 'version'))) {
+      console.error(
+        `\n✗ 缺少 ${ARCH} 架构的 Electron 运行时：${path.relative(ROOT, ARCH_ELECTRON_DIST)}\n` +
+          `  先准备（自动对齐 node_modules/electron 的版本，并校验二进制架构）：\n\n` +
+          `    npm run prep:electron-${ARCH}\n\n` +
+          `  然后重跑本命令。\n`,
+      );
+      process.exit(1);
+    }
+    args.push(`-c.electronDist=${path.relative(ROOT, ARCH_ELECTRON_DIST).replace(/\\/g, '/')}`);
+    console.log(`  · 交叉构建：本机 ${HOST_ARCH} → 目标 ${ARCH}`);
+    console.log(`  · 运行时：${path.relative(ROOT, ARCH_ELECTRON_DIST)}`);
+  }
+}
 
 // 构建子进程环境：清除 IDE/沙箱注入的 fs shim（会拦截 asar 文件操作导致打包失败）
 const buildEnv = { ...process.env };

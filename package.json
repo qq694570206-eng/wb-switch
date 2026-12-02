@@ -33,7 +33,10 @@
     "test:models": "node tests/modelfetch.mjs",
     "build:win": "node scripts/build-portable.mjs",
     "build:mac": "node scripts/build-portable.mjs --mac",
-    "build:linux": "node scripts/build-portable.mjs --linux"
+    "build:linux": "node scripts/build-portable.mjs --linux",
+    "build:mac:x64": "node scripts/build-portable.mjs --mac --x64",
+    "build:mac:arm64": "node scripts/build-portable.mjs --mac --arm64",
+    "prep:electron-x64": "node scripts/prep-electron-arch.mjs x64"
   },
   "keywords": [
     "workbuddy",

@@ -57,25 +57,30 @@ portable:
 # icns 图标：Windows 上无法生成 icns，electron-builder 会用 PNG 自动生成
 # 不签名不公证，用户需要右键「打开」绕过 Gatekeeper
 #
-# 只出 arm64：electronDist 指向 node_modules/electron/dist，里面只有本机架构的运行时。
-# 如果这里写 x64 + arm64，两次构建会复用同一个运行时，且 artifactName 不含架构，
-# 后一次直接覆盖前一次 —— 出来的「x64」DMG 里其实是 arm64 二进制，Intel 机器打不开。
+# 架构由命令行决定（scripts/build-portable.mjs 的 --x64 / --arm64），
+# 这里不写死 arch，否则会覆盖掉命令行参数。
 #
-# 要出 Intel 版：先下 x64 运行时再构建
-#   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
-#   node node_modules/electron/install.js   # arch 由 npm_config_arch 决定
-#   npm_config_arch=x64 npm rebuild electron
-# 或改用 --universal（需同时具备两个运行时，会合并成一份通用包）。
+# 关键：electronDist 默认指向 node_modules/electron/dist，里面**只有本机架构**
+# 的运行时。出另一架构时必须换目录，否则会把本机二进制塞进对方架构的包里 ——
+# 那种 DMG 体积正常、能挂载、能拖进 /Applications，但一启动就报
+# "Bad CPU type in executable"，极易误判成系统兼容性问题。
+#
+# 准备另一架构的运行时（版本号必须与 node_modules/electron 一致）：
+#   EV=$(node -p "require('./node_modules/electron/package.json').version")
+#   mkdir -p build/electron-x64 && cd build/electron-x64
+#   curl -L -o ev.zip "https://npmmirror.com/mirrors/electron/$EV/electron-v$EV-darwin-x64.zip"
+#   unzip -q ev.zip && rm ev.zip && cd -
+#   npm run build:mac:x64        # → dist-app/wb-switch-<version>-x64.dmg
 mac:
   icon: assets/icon.png
   category: public.app-category.developer-tools
   target:
     - target: dmg
-      arch:
-        - arm64
 
+# 产物名带架构：不带的话两次构建会互相覆盖，
+# 最后的 DMG 看起来是"新打的"，实际架构取决于谁后跑。
 dmg:
-  artifactName: wb-switch-${version}.dmg
+  artifactName: wb-switch-${version}-${arch}.dmg
   contents:
     - { x: 130, y: 220 }
     - { x: 410, y: 220, type: link, path: /Applications }
