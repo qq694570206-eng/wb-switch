@@ -38,3 +38,29 @@ export function now(): string {
 export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
+
+/**
+ * 可被取消的等待。
+ *
+ * 为什么需要：客户端断开后网关仍在 `await sleep(退避)` / `await sleep(429 等待)`，
+ * 这段时间里该后端的 inflight 槽位一直挂着。用户侧看到的是「已经取消了，
+ * 但下一个请求还是排队」—— 泄漏点就在 sleep 上。
+ *
+ * signal 已 abort 时立即返回（不睡），睡到一半被 abort 也立即返回。
+ * **不抛异常**：调用方只想知道「还要不要继续」，用返回值判断即可，
+ * 避免中断逻辑散布成 try/catch。
+ */
+export function sleepUnless(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (!signal) return sleep(ms).then(() => true);
+  return new Promise<boolean>((resolve) => {
+    const done = (ok: boolean): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(ok);
+    };
+    const onAbort = (): void => done(false);
+    const timer = setTimeout(() => done(true), ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}

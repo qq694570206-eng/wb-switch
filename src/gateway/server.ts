@@ -33,7 +33,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { rewriteJsonModel, SseModelRewriter } from './echo.js';
 import { judgeJsonBody, judgeSseBuffer, judgeResponseText } from './response-shape.js';
 import {
-  now, sleep, type RuntimeConfig,
+  now, sleep, sleepUnless, type RuntimeConfig,
   DEFAULT_RATE_RETRIES, DEFAULT_RATE_MAX_WAIT_MS,
 } from './util.js';
 import { deriveProtocolUrl } from './endpoint.js';
@@ -167,6 +167,14 @@ type FailureClass =
    * 只会把预算烧在同一个坑里。
    */
   | { kind: 'invalid'; status: number; detail: string }
+  /**
+   * 客户端自己断开（取消请求 / 关了窗口）。
+   *
+   * 必须与 transient 分开：它不是后端的问题，不能记健康表、不能计熔断 ——
+   * 否则用户多点几次「停止」，后端就被自己人推成 open，之后正常请求全被跳过。
+   * 主循环拿到这一类会直接放弃本条请求（不再换后端，换了也没人收）。
+   */
+  | { kind: 'aborted'; detail: string }
   | { kind: 'client'; status: number; detail: string };
 
 /** 这些错误码代表「地址当下就是不可用的」，重试不会改变结果 */
@@ -902,10 +910,22 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       };
 
       // ── 客户端取消传播 ──
+      /**
+       * 请求级取消信号。客户端断开时 abort，所有「还没吐数据的等待」立即结束。
+       *
+       * 以前只置了 `clientGone` 这个布尔量，睡觉中的请求要睡完才看它一眼，
+       * upstream 请求更是完全没有被中止 —— 客户端早就走了，网关还攥着 socket
+       * 等上游首字节（实测有 300 秒才释放 inflight 的记录）。这就是「时不时
+       * 会漏」的直接来源：并发达上限后，新请求只能排队到 queue-timeout。
+       */
+      const reqAbort = new AbortController();
       let clientGone = false;
       res.on('close', () => {
         clientGone = true;
         if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+        // 中途 abort 不能影响已经写完的响应，只在真的没写完时才显得有意义；
+        // abort() 本身是幂等的，重复调用无副作用。
+        try { reqAbort.abort(); } catch { /* ignore */ }
       });
 
       const backends = resolveBackends(root, route.backends, { kind: route.kind });
@@ -1082,14 +1102,23 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           continue;
         }
 
-        const gotSlot = await acquireInflight(health, bKey, deadline);
-        if (!gotSlot) {
-          attemptsLog.push(`${bKey}:queue-timeout`);
-          health.releaseProbeSlot(bKey);
-          continue;
-        }
-
+        /**
+         * 探测名额与并发槽位必须成对归还，且要覆盖**所有**退出路径。
+         *
+         * 原来的写法只在 ok / final / clientGone 三条路径 releaseProbeSlot，
+         * 而「正常失败 → 切下一个后端」走的是 fallthrough —— 这条最常见的路径
+         * 上 probing 永远留在 true。此后该后端每次都被 isAvailable 判成不可用，
+         * 一条路由的成员逐个失效，最终所有后端都被跳过：请求空转满 60 秒预算
+         * 后报 503（日志特征正是 backend:"-"、ms≈60045、outcome:"exhausted"）。
+         */
+        let gotSlot = false;
         try {
+          gotSlot = await acquireInflight(health, bKey, deadline, reqAbort.signal);
+          if (!gotSlot) {
+            attemptsLog.push(`${bKey}:queue-timeout`);
+            continue;
+          }
+
           const maxAttempts = 1 + cfg.transientRetries;
           let attemptFailure = '';
           /** 本次后端是否还有「透传 → 换协议转换」的降级机会 */
@@ -1117,12 +1146,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               imagesMode,
               wrapAsChat: route.kind === 'image' && isChat,
               alias: route.alias,
-            }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert, rateGate);
+            }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert, rateGate, reqAbort.signal);
             if (result.outcome === 'ok') {
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
               attemptsLog.push(`${bKey}:ok`);
-              health.releaseProbeSlot(bKey);
+              // 探测名额不在这里还：外层 finally 统一归还，避免再有路径漏掉
               // 被动观测：记录该后端**实际**说成的协议（透传=客户端协议，转换=路径终点）。
               // 早前这里写死 'responses' : 'chat'，与实际协议脱钩，会把只支持 anthropic
               // 的上游记成 chat，污染 egress 档案。
@@ -1137,7 +1166,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               if (result.failure) recordFailureToHealth(health, bKey, result.failure);
               rateWaits++;
               attemptsLog.push(`${bKey}:rate-wait-${Math.round(result.waitMs)}ms`);
-              await sleep(result.waitMs);
+              // 可取消等待：客户端已断开就立刻放弃，别把槽位睡满
+              if (!(await sleepUnless(result.waitMs, reqAbort.signal))) break;
               attempt--; // 429 等待不消耗瞬时重试额度
               continue;
             }
@@ -1176,6 +1206,17 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             // 永远不会累计异常、永远不会冷却——保护形同虚设。
             const fc = result.failure!;
             attemptFailure = `${fc.kind}:${fc.detail}`;
+            /**
+             * 客户端取消：立刻收尾，别换后端 —— 换了也没人收结果。
+             *
+             * 也**不记健康表**：这不是后端的错。早期把这类并进 transient，
+             * 用户连点几次「停止」就能把正常后端推成 open。
+             */
+            if (fc.kind === 'aborted') {
+              attemptsLog.push(`${bKey}:aborted`);
+              log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
+              return;
+            }
             recordFailureToHealth(health, bKey, fc);
             // v3：非客户端错误（429/限流/5xx/超时等真实异常）才计连续异常；
             // 400/404 多半是模型名错配，重试没意义，但也不该烧掉组额度。
@@ -1190,8 +1231,7 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
             if (result.outcome === 'final') {
               attemptsLog.push(`${bKey}:${result.detail ?? 'final'}`);
-              health.releaseProbeSlot(bKey);
-              return; // 最终失败已回复客户端
+              return; // 最终失败已回复客户端（名额由外层 finally 归还）
             }
 
             // 非瞬时类：不重试本后端，立即切换
@@ -1202,13 +1242,13 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             // 瞬时类还有次数：退避后重试
             if (attempt < maxAttempts && !clientGone && Date.now() < deadline) {
               const delay = backoffMs(attempt);
-              await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
+              // 可取消退避：客户端已走就别再睡
+              if (!(await sleepUnless(Math.min(delay, Math.max(0, deadline - Date.now())), reqAbort.signal))) break;
             }
           }
 
           if (clientGone) {
             log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'aborted', failed: 'client closed' });
-            health.releaseProbeSlot(bKey);
             return;
           }
 
@@ -1221,7 +1261,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
           }
           lastFailure = attemptFailure;
         } finally {
-          health.endInflight(bKey);
+          /**
+           * 两个名额都在这里还，且顺序无关：endInflight 只减计数，
+           * releaseProbeSlot 只是把 probing 置 false。
+           *
+           * `gotSlot` 为 false 说明并发槽位压根没拿到，不能减 —— 否则会把
+           * 别人在跑的请求的占用也扣掉，信号量就此失真。
+           */
+          if (gotSlot) health.endInflight(bKey);
+          health.releaseProbeSlot(bKey);
         }
       }
 
@@ -1311,6 +1359,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
        * 把等待毫秒数交回去（`waitMs`），真正 sleep 由主循环做。
        */
       rateGate?: { allow: boolean; maxWaitMs: number; deadline: number; prepWaitMs: number; key: string },
+      /**
+       * 客户端取消信号。
+       *
+       * 一旦 abort：立刻 destroy 上游请求并 finish —— 不等首字节超时。
+       * 少了这一步，客户端走了网关还攥着 socket，inflight 槽位要等到
+       * first-byte / read timeout 才还（实测出现过 300 秒），并发一满
+       * 后续请求就全排在 queue-timeout 上，用户侧表现为「莫名卡住」。
+       */
+      abortSignal?: AbortSignal,
     ): Promise<ForwardResult> {
       // 图片请求：端点从 chat url 换成 images/generations|edits
       let target = new URL(backend.url);
@@ -1390,7 +1447,20 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
         const rt = cfgRef.cfg;
         const isImages = !!imagesCtx?.imagesMode;
         const connectMs = isImages ? IMAGES_TIMEOUT_MS : rt.connectTimeoutMs;
-        const firstByteMs = isImages ? IMAGES_TIMEOUT_MS : rt.firstByteTimeoutMs;
+        /**
+         * 首字节预算要**同时**受全局 deadline 约束。
+         *
+         * 原来只看 firstByteTimeoutMs（默认 45s，用户配到 120s）：一个后端在
+         * 预算只剩 3 秒时开始思考，仍会等满 120s —— 客户端早就该拿到 503 了，
+         * 却在第 60 秒之后才被发现超预算。日志里 `ms≈60045` 且 `backend:"-"`
+         * 的空转记录，一部分就是这么来的。
+         *
+         * 取「本段超时」与「距离 deadline 还剩多少」的较小值，保证不超总预算。
+         */
+        const remainingBudget = Math.max(1_000, (rateGate?.deadline ?? Date.now() + rt.firstByteTimeoutMs) - Date.now());
+        const firstByteMs = isImages
+          ? IMAGES_TIMEOUT_MS
+          : Math.min(rt.firstByteTimeoutMs, remainingBudget);
         const armFirstByte = (): void => {
           clearPhase();
           phaseTimer = setTimeout(() => {
@@ -1405,8 +1475,29 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
         const finish = (r: ForwardResult) => {
           clearPhase();
+          detachAbort();
           if (!settled) { settled = true; resolvePromise(r); }
         };
+
+        /**
+         * 客户端取消 → 立刻断上游。
+         *
+         * 用 destroy 而不是 abort()：我们需要它走 upstreamReq 的 'error' 路径之外
+         * 的一条确定分支（直接 finish），否则错误会被当成普通网络失败记进健康表，
+         * 把「用户自己取消」算成后端故障，白白推高熔断。
+         */
+        const onAbort = (): void => {
+          if (settled) return;
+          try { upstreamReq.destroy(); } catch { /* ignore */ }
+          finish({ outcome: 'retry', failure: { kind: 'aborted', detail: 'client closed' } });
+        };
+        const detachAbort = (): void => {
+          abortSignal?.removeEventListener('abort', onAbort);
+        };
+        if (abortSignal) {
+          if (abortSignal.aborted) { onAbort(); return; }
+          abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
 
         const upstreamReq = (isTls ? httpsRequest : http.request)(
           {
@@ -2068,9 +2159,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       return [...lead, ...degraded];
     }
 
-    async function acquireInflight(ht: BackendHealthTable, key: string, deadline: number): Promise<boolean> {
+    async function acquireInflight(
+      ht: BackendHealthTable,
+      key: string,
+      deadline: number,
+      signal?: AbortSignal,
+    ): Promise<boolean> {
       const t0 = Date.now();
       for (;;) {
+        if (signal?.aborted) return false;
         if (ht.inflightOf(key) < DEFAULT_MAX_INFLIGHT) {
           ht.beginInflight(key);
           return true;
