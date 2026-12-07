@@ -50,6 +50,14 @@ interface SeqState {
   lastCooldownAt: number;
   /** 最近一次计数的请求 id（同请求多轮重试去重） */
   lastReq: string;
+  /**
+   * 最近计过数的请求 id 窗口（环形，只保留最近若干个）。
+   *
+   * 为什么不能只用 lastReq 单槽：并发场景下同一后端会被 A → B → A 这样交错
+   * 命中，单槽记录会被 B 覆盖，A 的第二次上报于是被当成新请求再计一次 ——
+   * 一条请求能把阈值放大成 N 次。单槽只能挡住「连续同 rid」这种最简单的情形。
+   */
+  recentReqs: string[];
   /** 最近一次失败时间戳（0 = 从未） */
   lastFailAt: number;
   /** 累计失败次数（仅观测，不参与判定；与 okCount 同口径：rid 去重） */
@@ -116,7 +124,7 @@ export type SequenceSchedulerOptions = Partial<SeqConfig> & { statePath?: string
 interface PersistedState {
   version: 1;
   savedAt: string;
-  states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq'>>;
+  states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq' | 'recentReqs'>>;
 }
 
 /** 一次失败上报后的状态迁移描述 */
@@ -251,9 +259,10 @@ export class SequenceScheduler {
     }
 
     // 同一请求的多轮重试：只计第一次
-    if (reqKey && s.lastReq === reqKey) {
+    if (reqKey && this.seenReq(s, reqKey)) {
       return { consecutive: s.consecutive, groups: s.groups, enteredCooldown: false, counted: false };
     }
+    if (reqKey) this.rememberReq(s, reqKey);
     s.lastReq = reqKey;
     s.lastFailAt = t;
     // 累计失败次数：只在「真正计入调度判定」的失败上累加
@@ -328,6 +337,23 @@ export class SequenceScheduler {
     // enterCount / lastCooldownAt / lastFailAt 保留：它们是历史证据，不参与判定
   }
 
+  /** 该请求 id 是否已在去重窗口里（即本次失败已经计过数） */
+  private seenReq(s: SeqState, reqKey: string): boolean {
+    return reqKey === s.lastReq || s.recentReqs.includes(reqKey);
+  }
+
+  /**
+   * 把请求 id 记进去重窗口。
+   *
+   * 窗口上限 32：并发在途请求数远小于这个数（per-backend inflight 上限 6），
+   * 留这么多足够覆盖「同一条 fallback 链里反复回来」的情形，内存也可忽略。
+   */
+  private rememberReq(s: SeqState, reqKey: string): void {
+    if (s.recentReqs.includes(reqKey)) return;
+    s.recentReqs.push(reqKey);
+    if (s.recentReqs.length > 32) s.recentReqs.shift();
+  }
+
   /** 全部模型当前是否都不可用（调度层快速失败用） */
   allCooling(keys: string[]): boolean {
     this.reclaim();
@@ -383,6 +409,7 @@ export class SequenceScheduler {
         enterCount: 0,
         lastCooldownAt: 0,
         lastReq: '',
+        recentReqs: [],
         lastFailAt: 0,
         failCount: 0,
         okCount: 0,
@@ -419,9 +446,9 @@ export class SequenceScheduler {
   flush(): void {
     if (!this.statePath) return;
     try {
-      const states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq'>> = {};
+      const states: Record<string, Omit<SeqState, 'lastReq' | 'lastOkReq' | 'recentReqs'>> = {};
       for (const [k, s] of this.states) {
-        const { lastReq: _drop, lastOkReq: _drop2, ...rest } = s;
+        const { lastReq: _drop, lastOkReq: _drop2, recentReqs: _drop3, ...rest } = s;
         states[k] = rest;
       }
       const payload: PersistedState = {
@@ -461,6 +488,8 @@ export class SequenceScheduler {
           enterCount: num(v.enterCount),
           lastCooldownAt: num(v.lastCooldownAt),
           lastReq: '',
+          // 去重窗口不落盘：它只对「正在飞的请求」有意义，重启后这些请求已经没了
+          recentReqs: [],
           lastFailAt: num(v.lastFailAt),
           failCount: num((v as { failCount?: unknown }).failCount),
           okCount: num((v as { okCount?: unknown }).okCount),

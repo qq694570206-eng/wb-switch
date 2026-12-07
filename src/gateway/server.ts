@@ -61,8 +61,19 @@ interface LogLine {
   status: number;
   ms: number;
   bytes: number;
+  /**
+   * 这条记录属于哪一类。
+   *
+   * 日志里混着两种形状：`attempt`（单次上游尝试，有 attempt 段号、无 outcome）
+   * 和 `final`（一条请求的最终结论，有 outcome、无 attempt）。早期靠「有没有
+   * outcome 字段」去猜，分析脚本一写就得写两套判断。显式标注后可以直接
+   * `jq 'select(.kind=="final")'`。
+   *
+   * 旧日志没有这个字段，按「有 outcome → final，否则 attempt」兼容即可。
+   */
+  kind?: 'attempt' | 'final';
   attempt?: number;
-  outcome?: 'ok' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown' | 'retry' | 'smart_miss';
+  outcome?: 'ok' | 'partial' | 'switched' | 'exhausted' | 'aborted' | 'final' | 'cooldown' | 'retry' | 'smart_miss';
   /** 失败原因（**仅失败时写**；成功但经过协议转换请用 via） */
   failed?: string;
   /**
@@ -116,6 +127,20 @@ const RATE_RETRY_RESERVE_MS = 1_500;
 /** per-backend inflight 上限 */
 const DEFAULT_MAX_INFLIGHT = 6;
 const QUEUE_TIMEOUT_MS = 30_000;
+/**
+ * 单个后端在「还有后续成员」时，至少分到多少预算（ms）。
+ *
+ * 没有这个下限时，成员一多（比如 5 个后端的组合），每片只剩 12s，
+ * 短暂的高延迟就可能把后面本来能活的成员饿死。
+ */
+const MIN_SLICE_MS = 5_000;
+/**
+ * 熔断/半开后端作为队尾兜底时，单次探测的预算上限（ms）。
+ *
+ * 这类后端大概率还是失败，探测的意义只是「万一恢复了」。给它整片预算
+ * 会拖慢真正健康的成员，所以单独压一个短上限。
+ */
+const PROBE_BUDGET_MS = 15_000;
 
 /**
  * 429 等待窗口（key = profile/model）。
@@ -386,9 +411,61 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       }
     };
 
+    /**
+     * 日志轮转状态。
+     *
+     * appendFileSync 不设上限，长期常驻的网关会把 gateway.log 撑到几十 MB：
+     * 一次 `tail` 读进内存就卡，界面上的日志视图也会拖慢。这里做最朴素的
+     * 「单文件超阈值就改名轮转、只留 N 份」，足以应对「一个常驻进程跑几个月」。
+     *
+     * 计数放在内存里（每 N 次写才 stat 一次），避免每条日志都触发 syscall。
+     */
+    const LOG_MAX_BYTES = Number(process.env.WB_GW_LOG_MAX_BYTES) > 0
+      ? Number(process.env.WB_GW_LOG_MAX_BYTES)
+      : 8 * 1024 * 1024; // 8MB
+    const LOG_KEEP = Number(process.env.WB_GW_LOG_KEEP) > 0
+      ? Math.min(20, Number(process.env.WB_GW_LOG_KEEP))
+      : 3;
+    let logWrites = 0;
+    let logBytes = 0;
+
+    /** 启动时摸一下现有大小，别等写到 8MB 才发现文件早就超了 */
+    try { logBytes = fs.statSync(logFile).size; } catch { logBytes = 0; }
+
+    const rotateLogIfNeeded = (): void => {
+      if (logBytes < LOG_MAX_BYTES) return;
+      try {
+        // 从最老的往前挪：.2 → .3、.1 → .2、log → .1，超出保留数的自然被覆盖
+        for (let i = LOG_KEEP - 1; i >= 1; i--) {
+          const from = `${logFile}.${i}`;
+          if (fs.existsSync(from)) fs.renameSync(from, `${logFile}.${i + 1}`);
+        }
+        fs.renameSync(logFile, `${logFile}.1`);
+      } catch {
+        /* 轮转失败不能影响转发：继续往原文件写就是了 */
+      }
+      logBytes = 0;
+    };
+
     const writeLog = (line: LogLine) => {
       try {
-        fs.appendFileSync(logFile, JSON.stringify(line) + '\n');
+        /*
+         * 自动补 kind：调用点有几十处，逐个改容易漏，而且漏一处就出现
+         * 「有的带 kind 有的不带」。统一在这里按形状推断。
+         *
+         * 判定顺序**必须先看 attempt**：有些 attempt 级记录为了复用渲染
+         * 也写了 outcome:'final'（表示「这一发就是个终态错误」），但它们本质
+         * 仍是「第 N 次上游尝试」。用 attempt 存在与否区分才准确：
+         *   有 attempt 段号 → attempt（单次上游尝试）
+         *   否则            → final（一条请求的最终结论 / 心跳统计）
+         */
+        const kind: 'attempt' | 'final' =
+          line.kind ?? (line.attempt !== undefined ? 'attempt' : 'final');
+        const text = JSON.stringify({ ...line, kind }) + '\n';
+        logBytes += Buffer.byteLength(text);
+        // 每 200 条查一次大小，避免每条日志都 stat
+        if (++logWrites % 200 === 0) rotateLogIfNeeded();
+        fs.appendFileSync(logFile, text);
       } catch {
         /* 日志失败不影响转发 */
       }
@@ -971,6 +1048,30 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
        */
       let rateWaits = 0;
 
+      /**
+       * ── 预算是全链共享的，但必须按成员切片 ──
+       *
+       * 反例（v2.7.5 及以前）：链头后端一次请求重试 `retry` 轮（默认 3，
+       * 有人配成 10），退避 500ms→8s 累计正好吃满 60s 预算。日志特征：
+       * 同一个 backend 出现 attempt=1..N 的连续记录，最后一行 `switched
+       * (give-up)`，紧接着整链 `exhausted: budget` —— **后面的成员一次
+       * 都没被完整打过**。
+       *
+       * 更隐蔽的后果：链头能攒满异常组进入冷却，而排在后面的成员永远只
+       * 捡到链头吃剩的零碎时间、攒不满组阈值 → **永远不会冷却**，位置固定
+       * 在队头继续吃预算，形成自锁循环。
+       *
+       * 所以：每个健康成员分到「剩余预算 ÷ 剩余成员数」的一份，且不低于
+       * MIN_SLICE_MS。用它同时约束首字节超时和重试次数，任何一个成员都
+       * 吃不掉别人的那份。
+       */
+      const sliceOf = (idx: number): number => {
+        const remain = Math.max(0, deadline - Date.now());
+        const rest = ordered.length - idx;
+        if (rest <= 1) return remain; // 末位成员吃掉剩下的全部
+        return Math.max(MIN_SLICE_MS, Math.floor(remain / rest));
+      };
+
       // 流式请求在真正开始转发前开流（此后的等待都有心跳兜着）
       if (clientStream) openStream();
 
@@ -1112,6 +1213,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
          * 后报 503（日志特征正是 backend:"-"、ms≈60045、outcome:"exhausted"）。
          */
         let gotSlot = false;
+        /**
+         * 本后端可用的截止时间。默认等于全链 deadline，拿到并发槽位后按
+         * 「剩余预算 ÷ 剩余成员数」收窄 —— 见上方 sliceOf 的说明。
+         * 声明在 try 之外，finally 里要用它归还名额。
+         */
+        let backendDeadline = deadline;
         try {
           gotSlot = await acquireInflight(health, bKey, deadline, reqAbort.signal);
           if (!gotSlot) {
@@ -1119,7 +1226,19 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             continue;
           }
 
-          const maxAttempts = 1 + cfg.transientRetries;
+          /**
+           * 待探测后端（熔断到期 / half-open）只给一次短探测，不重试、不占整片预算。
+           * 它大概率还是坏的，把重试次数和预算花在它身上等于把后面健康成员饿死。
+           */
+          const probingBackend = !health.isHealthy(bKey);
+          const isLastBackend = i === ordered.length - 1;
+          if (probingBackend) {
+            backendDeadline = Math.min(deadline, Date.now() + PROBE_BUDGET_MS);
+          } else if (!isLastBackend) {
+            backendDeadline = Math.min(deadline, Date.now() + sliceOf(i));
+          }
+
+          const maxAttempts = probingBackend ? 1 : 1 + cfg.transientRetries;
           let attemptFailure = '';
           /** 本次后端是否还有「透传 → 换协议转换」的降级机会 */
           let canFallbackToConvert = backendEnvelope === null && convertFallback !== null;
@@ -1128,7 +1247,8 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             if (clientGone) break;
-            if (Date.now() >= deadline) break;
+            // 用本后端的切片截止时间，而不是全链 deadline：否则链头会吃掉整片预算
+            if (Date.now() >= backendDeadline) break;
 
             /**
              * 429 闸门：只有「末位后端 + 还有等待额度」才允许原地等。
@@ -1137,7 +1257,12 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
             const rateGate = {
               allow: isLast && rateWaits < cfg.rateRetries,
               maxWaitMs: cfg.rateMaxWaitMs,
-              deadline,
+              /*
+               * 用本后端的切片截止时间而不是全链 deadline：
+               * 首字节超时、429 原地等待都会以它为上界，避免某个后端在
+               * 自己的切片已经用完时还继续占用全链预算。
+               */
+              deadline: backendDeadline,
               // 上游没给 Retry-After 时的兜底等待：1s → 2s → 4s，±20% 抖动防惊群
               prepWaitMs: Math.round(RATE_BACKOFF_BASE_MS * 2 ** rateWaits * (1 + (Math.random() * 2 - 1) * 0.2)),
               key: bKey,
@@ -1148,6 +1273,15 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               alias: route.alias,
             }, usedEnvelope, flow, maxAttempts, backendTargetProtocol, canFallbackToConvert, rateGate, reqAbort.signal);
             if (result.outcome === 'ok') {
+              if (result.partial) {
+                /*
+                 * 部分交付：失败已由 forwardOnce 记进健康表（stream 类）。
+                 * 这里**不能**再 recordOk —— 一次成功会把连续失败清零、把熔断
+                 * 直接关上，"流断在半路"就永远学不到任何东西。
+                 */
+                attemptsLog.push(`${bKey}:partial`);
+                return;
+              }
               health.recordOk(bKey, Date.now() - started);
               seq.recordOk(bKey, rid); // v3：成功清连续异常（组记录保留）；rid 去重与失败侧口径一致
               attemptsLog.push(`${bKey}:ok`);
@@ -1240,10 +1374,16 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               break;
             }
             // 瞬时类还有次数：退避后重试
-            if (attempt < maxAttempts && !clientGone && Date.now() < deadline) {
+            if (attempt < maxAttempts && !clientGone && Date.now() < backendDeadline) {
               const delay = backoffMs(attempt);
+              /*
+               * 退避后如果已经越过本后端的切片上界，就不要再睡了 —— 提前收工
+               * 把剩下的预算留给后面的成员。这是「链头吃光预算」最直接的堵口：
+               * 睡下去必有下一次尝试，那次尝试必然超出切片。
+               */
+              if (Date.now() + delay >= backendDeadline) break;
               // 可取消退避：客户端已走就别再睡
-              if (!(await sleepUnless(Math.min(delay, Math.max(0, deadline - Date.now())), reqAbort.signal))) break;
+              if (!(await sleepUnless(Math.min(delay, Math.max(0, backendDeadline - Date.now())), reqAbort.signal))) break;
             }
           }
 
@@ -1285,6 +1425,14 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
       detail?: string;
       /** 429 原地重试：主循环需要先等这么久再重发同一后端 */
       waitMs?: number;
+      /**
+       * 部分交付：上游流中途断了，客户端只收到半截内容。
+       *
+       * 语义上算「这次没拿到完整回答」，所以上层不能再调 `recordOk` ——
+       * 否则会把 forwardOnce 内部刚记下的 `recordFail('stream')` 当场抹掉，
+       * 表现为「流断了但成功率还是 100%」。
+       */
+      partial?: boolean;
     }
 
     /** 一个「因协议不匹配而被挡下」的后端（终态错误里回给客户端） */
@@ -2057,9 +2205,26 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                   res.end();
                 }
               } catch { /* ignore */ }
-              if (streamFailed) health.recordFail(bKey, 'stream', 'mid-stream');
-              writeLog({ ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started, bytes, outcome: 'ok' });
-              finish({ outcome: 'ok' });
+              /*
+               * 流式收尾：`streamFailed` 表示「上游中途断了」，但客户端仍然收到了
+               * 已写出的那部分内容 —— 旧实现一律记 `outcome:'ok'`，于是日志里出现
+               * `{"outcome":"ok","failed":"stream error: aborted","ms":639710}` 这种
+               * 自相矛盾的记录，成功率被虚高掩盖。
+               *
+               * 现在把交付结果如实带回去：成功判定改为同时看 `ok` 与 `failed` 为空。
+               * 注意**仍然返回 ok**（不切换后端）—— 流已经发出去了，重放会重复内容。
+               */
+              if (streamFailed) {
+                health.recordFail(bKey, 'stream', 'mid-stream');
+                writeLog({
+                  ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started, bytes,
+                  outcome: 'partial', failed: 'stream interrupted mid-delivery',
+                });
+                finish({ outcome: 'ok', partial: true });
+              } else {
+                writeLog({ ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started, bytes, outcome: 'ok' });
+                finish({ outcome: 'ok' });
+              }
             });
             upstreamRes.on('error', err => {
               if (rejected) return;
@@ -2075,9 +2240,9 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
               health.recordFail(bKey, 'stream', err.message);
               writeLog({
                 ts: now(), rid, alias, backend: backendLabel, status, ms: Date.now() - started, bytes,
-                outcome: 'ok', failed: `stream error: ${err.message}`,
+                outcome: 'partial', failed: `stream error: ${err.message}`,
               });
-              finish({ outcome: 'ok' }); // 已尽力交付，不切换
+              finish({ outcome: 'ok', partial: true }); // 已尽力交付，不切换；partial 让上层不记成功
             });
             // 客户端断开：停止透传（中止上游流）
             res.on('close', () => {

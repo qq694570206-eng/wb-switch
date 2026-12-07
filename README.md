@@ -504,7 +504,7 @@ npm run prep:electron-x64  # 准备 Intel 运行时（下载 119MB 到 build/ele
 npm run build:win      # Windows → dist-app/*.exe（安装版 + 免安装）
 npm run build:linux    # Linux → dist-app/*.AppImage + deb
 npm run build:exe      # 命令行单文件（SEA，按需）
-npm test               # 47 个测试文件
+npm test               # 51 个测试文件
 npm run typecheck      # tsc --noEmit
 ```
 
@@ -599,12 +599,12 @@ src/
 └── cli.ts               # 命令分派入口
 assets/                  # 图标（512² PNG + 多尺寸 ICO）
 scripts/                 # 构建：build-gui / build-portable / build-exe / make-icon / clean …
-tests/                   # 47 个 .mjs 测试文件
+tests/                   # 51 个 .mjs 测试文件
 ```
 
 ### 测试
 
-`npm test` 跑全部 47 个测试文件，覆盖：
+`npm test` 跑全部 51 个测试文件，覆盖：
 
 - **命令行**：`smoke`（端到端）、`cli-targets`、`targets`
 - **网关**：`gateway`、`gateway2`、`response-shape`、`responses`、`egress`、`rate-retry`、`heartbeat`、`concurrency-isolation`

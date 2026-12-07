@@ -96,8 +96,25 @@ export function decide(input: DecideInput): Decision {
   // 4) 无路可走
   return {
     kind: 'blocked',
-    reason: `源不支持 ${clientProtocol}（支持 ${upstreamProtocols.join('/')}），且无可用的转换路径`,
+    reason: noConverterHint(clientProtocol, upstreamProtocols),
   };
+}
+
+/**
+ * 区分两种 blocked，别让用户以为是自己的源配错了。
+ *
+ * 「源不支持 X」听起来像源的问题；但 gemini 这类情况其实是**网关侧没有
+ * 转换器实现**（`translate/install.ts` 只注册了 chat/responses/anthropic
+ * 的两两互转）。两者的处置完全不同：前者换源即可，后者只能等实现或直连。
+ */
+function noConverterHint(clientProtocol: WireProtocol, upstreamProtocols: WireProtocol[]): string {
+  const targets = upstreamProtocols.join('/');
+  const known = new Set<WireProtocol>(['chat', 'responses', 'anthropic']);
+  const unsupported = upstreamProtocols.filter((p) => !known.has(p));
+  if (unsupported.length === upstreamProtocols.length) {
+    return `网关暂未实现 ${unsupported.join('/')} 协议的转换器（当前只支持 chat/responses/anthropic 互转），无法从 ${clientProtocol} 转过去`;
+  }
+  return `源不支持 ${clientProtocol}（支持 ${targets}），且无可用的转换路径`;
 }
 
 /**

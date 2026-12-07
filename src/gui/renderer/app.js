@@ -1370,14 +1370,32 @@
     return typeof v === 'string' && v ? v : 'auto';
   }
 
-  /** 可选的协议声明（与网关 egress 的 wireProtocol 取值一致） */
+  /**
+   * 可选的协议声明（与网关 egress 的 wireProtocol 取值一致）。
+   *
+   * `unsupported: true` 标记「枚举里有、但网关没有对应转换器」的协议。
+   * 当前只有 gemini：`translate/install.ts` 只注册了 chat/responses/anthropic
+   * 三者的两两互转，没有任何 gemini 边 —— 把它列进可选却不说明，用户选中后
+   * 请求会直接判 blocked（表现为「这个后端用不了」，但看不出是协议没实现）。
+   */
   const WIRE_PROTOCOLS = [
     ['auto', '跟随源 / 自动'],
     ['chat', 'chat（OpenAI Chat）'],
     ['responses', 'responses（OpenAI Responses）'],
     ['anthropic', 'anthropic（Claude Messages）'],
-    ['gemini', 'gemini'],
+    ['gemini', 'gemini（暂不支持转换）', true],
   ];
+
+  /** 协议中文名（含不支持标注），UI 各处统一用它 */
+  const PROTO_SHORT = {
+    chat: 'chat',
+    responses: 'responses',
+    anthropic: 'anthropic',
+    gemini: 'gemini（暂不支持）',
+  };
+  /** 该协议是否有网关转换能力：没有就只能直连透传，选中会导致后端不可用 */
+  const PROTO_UNSUPPORTED = { gemini: true };
+  const isProtoUnsupported = (p) => PROTO_UNSUPPORTED[p] === true;
 
   function buildEditor(initial) {
     const list = initial.map((m) => ({ ...blankModel(), ...m, extra: { ...(m.extra || {}) } }));
@@ -2658,7 +2676,7 @@
 
   // ───────────────────────── 上游源 ─────────────────────────
 
-  const PROTO_LABEL = { chat: 'chat', responses: 'responses', anthropic: 'anthropic', gemini: 'gemini' };
+  const PROTO_LABEL = { chat: 'chat', responses: 'responses', anthropic: 'anthropic', gemini: 'gemini（暂不支持）' };
 
   async function loadSources() {
     const data = await call(api.sourcesOverview());
@@ -3098,11 +3116,12 @@
   function openProtocolModal(src) {
     const opts = ['auto', 'chat', 'responses', 'anthropic', 'gemini'];
     const html = `<p class="hint-text">强制指定该源使用的协议，会覆盖嗅探与运行观测的结果。选「自动」则回到自动判定。</p>
+      <p class="hint-text is-warn">注意：gemini 目前<strong>没有网关转换器</strong>。选它只对「客户端也说 gemini」的直连场景有意义；否则该源会被判定为不可用。</p>
       ${src.anonymous ? `<p class="hint-text">这条源还没接管：保存时会自动接管（建记录 + 把这个地址下的模型绑上来），否则协议无处保存、也不会被路由读到。</p>` : ''}
       <div class="form-row">
         <label>协议</label>
         <select id="protoSel" class="input">
-          ${opts.map((o) => `<option value="${o}" ${(src.preferredProtocol ?? 'auto') === o ? 'selected' : ''}>${o === 'auto' ? '自动判定' : o}</option>`).join('')}
+          ${opts.map((o) => `<option value="${o}" ${(src.preferredProtocol ?? 'auto') === o ? 'selected' : ''}>${o === 'auto' ? '自动判定' : esc(PROTO_SHORT[o] || o)}</option>`).join('')}
         </select>
       </div>`;
     openModal({
@@ -3204,7 +3223,14 @@
           const chips = [`<button class="proto-chip ${picked.length ? '' : 'is-on'}" data-p="auto">自动</button>`]
             .concat(
               PROTO.map(
-                (p) => `<button class="proto-chip ${picked.includes(p) ? 'is-on' : ''}" data-p="${p}">${p}</button>`,
+                (p) => {
+                  // data-p 必须保持协议原值（逻辑依赖它）；只有显示文案带标注
+                  const label = isProtoUnsupported(p) ? `${p}（暂不支持）` : p;
+                  const title = isProtoUnsupported(p)
+                    ? '网关没有该协议的转换器：只有「客户端也发这个协议」的直连才可用，否则会被判为不可用'
+                    : '';
+                  return `<button class="proto-chip ${picked.includes(p) ? 'is-on' : ''}" data-p="${p}" title="${title}">${label}</button>`;
+                },
               ),
             )
             .join('');
@@ -5135,7 +5161,13 @@
     const chips = [`<button class="proto-chip ${list.length ? '' : 'is-on'}" data-p="auto" type="button">自动</button>`]
       .concat(
         MEMBER_PROTOCOLS.map(
-          (p) => `<button class="proto-chip ${list.includes(p) ? 'is-on' : ''}" data-p="${p}" type="button">${p}</button>`,
+          (p) => {
+            const label = isProtoUnsupported(p) ? `${p}（暂不支持）` : p;
+            const title = isProtoUnsupported(p)
+              ? '网关没有该协议的转换器：只有「客户端也发这个协议」的直连才可用，否则该后端会被判为不可用'
+              : '';
+            return `<button class="proto-chip ${list.includes(p) ? 'is-on' : ''}" data-p="${p}" type="button" title="${title}">${label}</button>`;
+          },
         ),
       )
       .join('');

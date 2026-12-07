@@ -103,6 +103,18 @@ export class BackendHealthTable {
     return !c.probing;
   }
 
+  /**
+   * 后端是否处于「健康」状态（closed）。
+   *
+   * 与 isAvailable 的区别：熔断到期的 open 后端 isAvailable 也返回 true（可以试），
+   * 但它**没有**恢复健康，只是值得探测一次。调度层需要区分这两种语义：
+   * 健康后端才配拿完整预算切片，待探测后端只应消耗一次短探测。
+   */
+  isHealthy(key: string): boolean {
+    const c = this.circuits.get(key);
+    return !c || c.status === 'closed';
+  }
+
   /** 调度前领取探测名额（half-open 时只允许 1 个在途） */
   acquireProbeSlot(key: string): boolean {
     const c = this.circuits.get(key);
