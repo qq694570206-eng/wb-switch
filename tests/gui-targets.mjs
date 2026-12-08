@@ -18,6 +18,10 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-gui-target-'));
 process.env.WB_SWITCH_HOME = TMP;
 process.env.WB_CONFIG_DIR = path.join(TMP, 'wb');
 process.env.CODEX_HOME = path.join(TMP, 'codex');
+// Claude 的配置根也指到临时目录：否则 claudeHome() 回落到 ~/.claude，
+// 「都标记已安装」在本机（有 ~/.claude）通过、在 CI 干净环境失败 ——
+// 测试隐式依赖了开发机的目录，这不是被测代码的问题。
+process.env.CLAUDE_CONFIG_DIR = path.join(TMP, 'claude');
 
 let pass = 0;
 const fails = [];
@@ -55,6 +59,9 @@ fs.writeFileSync(
 
 // 造一份 Codex 配置 + 一个源
 fs.mkdirSync(process.env.CODEX_HOME, { recursive: true });
+// Claude 侧同样造一个最小配置目录，让 installed() 在任何机器上都为 true
+fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json'), '{}');
 fs.writeFileSync(
   path.join(process.env.CODEX_HOME, 'config.toml'),
   'model = "gpt-old"\nmodel_provider = "openai"\n\n[mcp_servers.keep]\ncommand = "x"\n',
