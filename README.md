@@ -298,6 +298,7 @@ wb-switch gateway install         # macOS 开机自启（launchd + KeepAlive）
 - **组内全部冷却**：`503` + `Retry-After`（最短剩余秒），不再逐个打一遍
 - **不计入的场景**：400/404（模型名错配）与客户端主动取消不计异常
 - 与熔断器**并存**：熔断管秒级/分钟级瞬时抖动，本机制管小时级「这个源今天废了」
+- **熔断探测连败升级**：真死的源在熔断循环里打转（open→half-open→失败→open），每个周期只产生 1 次请求级失败，低流量场景永远攒不满组。half-open 探测**连败 3 轮**是强得多的死亡信号（熔断周期都熬过了还是坏）——达到即直接记 1 组，跳过攒组过程进入小时级冷却；探测成功则连败清零
 - **状态跨重启保留**：落盘在 `~/.wb-switch/gateway/seq-state.json`（原子写）
 
 调度顺序上，熔断后端是**队尾兜底**而不是被整批剔除——健康的后端排前面，熔断的排最后，全都不可用时才报错。
@@ -504,7 +505,7 @@ npm run prep:electron-x64  # 准备 Intel 运行时（下载 119MB 到 build/ele
 npm run build:win      # Windows → dist-app/*.exe（安装版 + 免安装）
 npm run build:linux    # Linux → dist-app/*.AppImage + deb
 npm run build:exe      # 命令行单文件（SEA，按需）
-npm test               # 51 个测试文件
+npm test               # 52 个测试文件
 npm run typecheck      # tsc --noEmit
 ```
 
@@ -599,16 +600,16 @@ src/
 └── cli.ts               # 命令分派入口
 assets/                  # 图标（512² PNG + 多尺寸 ICO）
 scripts/                 # 构建：build-gui / build-portable / build-exe / make-icon / clean …
-tests/                   # 51 个 .mjs 测试文件
+tests/                   # 52 个 .mjs 测试文件
 ```
 
 ### 测试
 
-`npm test` 跑全部 51 个测试文件，覆盖：
+`npm test` 跑全部 52 个测试文件，覆盖：
 
 - **命令行**：`smoke`（端到端）、`cli-targets`、`targets`
 - **网关**：`gateway`、`gateway2`、`response-shape`、`responses`、`egress`、`rate-retry`、`heartbeat`、`concurrency-isolation`
-- **调度**：`sequence`、`sequence-e2e`、`sched-health`、`seq-ui`
+- **调度**：`sequence`、`sequence-e2e`、`sched-health`、`seq-ui`、`budget-slice`、`rid-dedup`、`probe-escalate`
 - **协议**：`protocol-map`、`protocol-probe`、`protocol-fill`、`translate-orchestrate`、`layers`、`gateway-need-isolated`
 - **源与目标**：`source-bind`、`source-e2e`、`derived-source`、`apply-routes`、`target-isolation`、`sync-consistency`、`route-target`、`routing-policy`、`claude`
 - **组合**：`combo`、`combo-chain`、`combo-target`、`combo-suggest`、`combo-trial`、`smart-route`

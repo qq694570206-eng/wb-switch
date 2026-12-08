@@ -1362,6 +1362,19 @@ export function startGatewayServer(options: GatewayOptions): Promise<http.Server
                 log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `连续异常达 ${seq.getConfig().groupThreshold} 组，冷却 ${Math.round(seq.getConfig().cooldownMs / 60000)} 分钟` });
               }
             }
+            /*
+             * 熔断探测连败升级（v2.7.6）：half-open 探测连败到阈值时，
+             * 健康表会置起升级 latch。在这里消费：直接给顺序调度记 1 组，
+             * 让「真死了的源」跳过攒组过程、尽快进入小时级冷却。
+             *
+             * 消费放在 recordFail 之后：同一次失败两边都要记账 ——
+             * 常规失败按请求去重计数，升级组是「熔断周期的证据」，口径不同不冲突。
+             */
+            if (health.consumeEscalation(bKey)) {
+              seq.recordEscalation(bKey);
+              attemptsLog.push(`${bKey}:probe-escalated`);
+              log({ ts: now(), rid, alias: route.alias, backend: bKey, status: 0, ms: Date.now() - started, bytes: 0, outcome: 'cooldown', failed: `熔断探测连败达阈值，记 1 组（升级）` });
+            }
 
             if (result.outcome === 'final') {
               attemptsLog.push(`${bKey}:${result.detail ?? 'final'}`);

@@ -287,6 +287,34 @@ export class SequenceScheduler {
   }
 
   /**
+   * 熔断探测连败升级：直接记 1 组（跳过连续异常的攒组过程）。
+   *
+   * 背景：一个真死的源在熔断循环里打转（open 30s→half-open→失败→open…），
+   * 每个熔断周期只产生 1 次「请求级失败」，groupSize=10 要 10 个独立请求
+   * 才成 1 组 —— 低流量场景下组级冷却永远攒不满，死源整天留在轮换里。
+   *
+   * 探测连败 N 轮是比「连续失败」强得多的死亡信号（熔断周期都熬过了还是坏），
+   * 所以每触发一次升级直接记 1 组，让小时级轨道尽快接手。
+   *
+   * 与 recordFail 的关系：升级组与常规组共用同一套 groups/cooldownUntil 状态，
+   * 混在同一轨道里（都指向「这个源今天废了」），不另立炉灶。
+   */
+  recordEscalation(key: string): void {
+    const s = this.ensure(key);
+    const t = Date.now();
+    if (s.cooldownUntil > 0 && t >= s.cooldownUntil) this.reclaimOne(s);
+    // 冷却中：升级信号不需要处理，冷却本身就是更强的状态
+    if (s.cooldownUntil > t) return;
+    s.groups++;
+    if (s.groups >= this.cfg.groupThreshold) {
+      s.cooldownUntil = t + this.cooldownSpan();
+      s.enterCount++;
+      s.lastCooldownAt = t;
+    }
+    this.scheduleSave();
+  }
+
+  /**
    * 记一次成功：清连续异常，保留组记录（需求原文）。
    * **不解冷却**——需求要求「冷却期内持续跳过」；并发窗口里漏出去的成功请求
    * 不能把刚判定的问题源立刻放回来（否则 5 组证据白攒）。
